@@ -10,6 +10,7 @@
   - エンティティ辞書: 別名をまとめる・種別・外す語・本文から探す・関係の追加と削除・グラフ画面の手直し
   - 種別の一覧: LLM への指示・名前の変更とまとめる（抽出済みにも当てる）・標準に戻す・読み直しの対象と読み直し
   - 種別の絵文字（グラフの絵文字モード）: 標準の絵文字・名前からの推測・決めた絵文字・古い DB への列の追加
+  - 根拠マップ: 出典ごとに、一致した質問の語・GraphRAG でたどったエンティティ・DecisionRAG の道・フォルダを記録
 """
 from __future__ import annotations
 
@@ -475,6 +476,35 @@ class TestFeatures(unittest.TestCase):
         self.assertIn("組織", {n["type"] for n in self.api("/api/graph?limit=2000")["nodes"]})
 
 
+    def test_53_evidence_map_trace_on_sources(self):
+        chat = self.api("/api/chats", {"strategy": "custom", "methods": ["bm25", "vector", "graph", "decision"]})["chat"]
+        msg = self.ask(chat["id"], "北浜電機と SkyEdge S-2 の関係は？ 品質保証部の対応は？")
+        srcs = [x for x in msg["meta"]["sources"] if x["kind"] == "chunk"]
+        self.assertTrue(srcs)
+        docs = {d["id"]: d for d in self.api("/api/docs")["docs"]}
+        for x in srcs:
+            self.assertEqual(x["folder"], docs[x["doc_id"]]["folder"])
+            self.assertIn("terms", x["trace"])
+            body = graph.norm_key(x["snippet"] + " ".join(c["text"] for c in self.api(f"/api/docs/{x['doc_id']}/chunks")["chunks"]
+                                                           if c["id"] == x["chunk_id"]))
+            for t in x["trace"]["terms"]:                                  # 一致した語は本文に出てくる
+                self.assertIn(graph.norm_key(t), body)
+        # GraphRAG: 点数に効いたエンティティと、質問の種からの関係の道（種 → … → エンティティ）
+        g = [x["trace"]["graph"] for x in srcs if "graph" in x["trace"]]
+        self.assertTrue(g)
+        for tr in g:
+            self.assertTrue(tr["entities"] and tr["path"])
+            self.assertEqual(tr["path"][-1], tr["entities"][0])
+        self.assertTrue(any(any(n in ("北浜電機", "SkyEdge S-2", "品質保証部") for n in tr["path"][:1]) for tr in g))
+        # DecisionRAG: 段落ごとのたどった道（文書 → … → 段落と、各段の確率）
+        d = [x["trace"]["decision"] for x in srcs if "decision" in x["trace"]]
+        self.assertTrue(d)
+        for trail in d:
+            self.assertEqual(trail[-1]["kind"], "chunk")
+            self.assertIn("doc", [t["kind"] for t in trail])
+            self.assertTrue(all(0 <= t["p"] <= 1 for t in trail))
+
+
 class TestGraphGroups(unittest.TestCase):
     """フォルダのまとめ方と、共通のエンティティでつなぐ全体図（ありふれたエンティティは軽く数える）。"""
 
@@ -802,6 +832,21 @@ class TestEntityDict(unittest.TestCase):
         self.assertEqual([x["doc_id"] for x in stale], ["d1"])         # 語の共起・手動のグラフは対象外
         readings.update_data(r["id"], types_version=entitydict.types_version())
         self.assertEqual(entitydict.stale_readings(), [])
+
+    def test_explain_chunks_path_from_seed(self):
+        g = self.g()
+        seeds = {graph.norm_key("北浜電機"): 1.0}
+        rank = g.ppr(seeds)
+        ex = g.explain_chunks(seeds, rank, ["d3#0", "d1#0"])
+        # d3 の段落は AirFeed・SkyEdge S-2。種（北浜電機）から SkyEdge S-2 を経由してたどる
+        self.assertEqual(ex["d3#0"]["path"][0], "北浜電機")
+        self.assertIn(ex["d3#0"]["path"][-1], ex["d3#0"]["entities"][:1])
+        self.assertEqual(ex["d3#0"]["path"][:2], ["北浜電機", "SkyEdge S-2"])
+        for cid in ("d1#0", "d3#0"):                                      # 道は種から始まり、いちばん効いたエンティティで終わる
+            self.assertEqual(ex[cid]["path"][0], "北浜電機")
+            self.assertEqual(ex[cid]["path"][-1], ex[cid]["entities"][0])
+        self.assertEqual(g.explain_chunks({graph.norm_key("熱処理炉"): 1.0}, g.ppr({graph.norm_key("熱処理炉"): 1.0}),
+                                          ["d2#0"])["d2#0"]["path"][0], "熱処理炉")
 
     def test_conflicts_and_bulk(self):
         entitydict.save_entry({"name": "北浜電機", "aliases": "北電"})

@@ -622,7 +622,9 @@ function messageHtml(m, idx) {
     ${methodsHtml(meta)}
     <div class="answer">${renderMd(m.content)}</div>
     ${warns}
-    ${sources ? `<div class="sources-head muted">出典（マウスを載せると採用の根拠・スコアを表示）</div><div class="sources">${sources}</div>` : ""}
+    ${sources ? `<div class="sources-head muted"><span>出典（マウスを載せると採用の根拠・スコアを表示）</span>`
+      + `<button class="btn small emap-open" type="button" data-emap="${idx}" title="質問から根拠の文書・箇所を通って回答の文までを図で見る（線をたどるアニメーション）">根拠マップ</button></div>`
+      + `<div class="sources">${sources}</div>` : ""}
     ${trace.length ? `<details class="trace"><summary>検索の流れ</summary>${trace.map((t) => `<div>${t}</div>`).join("")}</details>` : ""}
   </div></div>`;
 }
@@ -683,6 +685,7 @@ function showWhy(el) {
 function hideWhy() { $("#why-tip").classList.add("hidden"); }
 
 function bindMessageEvents(root) {
+  $$(".emap-open", root).forEach((b) => b.addEventListener("click", () => openEvidenceMap(Number(b.dataset.emap))));
   $$(".cite, .source", root).forEach((el) => {
     el.addEventListener("click", () => {
       const s = sourceOf(el);
@@ -1024,7 +1027,73 @@ document.addEventListener("keydown", (ev) => {
     $("#viewer").classList.add("hidden"); $("#doc-modal").classList.add("hidden");
     $("#scope-modal").classList.add("hidden"); hideWhy();
     if (!$("#dict-modal").classList.contains("hidden")) closeDict();
+    if (!$("#emap-modal").classList.contains("hidden")) closeEvidenceMap();
   }
+});
+
+// ---------------------------------------------------------------- 根拠マップ（evidencemap.js）
+/* 回答の下の「根拠マップ」で開く。総合（流れ図）で開き、その回答で初めて開いたときだけ 1 回自動でたどる。
+   回答の中の S1 などや、総合の文書を押すと、その根拠の「個々」（文書を真ん中にしたマインドマップ）へ */
+
+const emap = { view: null, model: null, key: "all", played: new Set() };
+
+function emapView() {
+  if (!emap.view) {
+    emap.view = new EvidenceMap.View({
+      svg: $("#emap-svg"), steps: $("#emap-steps"), note: $("#emap-note"),
+      speed: () => $("#emap-speed").value,
+      onSentences: (ids) => $$("#emap-a .sent").forEach((el) => el.classList.toggle("on", ids.includes(el.dataset.id))),
+      onPick: (ref) => setEvidenceView(ref, true),
+      onPlayState: (on) => { $("#emap-play").textContent = on ? "■ 止める" : "▶ 線をたどる"; },
+    });
+  }
+  return emap.view;
+}
+
+function setEvidenceView(key, autoplay) {
+  emap.key = key;
+  $$("#emap-views [data-v]").forEach((b) => {
+    b.classList.toggle("on", b.dataset.v === key);
+    b.setAttribute("aria-pressed", String(b.dataset.v === key));
+  });
+  emapView().show(emap.model, key);
+  if (autoplay) emapView().play();
+}
+
+function openEvidenceMap(idx) {
+  const m = state.messages[idx];
+  if (!m || !m.meta) return;
+  hideWhy();
+  const prev = state.messages.slice(0, idx).reverse().find((x) => x.role === "user");
+  const model = EvidenceMap.model(m, prev ? prev.content : "");
+  emap.model = model;
+  const colorOf = Object.fromEntries(model.sources.map((s) => [s.ref, s.color]));
+  $("#emap-q").textContent = model.question || "（質問）";
+  $("#emap-a").innerHTML = model.sentences.map((t) => `<span class="sent" data-id="${t.id}">${esc(t.text)}`
+    + t.refs.map((r) => (colorOf[r] ? `<button class="emap-cite" type="button" data-ref="${esc(r)}" style="background:${colorOf[r]}" title="この根拠の線をたどる">${esc(r)}</button>` : "")).join("")
+    + "</span>").join(" ") || '<span class="muted">（回答の本文なし）</span>';
+  $$("#emap-a .emap-cite").forEach((b) => b.addEventListener("click", () => setEvidenceView(b.dataset.ref, true)));
+  const tabs = model.used.length ? model.used : model.sources.slice(0, 6);
+  $("#emap-views").innerHTML = `<button class="seg" type="button" data-v="all">総合</button>`
+    + tabs.map((s) => `<button class="seg" type="button" data-v="${esc(s.ref)}"><i style="background:${s.color}"></i>${esc(s.ref)} ${esc(s.title.slice(0, 24))}</button>`).join("");
+  $$("#emap-views [data-v]").forEach((b) => b.addEventListener("click", () => setEvidenceView(b.dataset.v, false)));
+  $("#emap-modal").classList.remove("hidden");
+  const first = !emap.played.has(m.id);
+  emap.played.add(m.id);
+  setEvidenceView("all", first);
+}
+
+function closeEvidenceMap() {
+  if (emap.view) emap.view.stop();
+  $("#emap-modal").classList.add("hidden");
+}
+
+$("#emap-close").addEventListener("click", closeEvidenceMap);
+$("#emap-play").addEventListener("click", () => emapView().play());
+$("#emap-reset").addEventListener("click", () => emapView().reset());
+$("#emap-speed").addEventListener("change", () => { if (emapView().playing) { emapView().stop(); emapView().play(); } });
+window.addEventListener("resize", () => {
+  if (!$("#emap-modal").classList.contains("hidden") && emap.model && !emapView().playing) emapView().show(emap.model, emap.key);
 });
 
 // ---------------------------------------------------------------- 文書

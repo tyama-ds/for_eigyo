@@ -498,6 +498,7 @@ def navigate(ctx, question: str, allowed: set[str], *, k: int = 8, beam: int = 4
     found: dict[str, float] = {}
     sens_of: dict[str, str] = {}
     path: list[dict] = []
+    parent_of: dict[str, str] = {}                             # 根拠マップ用: 段落からたどった道を戻す
     calls, soft_used, step = 0, False, 0
     judges_used: set[str] = set()
     error = None
@@ -546,6 +547,7 @@ def navigate(ctx, question: str, allowed: set[str], *, k: int = 8, beam: int = 4
             if c not in scores:
                 continue
             p = min(1.0, max(1e-4, scores[c]))
+            parent_of[c] = parent
             logsum, depth = state[parent]
             state[c] = (logsum + math.log(p), depth + 1)
             ps = _path_score(*state[c])
@@ -602,7 +604,16 @@ def navigate(ctx, question: str, allowed: set[str], *, k: int = 8, beam: int = 4
             except LLMError as e:
                 path.append({"level": step, "choice_error": str(e)[:120], "candidates": 0,
                              "kept": [], "passages": 0, "trimmed": 0, "backtracked": 0})
-    return {"hits": hits, "path": path, "calls": calls, "soft": soft_used, "error": error,
+    trails = {}
+    for cid, _ in hits:                                        # 段落ごとの道（フォルダ → 文書 → 節 → 段落と確率）
+        trail, node = [], f"c:{cid}"
+        while node in parent_of:
+            if tree[node]["kind"] != "group":                  # 判定のためにまとめた仮の枝は見せない
+                trail.append({"kind": tree[node]["kind"], "title": tree[node]["title"][:40],
+                              "p": round(float(own.get(node, 0.0)), 2)})
+            node = parent_of[node]
+        trails[cid] = trail[::-1]
+    return {"hits": hits, "path": path, "calls": calls, "soft": soft_used, "error": error, "trails": trails,
             "choice": choice_used, "judges": sorted(judges_used), "beam": beam,
             "api": ({"label": api_client.label, "calls": api_client.calls,
                      "cost": round(api_client.cost, 6), "input_tokens": api_client.input_tokens,

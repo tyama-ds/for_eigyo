@@ -413,6 +413,32 @@
   </div>
 </div>
 
+<!-- 根拠マップ（回答の下の「根拠マップ」ボタンで開く） -->
+<div class="modal hidden" id="emap-modal" role="dialog" aria-modal="true" aria-labelledby="emap-title">
+  <div class="modal-box emap-box">
+    <div class="row space-between wrap gap">
+      <h2 id="emap-title">根拠マップ <span class="muted">質問から根拠の文書・箇所を通って回答の文へ</span></h2>
+      <button class="btn" id="emap-close" type="button">閉じる</button>
+    </div>
+    <div class="emap-qa">
+      <div class="emap-q" id="emap-q"></div>
+      <div class="emap-a" id="emap-a"></div>
+    </div>
+    <div class="emap-tools">
+      <div class="seg-btns emap-views" id="emap-views" role="group" aria-label="見え方"></div>
+      <span class="spacer"></span>
+      <label class="muted emap-speed" for="emap-speed">速さ
+        <select id="emap-speed" class="inline-select"><option value="1.6">ゆっくり</option><option value="1" selected>ふつう</option><option value="0.6">はやい</option></select>
+      </label>
+      <button class="btn" id="emap-reset" type="button">全体を表示</button>
+      <button class="btn primary" id="emap-play" type="button">▶ 線をたどる</button>
+    </div>
+    <div class="emap-mapbox"><svg id="emap-svg" role="img" aria-label="根拠マップ"></svg></div>
+    <ol class="emap-steps" id="emap-steps"></ol>
+    <p class="hint" id="emap-note"></p>
+  </div>
+</div>
+
 <!-- 採用根拠（出典にマウスを載せると表示） -->
 <div id="why-tip" class="why-tip hidden"></div>
 
@@ -510,6 +536,7 @@
 </div>
 
 <script src="/static/graphview.js"></script>
+<script src="/static/evidencemap.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>
