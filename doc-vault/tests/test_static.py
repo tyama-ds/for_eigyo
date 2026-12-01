@@ -65,7 +65,8 @@ console.log(JSON.stringify({
   used: m.used.map((s) => s.ref), unused: m.unused.map((s) => s.ref), routes: m.routes.map((r) => r.key),
   s1: m.sources[0].signals.map((g) => [g.route, g.rank, g.via]), q: m.question, folder: m.sources[1].folder}));
 """
-        r = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        # 台本も出力も UTF-8 でやり取りする（Windows の既定の cp1252 で読むと日本語で失敗する）
+        r = subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout)
         self.assertEqual(out["sents"], [["まとめ", []], ["北浜電機と追加発注を協議した。", ["S1"]],
