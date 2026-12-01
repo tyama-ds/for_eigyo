@@ -107,7 +107,12 @@ class OrganizeTest(unittest.TestCase):
         sug = self.app.ai.suggest_related(a, use_llm=True)
         self.assertTrue(sug)
         self.assertEqual(sug[0]["reason"], "同じ顧客の案件")
+        self.assertIn("初期費用", sug[0]["basis"])                                       # 根拠と確信度も付く
+        self.assertEqual(sug[0]["confidence"], "高")
         self.assertTrue(all(c.get("llm_skipped") for c in sug[1:]))                      # LLM が選ばなかったものは印つきで後ろに
+        if len(sug) > 1:
+            self.assertEqual(sug[1]["skip_reason"], "顧客も案件も重ならない")
+        self.assertIn("手がかり:", json.dumps(self.reqs[-1]["body"], ensure_ascii=False))   # 語・人物の手がかりを LLM にも渡す
         # つながりの無い文書（リンクでしかつながっていない）には候補が出ない
         self.assertEqual(self.app.ai.suggest_related("資料/B社 提案.pptx"), [])
 

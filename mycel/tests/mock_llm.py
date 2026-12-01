@@ -61,6 +61,11 @@ def chat_response(messages: list[dict]) -> str:
                 ' "entities": {"customers": ["A社"], "people": ["田中部長"], "products": ["生産管理システム"],'
                 ' "projects": [], "others": ["保守"]}, "tags": ["見積", "A社"]}\n```')
     if task in ("ingest_links", "relate"):
+        if '"related"' in prompt:                       # 詳しい判断（根拠・確信度・選ばない理由）
+            n = len(re.findall(r"^\d+\. 「", prompt, re.M))
+            rows = ['{"n": 1, "related": true, "reason": "同じ顧客の案件", "basis": "どちらも A社の生産管理システム導入（初期費用・保守）を扱う", "confidence": "高"}']
+            rows += [f'{{"n": {i}, "related": false, "reason": "", "basis": "顧客も案件も重ならない", "confidence": "低"}}' for i in range(2, n + 1)]
+            return "[" + ", ".join(rows) + "]"
         return '[{"n": 1, "reason": "同じ顧客の案件"}]'
     if task == "kg":
         names = [n for n in ("A社", "田中部長", "田中", "鈴木", "生産管理システム", "B社", "物流DX", "山本") if n in prompt]
