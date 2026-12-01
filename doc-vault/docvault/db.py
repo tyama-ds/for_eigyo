@@ -175,6 +175,45 @@ CREATE TABLE IF NOT EXISTS graph_chunks (
   PRIMARY KEY (reading_id, chunk_id)
 );
 CREATE INDEX IF NOT EXISTS idx_gc_doc ON graph_chunks(doc_id);
+
+-- エンティティ辞書とグラフ画面での手直し（entitydict.py。グラフを組み立てるときに当てる）
+CREATE TABLE IF NOT EXISTS entity_dict (
+  key TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT '',
+  aliases TEXT NOT NULL DEFAULT '[]',
+  description TEXT NOT NULL DEFAULT '',
+  match INTEGER NOT NULL DEFAULT 1,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entity_excludes (
+  key TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entity_relations (
+  source TEXT NOT NULL,
+  target TEXT NOT NULL,
+  source_name TEXT NOT NULL,
+  target_name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  strength INTEGER NOT NULL DEFAULT 7,
+  hidden INTEGER NOT NULL DEFAULT 0,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (source, target)
+);
+-- 種別の一覧（空なら標準の種別）と、名前を変えた・まとめた種別の付け替え（抽出済みの種別に当てる）
+CREATE TABLE IF NOT EXISTS entity_types (
+  name TEXT PRIMARY KEY,
+  description TEXT NOT NULL DEFAULT '',
+  ord INTEGER NOT NULL DEFAULT 0,
+  emoji TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entity_type_map (
+  src TEXT PRIMARY KEY,
+  dst TEXT NOT NULL
+);
 """
 
 _local = threading.local()
@@ -225,6 +264,8 @@ def _migrate(c: sqlite3.Connection) -> None:
     for table in ("entity_mentions", "relation_mentions"):
         if "reading_id" not in {r[1] for r in c.execute(f"PRAGMA table_info({table})")}:
             c.execute(f"ALTER TABLE {table} ADD COLUMN reading_id TEXT NOT NULL DEFAULT ''")
+    if "emoji" not in {r[1] for r in c.execute("PRAGMA table_info(entity_types)")}:   # 種別の絵文字（グラフ表示）
+        c.execute("ALTER TABLE entity_types ADD COLUMN emoji TEXT NOT NULL DEFAULT ''")
     c.execute("CREATE INDEX IF NOT EXISTS idx_em_reading ON entity_mentions(reading_id)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_rm_reading ON relation_mentions(reading_id)")
     if not c.execute("SELECT 1 FROM meta WHERE key='readings_v1'").fetchone():

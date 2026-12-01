@@ -622,7 +622,9 @@ function messageHtml(m, idx) {
     ${methodsHtml(meta)}
     <div class="answer">${renderMd(m.content)}</div>
     ${warns}
-    ${sources ? `<div class="sources-head muted">出典（マウスを載せると採用の根拠・スコアを表示）</div><div class="sources">${sources}</div>` : ""}
+    ${sources ? `<div class="sources-head muted"><span>出典（マウスを載せると採用の根拠・スコアを表示）</span>`
+      + `<button class="btn small emap-open" type="button" data-emap="${idx}" title="質問から根拠の文書・箇所を通って回答の文までを図で見る（線をたどるアニメーション）">根拠マップ</button></div>`
+      + `<div class="sources">${sources}</div>` : ""}
     ${trace.length ? `<details class="trace"><summary>検索の流れ</summary>${trace.map((t) => `<div>${t}</div>`).join("")}</details>` : ""}
   </div></div>`;
 }
@@ -683,6 +685,7 @@ function showWhy(el) {
 function hideWhy() { $("#why-tip").classList.add("hidden"); }
 
 function bindMessageEvents(root) {
+  $$(".emap-open", root).forEach((b) => b.addEventListener("click", () => openEvidenceMap(Number(b.dataset.emap))));
   $$(".cite, .source", root).forEach((el) => {
     el.addEventListener("click", () => {
       const s = sourceOf(el);
@@ -1023,7 +1026,74 @@ document.addEventListener("keydown", (ev) => {
     if (speech.active) { speech.active.cancel(); return; }
     $("#viewer").classList.add("hidden"); $("#doc-modal").classList.add("hidden");
     $("#scope-modal").classList.add("hidden"); hideWhy();
+    if (!$("#dict-modal").classList.contains("hidden")) closeDict();
+    if (!$("#emap-modal").classList.contains("hidden")) closeEvidenceMap();
   }
+});
+
+// ---------------------------------------------------------------- 根拠マップ（evidencemap.js）
+/* 回答の下の「根拠マップ」で開く。総合（流れ図）で開き、その回答で初めて開いたときだけ 1 回自動でたどる。
+   回答の中の S1 などや、総合の文書を押すと、その根拠の「個々」（文書を真ん中にしたマインドマップ）へ */
+
+const emap = { view: null, model: null, key: "all", played: new Set() };
+
+function emapView() {
+  if (!emap.view) {
+    emap.view = new EvidenceMap.View({
+      svg: $("#emap-svg"), steps: $("#emap-steps"), note: $("#emap-note"),
+      speed: () => $("#emap-speed").value,
+      onSentences: (ids) => $$("#emap-a .sent").forEach((el) => el.classList.toggle("on", ids.includes(el.dataset.id))),
+      onPick: (ref) => setEvidenceView(ref, true),
+      onPlayState: (on) => { $("#emap-play").textContent = on ? "■ 止める" : "▶ 線をたどる"; },
+    });
+  }
+  return emap.view;
+}
+
+function setEvidenceView(key, autoplay) {
+  emap.key = key;
+  $$("#emap-views [data-v]").forEach((b) => {
+    b.classList.toggle("on", b.dataset.v === key);
+    b.setAttribute("aria-pressed", String(b.dataset.v === key));
+  });
+  emapView().show(emap.model, key);
+  if (autoplay) emapView().play();
+}
+
+function openEvidenceMap(idx) {
+  const m = state.messages[idx];
+  if (!m || !m.meta) return;
+  hideWhy();
+  const prev = state.messages.slice(0, idx).reverse().find((x) => x.role === "user");
+  const model = EvidenceMap.model(m, prev ? prev.content : "");
+  emap.model = model;
+  const colorOf = Object.fromEntries(model.sources.map((s) => [s.ref, s.color]));
+  $("#emap-q").textContent = model.question || "（質問）";
+  $("#emap-a").innerHTML = model.sentences.map((t) => `<span class="sent" data-id="${t.id}">${esc(t.text)}`
+    + t.refs.map((r) => (colorOf[r] ? `<button class="emap-cite" type="button" data-ref="${esc(r)}" style="background:${colorOf[r]}" title="この根拠の線をたどる">${esc(r)}</button>` : "")).join("")
+    + "</span>").join(" ") || '<span class="muted">（回答の本文なし）</span>';
+  $$("#emap-a .emap-cite").forEach((b) => b.addEventListener("click", () => setEvidenceView(b.dataset.ref, true)));
+  const tabs = model.used.length ? model.used : model.sources.slice(0, 6);
+  $("#emap-views").innerHTML = `<button class="seg" type="button" data-v="all">総合</button>`
+    + tabs.map((s) => `<button class="seg" type="button" data-v="${esc(s.ref)}"><i style="background:${s.color}"></i>${esc(s.ref)} ${esc(s.title.slice(0, 24))}</button>`).join("");
+  $$("#emap-views [data-v]").forEach((b) => b.addEventListener("click", () => setEvidenceView(b.dataset.v, false)));
+  $("#emap-modal").classList.remove("hidden");
+  const first = !emap.played.has(m.id);
+  emap.played.add(m.id);
+  setEvidenceView("all", first);
+}
+
+function closeEvidenceMap() {
+  if (emap.view) emap.view.stop();
+  $("#emap-modal").classList.add("hidden");
+}
+
+$("#emap-close").addEventListener("click", closeEvidenceMap);
+$("#emap-play").addEventListener("click", () => emapView().play());
+$("#emap-reset").addEventListener("click", () => emapView().reset());
+$("#emap-speed").addEventListener("change", () => { if (emapView().playing) { emapView().stop(); emapView().play(); } });
+window.addEventListener("resize", () => {
+  if (!$("#emap-modal").classList.contains("hidden") && emap.model && !emapView().playing) emapView().show(emap.model, emap.key);
 });
 
 // ---------------------------------------------------------------- 文書
@@ -1610,7 +1680,15 @@ function syncGraphControls() {
   const color = $("#g-color");
   if (view !== "entities") { color.value = "folder"; color.disabled = true; } else { color.disabled = false; }
   $("#g-isolated").closest("label").classList.toggle("hidden", view !== "entities");
+  $("#g-emoji").closest("label").classList.toggle("hidden", view !== "entities");
 }
+
+/* ---- 絵文字モード: エンティティの丸の中に種別の絵文字（絵文字は辞書の「種別」タブで決める・空なら自動） ---- */
+function glyphOf(type) {
+  return (gdata && gdata.type_glyphs && gdata.type_glyphs[type]) || "🏷️";
+}
+function emojiMode() { return graphViewMode() === "entities" && $("#g-emoji").checked && !!gdata; }
+function applyGlyphs() { graphView().setGlyphs(emojiMode() ? (n) => glyphOf(n.type) : null); }
 
 async function loadGraph() {
   if (!state.docs.length) await loadDocs(true);
@@ -1649,6 +1727,7 @@ async function loadGraph() {
   gv.setColorMode(view === "entities" ? $("#g-color").value : "folder");
   gv.setShowIsolated(view !== "entities" || $("#g-isolated").checked);
   gv.setData(data);
+  applyGlyphs();
   updateGraphHint(); renderLegend();
 }
 
@@ -1662,6 +1741,7 @@ function updateGraphHint() {
     if (gdata.truncated) note += "（関係の多い順に上限まで）";
     if (st.isolated && !$("#g-isolated").checked) note += ` ・ 孤立ノード ${st.isolated} 件は非表示`;
     if ($("#g-color").value === "folder") note += " ・ 点線の輪は複数のフォルダに出てくるエンティティ";
+    if (emojiMode()) note += " ・ 丸の中の絵文字は種別（辞書の「種別」タブで変えられる）";
     note += "。ホイールで拡大縮小、背景ドラッグで移動、クリックで詳細。";
   } else {
     const unit = GRAPH_VIEW_TEXT[view].unit;
@@ -1676,13 +1756,23 @@ function updateGraphHint() {
 function renderLegend() {
   const items = graphView().legend();
   const mode = graphViewMode() === "entities" ? $("#g-color").value : "folder";
-  $("#g-legend").innerHTML = `<div class="muted">凡例（${COLOR_NAME[mode] || mode}・クリックで強調）</div>`
+  const emoji = emojiMode();
+  let html = `<div class="muted">凡例（${COLOR_NAME[mode] || mode}・クリックで強調）</div>`
     + items.map((it) => `<div class="legend-row" data-key="${esc(it.key)}">
-      <span class="sw" style="background:${it.color}"></span>${esc(it.label.slice(0, 30))}<span class="cnt">${it.count}</span></div>`).join("");
+      <span class="sw" style="background:${it.color}"></span>${emoji && mode === "type" ? `<span class="glyph">${esc(glyphOf(it.key))}</span>` : ""}${esc(it.label.slice(0, 30))}<span class="cnt">${it.count}</span></div>`).join("");
+  if (emoji && mode !== "type") {
+    const counts = new Map();
+    for (const n of graphView().nodes) counts.set(n.type, (counts.get(n.type) || 0) + 1);
+    html += `<div class="muted top-space">種別（丸の中の絵文字・クリックで強調）</div>`
+      + [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([t, c]) => `<div class="legend-row" data-tkey="${esc(t)}">
+        <span class="glyph">${esc(glyphOf(t))}</span>${esc(String(t).slice(0, 30))}<span class="cnt">${c}</span></div>`).join("");
+  }
+  $("#g-legend").innerHTML = html;
   $$("#g-legend [data-key]").forEach((el) => el.addEventListener("click", () => {
     if (mode === "community") graphView().highlightCommunity(el.dataset.key);
     else graphView().highlightKey(el.dataset.key);
   }));
+  $$("#g-legend [data-tkey]").forEach((el) => el.addEventListener("click", () => graphView().highlightKey(el.dataset.tkey, "type")));
 }
 
 function drillInto(view, folder, docId) {
@@ -1741,15 +1831,24 @@ function renderGraphDetail(node) {
     return;
   }
   const folders = (node.folders || []).length ? `<div class="muted">📁 ${esc(node.folders.slice(0, 4).join("・"))}${node.folders.length > 4 ? ` ほか ${node.folders.length - 4}` : ""}</div>` : "";
-  box.innerHTML = `<div class="detail-title">${esc(node.name)}</div>
-    <div class="muted">${esc(node.type || "")}${node.community ? " ・ " + esc(node.community) : ""} ・ 関係 ${rels.length}</div>
+  box.innerHTML = `<div class="detail-title">${esc(node.name)}${node.dict ? ' <span class="badge dict" title="エンティティ辞書に登録（名前・種別・別名を決めた）">辞書</span>' : ""}</div>
+    <div class="muted">${node.type ? `<span class="glyph">${esc(glyphOf(node.type))}</span>` : ""}${esc(node.type || "")}${node.community ? " ・ " + esc(node.community) : ""} ・ 関係 ${rels.length}</div>
+    ${(node.aliases || []).length ? `<div class="muted">別名: ${esc(node.aliases.join("、"))}</div>` : ""}
     ${folders}
+    ${node.found ? `<div class="muted" title="辞書の「本文から探す」で、LLM が拾わなかったチャンクにも足した数">本文から検出: ${node.found} か所</div>` : ""}
     <p>${esc(node.description || "（説明なし）")}</p>
     ${docs ? `<div class="muted">出典文書</div><ul>${docs}</ul>` : ""}
     <button class="btn small" id="g-ask">このエンティティについて質問</button>
+    <div class="row wrap gap-s top-space">
+      <button class="btn small" data-edit="rename" title="名前を変える。ほかのエンティティと同じ名前にすると統合する（元の名前は別名として残る）">名前の変更・統合</button>
+      <button class="btn small" data-edit="type">種別を変える</button>
+      <button class="btn small" data-edit="relation">関係を追加</button>
+      <button class="btn small danger" data-edit="exclude">グラフから外す</button>
+    </div>
+    <div id="g-edit"></div>
     <div class="muted top-space">関係（強い順）</div>
-    ${rels.slice(0, 40).map((r) => `<div class="detail-rel" data-id="${esc(r.node.id)}">→ <b>${esc(r.node.name)}</b>
-      <span class="muted">強さ${r.edge.strength ?? ""}</span><br><span class="muted">${esc((r.edge.description || "").slice(0, 120))}</span></div>`).join("")
+    ${rels.slice(0, 40).map((r) => `<div class="detail-rel" data-id="${esc(r.node.id)}"><button class="btn small x" data-hide="${esc(r.node.id)}" title="この関係をグラフから外す（エンティティ辞書で取り消せる）">外す</button>→ <b>${esc(r.node.name)}</b>
+      ${r.edge.manual ? '<span class="badge dict">手で追加</span>' : ""}<span class="muted">強さ${r.edge.strength ?? ""}</span><br><span class="muted">${esc((r.edge.description || "").slice(0, 120))}</span></div>`).join("")
       || '<p class="hint">関係はありません。</p>'}`;
   $$("[data-id]", box).forEach((el) => el.addEventListener("click", () => graphView().focus(el.dataset.id)));
   $$("[data-doc]", box).forEach((el) => el.addEventListener("click", (ev) => { ev.preventDefault(); openDoc(el.dataset.doc); }));
@@ -1759,7 +1858,346 @@ function renderGraphDetail(node) {
     $("#q").value = `${node.name}について、関係する人・組織・経緯も含めて教えて`;
     $("#q").focus();
   });
+  $$("[data-edit]", box).forEach((b) => b.addEventListener("click", () => openGraphEdit(node, b.dataset.edit)));
+  $$("[data-hide]", box).forEach((b) => b.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    const other = rels.find((r) => r.node.id === b.dataset.hide);
+    const r = await api("/api/entity-dict/relation-hide", { source: node.id, target: b.dataset.hide,
+      source_name: node.name, target_name: other ? other.node.name : "" });
+    if (r.error) { toast(r.error); return; }
+    afterGraphEdit(node.id, `「${node.name}」—「${other ? other.node.name : ""}」の関係を外しました`);
+  }));
 }
+
+/* ---- グラフの手直し（エンティティ辞書へ書く。グラフを作るときに当てるので読み直しても消えない） ---- */
+
+const CORP_RE = /^(株式会社|有限会社|合同会社|合資会社|一般社団法人|公益財団法人|\(株\)|㈱|\(有\))|(株式会社|有限会社|合同会社|合資会社|\(株\)|㈱|\(有\)|inc\.?|corp\.?|co\.,?ltd\.?|ltd\.?|k\.k\.)$/;
+function normName(s) {
+  let k = String(s || "").normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+  for (let prev = null; prev !== k;) { prev = k; k = k.replace(CORP_RE, ""); }
+  return k;
+}
+
+function graphNodeByName(name) {
+  const k = normName(name);
+  if (!k || !gdata) return null;
+  return gdata.nodes.find((n) => n.id === k || normName(n.name) === k
+    || (n.aliases || []).some((a) => normName(a) === k)) || null;
+}
+
+function fillDictLists(types) {
+  const nodes = (gdata && gdata.nodes) || [];
+  const names = new Set([...nodes.map((n) => n.name), ...((dictState && dictState.entries) || []).map((e) => e.name)]);
+  $("#dict-names").innerHTML = [...names].sort().map((n) => `<option value="${esc(n)}">`).join("");
+  const ts = new Set([...(types || (dictState && dictState.types) || []), ...nodes.map((n) => n.type).filter(Boolean)]);
+  $("#dict-types").innerHTML = [...ts].map((t) => `<option value="${esc(t)}">`).join("");
+}
+
+async function afterGraphEdit(focusKey, msg) {
+  await loadGraph();
+  let shown = !focusKey || graphView().focus(focusKey);
+  if (!shown && !$("#g-isolated").checked && gdata && gdata.nodes.some((n) => n.id === focusKey)) {
+    $("#g-isolated").checked = true;          // 関係の無いエンティティになったら孤立ノードも表示して見せる
+    graphView().setShowIsolated(true);
+    shown = graphView().focus(focusKey);
+  }
+  toast(msg);
+  $("#g-hint").textContent = `${msg}。取り消しは「エンティティ辞書」から。`;
+}
+
+async function openGraphEdit(node, kind) {
+  const box = $("#g-edit");
+  if (!dictState) dictState = await api("/api/entity-dict");
+  fillDictLists();
+  if (kind === "exclude") {
+    if (!confirm(`「${node.name}」をグラフから外しますか？\n（相談のグラフ検索にも使わなくなります。エンティティ辞書の「外す語」から消せば元に戻ります）`)) return;
+    const r = await api("/api/entity-dict/exclude", { key: node.id, name: node.name });
+    if (r.error) { toast(r.error); return; }
+    afterGraphEdit(null, `「${node.name}」をグラフから外しました`);
+    return;
+  }
+  const form = {
+    rename: { label: "新しい名前（ほかのエンティティの名前にすると統合）", list: "dict-names", value: node.name,
+      hint: `元の名前「${node.name}」は別名として残り、文書の言及は新しい名前にまとまります。`, ok: "変更" },
+    type: { label: "種別（一覧から選ぶか、自由に入力）", list: "dict-types", value: node.type || "",
+      hint: "この種別で色分け・表示します（LLM での読み直しは不要）。", ok: "変更" },
+    relation: { label: "つなぐ相手のエンティティ", list: "dict-names", value: "",
+      hint: "グラフにまだ無い名前でも登録できます（その名前のエンティティが出てきたらつながります）。", ok: "追加" },
+  }[kind];
+  box.innerHTML = `<div class="g-edit">
+    <label class="field-label">${form.label}</label>
+    <input type="text" id="ge-value" list="${form.list}" value="${esc(form.value)}" autocomplete="off">
+    ${kind === "relation" ? '<input type="text" id="ge-desc" placeholder="関係の説明（例: 筐体を製造）">' : ""}
+    <div class="hint" id="ge-hint">${esc(form.hint)}</div>
+    <div class="row gap-s"><button class="btn small primary" id="ge-ok">${form.ok}</button><button class="btn small" id="ge-cancel">やめる</button></div>
+  </div>`;
+  const input = $("#ge-value");
+  input.focus(); input.select();
+  if (kind === "rename") {
+    input.addEventListener("input", () => {
+      const other = graphNodeByName(input.value);
+      const merging = other && other.id !== node.id;
+      $("#ge-hint").textContent = merging
+        ? `「${other.name}」に統合します（関係・出典・別名をまとめ、「${node.name}」は別名になります）。`
+        : form.hint;
+      $("#ge-ok").textContent = merging ? "統合" : "変更";
+    });
+  }
+  $("#ge-cancel").addEventListener("click", () => { box.innerHTML = ""; });
+  const submit = async () => {
+    const value = input.value.trim();
+    if (!value) { input.focus(); return; }
+    let r;
+    if (kind === "rename") {
+      if (value === node.name) { box.innerHTML = ""; return; }
+      r = await api("/api/entity-dict/rename", { key: node.id, name: node.name, to: value });
+    } else if (kind === "type") {
+      r = await api("/api/entity-dict/type", { key: node.id, name: node.name, type: value });
+    } else {
+      r = await api("/api/entity-dict/relation", { source: node.name, target: value, description: $("#ge-desc").value });
+    }
+    if (r.error) { $("#ge-hint").textContent = r.error; return; }
+    dictState = r;
+    if (kind === "rename") {
+      const rn = r.renamed;
+      afterGraphEdit(rn.key, rn.merged ? `「${node.name}」を「${rn.name}」に統合しました` : `名前を「${rn.name}」に変えました`);
+    } else if (kind === "type") {
+      afterGraphEdit(node.id, `「${node.name}」の種別を「${value}」にしました`);
+    } else {
+      afterGraphEdit(node.id, `「${node.name}」—「${value}」の関係を追加しました`);
+    }
+  };
+  $("#ge-ok").addEventListener("click", submit);
+  input.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.isComposing) submit(); });
+}
+
+/* ---- エンティティ辞書のダイアログ ---- */
+
+let dictState = null;
+let dictEditing = null;      // 編集中の行の key
+let typeEditing = null;      // 編集中の種別の名前
+let dictChanged = false;
+
+async function openDict(tab) {
+  dictChanged = false;
+  $("#dict-modal").classList.remove("hidden");
+  $("#dict-msg").textContent = "";
+  renderDict(await api("/api/entity-dict"));
+  showDictTab(tab || "entries");
+}
+
+function closeDict() {
+  $("#dict-modal").classList.add("hidden");
+  resetDictForm(); resetTypeForm();
+  if (dictChanged && !$("#tab-graph").classList.contains("hidden")) loadGraph();
+}
+
+function showDictTab(tab) {
+  $$("#dict-tabs [data-dtab]").forEach((b) => b.classList.toggle("on", b.dataset.dtab === tab));
+  $$("#dict-modal [data-dpane]").forEach((p) => p.classList.toggle("hidden", p.dataset.dpane !== tab));
+}
+
+function dictMsg(text, isError) {
+  const el = $("#dict-msg");
+  el.textContent = text;
+  el.style.color = isError ? "var(--ng)" : "";
+}
+
+function resetDictForm() {
+  dictEditing = null;
+  ["#de-name", "#de-type", "#de-aliases", "#de-desc"].forEach((id) => { $(id).value = ""; });
+  $("#de-match").checked = true;
+  $("#de-save").textContent = "登録";
+  $("#de-cancel").classList.add("hidden");
+}
+
+function renderDict(data) {
+  if (data && !data.error) dictState = data;
+  const st = dictState || { entries: [], excludes: [], relations: [], types: [] };
+  $("#dict-n-entries").textContent = `(${st.entries.length})`;
+  $("#dict-n-excludes").textContent = `(${st.excludes.length})`;
+  $("#dict-n-types").textContent = `(${(st.type_list || []).length})`;
+  renderTypes(st);
+  $("#dict-n-relations").textContent = `(${st.relations.length})`;
+  $("#dict-entries").innerHTML = st.entries.map((e) => `<div class="dict-row">
+      <div><b>${esc(e.name)}</b> ${e.type ? `<span class="badge">${esc(e.type)}</span>` : ""}
+        ${e.match ? "" : '<span class="muted" title="本文の文字列照合はしない（LLM が拾った言及だけをまとめる）">本文からは探さない</span>'}
+        ${e.aliases.length ? `<div class="sub">別名: ${esc(e.aliases.join("、"))}</div>` : ""}
+        ${e.description ? `<div class="sub">${esc(e.description)}</div>` : ""}</div>
+      <div class="ops"><button class="btn small" data-dedit="${esc(e.key)}">編集</button>
+        <button class="btn small danger" data-ddel="${esc(e.key)}">削除</button></div></div>`).join("")
+    || '<p class="hint">まだ登録がありません。グラフの詳細の「名前の変更・統合」「種別を変える」で直したものもここに入ります。</p>';
+  $("#dx-text").value = st.excludes.map((x) => x.name).join("\n");
+  $("#dict-relations").innerHTML = st.relations.map((r) => `<div class="dict-row">
+      <div>${r.hidden ? '<span class="badge ng">外した</span>' : '<span class="badge dict">手で追加</span>'}
+        <b>${esc(r.source_name)}</b> — <b>${esc(r.target_name)}</b>
+        ${r.description ? `<div class="sub">${esc(r.description)}</div>` : ""}</div>
+      <div class="ops"><button class="btn small" data-rundo="${esc(r.source)}\t${esc(r.target)}">取り消す</button></div></div>`).join("")
+    || '<p class="hint">まだありません。グラフの詳細の「関係を追加」や、関係の「外す」もここに入ります。</p>';
+  fillDictLists(st.types);
+  $$("[data-dedit]", $("#dict-entries")).forEach((b) => b.addEventListener("click", () => {
+    const e = st.entries.find((x) => x.key === b.dataset.dedit);
+    if (!e) return;
+    dictEditing = e.key;
+    $("#de-name").value = e.name; $("#de-type").value = e.type; $("#de-aliases").value = e.aliases.join("、");
+    $("#de-desc").value = e.description; $("#de-match").checked = e.match;
+    $("#de-save").textContent = "保存"; $("#de-cancel").classList.remove("hidden");
+    $("#de-name").focus();
+  }));
+  $$("[data-ddel]", $("#dict-entries")).forEach((b) => b.addEventListener("click", async () => {
+    const e = st.entries.find((x) => x.key === b.dataset.ddel);
+    if (e && !confirm(`「${e.name}」を辞書から消しますか？（別名でまとめていたエンティティは元に戻ります）`)) return;
+    if (await dictCall("delete", { key: b.dataset.ddel })) dictMsg(`「${e ? e.name : ""}」を消しました`);
+  }));
+  $$("[data-rundo]", $("#dict-relations")).forEach((b) => b.addEventListener("click", async () => {
+    const [source, target] = b.dataset.rundo.split("\t");
+    if (await dictCall("relation-delete", { source, target })) dictMsg("取り消しました");
+  }));
+}
+
+/* ---- 種別の一覧（LLM に選ばせる種別。名前の変更・まとめるはすぐ反映、追加・説明は読み直しで効く） ---- */
+
+function renderTypes(st) {
+  const list = st.type_list || [];
+  const counts = st.type_counts || {};
+  const listed = new Set(list.map((t) => t.name));
+  const fromOf = {};
+  Object.entries(st.type_map || {}).forEach(([src, dst]) => { (fromOf[dst] = fromOf[dst] || []).push(src); });
+  const opts = (except) => list.filter((t) => t.name !== except)
+    .map((t) => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join("");
+  const row = (name, desc, extra) => {
+    const n = counts[name] || 0;
+    return `<div class="dict-row" data-type="${esc(name)}">
+      <div><span class="glyph" title="グラフの絵文字モードで使う絵文字${extra.auto ? "（名前から自動）" : ""}">${esc(extra.glyph || "")}</span><b>${esc(name)}</b> <span class="muted">エンティティ ${n}</span>${extra.badge || ""}
+        ${desc ? `<div class="sub">${esc(desc)}</div>` : ""}
+        ${(fromOf[name] || []).length ? `<div class="sub">元の種別: ${esc(fromOf[name].join("、"))}（抽出済みのものもこの種別で表示）</div>` : ""}</div>
+      <div class="ops">${extra.ops}</div>
+      <div class="dt-merge hidden">この種別のエンティティ（${n} 件）を
+        <select>${opts(name)}</select> にまとめて
+        <button class="btn small danger" data-tdo="${esc(name)}">${extra.listed ? "一覧から削除" : "まとめる"}</button>
+        <button class="btn small" data-tcancel>やめる</button></div>
+    </div>`;
+  };
+  const unknown = Object.keys(counts).filter((t) => !listed.has(t)).sort((a, b) => counts[b] - counts[a]);
+  $("#dict-types-list").innerHTML = list.map((t) => row(t.name, t.description, {
+    listed: true, glyph: t.glyph, auto: !t.emoji,
+    ops: `<button class="btn small" data-tedit="${esc(t.name)}">編集</button>
+      <button class="btn small danger" data-tdel="${esc(t.name)}">削除…</button>`,
+  })).join("") + (unknown.length ? `<div class="dict-sub-title">一覧に無い種別（LLM が一覧の外から付けたもの・辞書で決めたもの）</div>`
+    + unknown.map((t) => row(t, "", {
+      listed: false, glyph: (st.type_glyphs || {})[t] || "🏷️", auto: true, badge: ' <span class="badge">一覧に無い</span>',
+      ops: `<button class="btn small" data-tadd="${esc(t)}">一覧に足す</button>
+        <button class="btn small" data-tdel="${esc(t)}">まとめる…</button>`,
+    })).join("") : "");
+  $("#dt-note").textContent = st.types_customized ? "種別の一覧を変更しています" : "標準の種別（13 種）を使っています";
+  $("#dt-reset").disabled = !st.types_customized;
+  const stale = st.stale || { count: 0, docs: [] };
+  const box = $("#dt-stale");
+  box.classList.toggle("hidden", !stale.count);
+  if (stale.count) {
+    const names = stale.docs.slice(0, 3).map((d) => d.title).join("・");
+    box.innerHTML = `<span>種別を足す・説明を変える前に LLM で読み込んだ文書が <b>${stale.count}</b> 件あります（${esc(names)}${stale.count > 3 ? " ほか" : ""}）。
+      新しい種別で拾わせるには読み直します。</span><button class="btn small primary" id="dt-reread">同じ LLM で読み直す</button>`;
+    $("#dt-reread").addEventListener("click", async () => {
+      if (!confirm(`${stale.count} 件の文書のグラフを、前と同じ LLM・方式で読み直します。\n文書の量によっては時間がかかります（文書タブで進み具合が分かります）。`)) return;
+      const r = await dictCall("reread", {});
+      if (r) dictMsg(`${r.reread} 件の読み直しを始めました（文書タブで進み具合が分かります）`);
+    });
+  }
+  const pane = $("#dict-types-list");
+  $$("[data-tedit]", pane).forEach((b) => b.addEventListener("click", () => {
+    const t = list.find((x) => x.name === b.dataset.tedit);
+    if (!t) return;
+    typeEditing = t.name;
+    $("#dt-name").value = t.name; $("#dt-desc").value = t.description; $("#dt-emoji").value = t.emoji || "";
+    $("#dt-emoji").placeholder = `空なら ${t.glyph}`;
+    $("#dt-save").textContent = "保存"; $("#dt-cancel").classList.remove("hidden");
+    $("#dt-name").focus();
+  }));
+  $$("[data-tdel]", pane).forEach((b) => b.addEventListener("click", () => {
+    const merge = b.closest(".dict-row").querySelector(".dt-merge");
+    merge.classList.remove("hidden");
+    const sel = merge.querySelector("select");
+    const fallback = [...sel.options].find((o) => ["概念", "その他"].includes(o.value));
+    if (fallback) sel.value = fallback.value;
+  }));
+  $$("[data-tcancel]", pane).forEach((b) => b.addEventListener("click", () => b.closest(".dt-merge").classList.add("hidden")));
+  $$("[data-tdo]", pane).forEach((b) => b.addEventListener("click", async () => {
+    const into = b.closest(".dt-merge").querySelector("select").value;
+    const r = await dictCall("type-delete", { name: b.dataset.tdo, into });
+    if (r) dictMsg(`種別「${b.dataset.tdo}」を「${into}」にまとめました`);
+  }));
+  $$("[data-tadd]", pane).forEach((b) => b.addEventListener("click", async () => {
+    const r = await dictCall("type-add", { name: b.dataset.tadd });
+    if (r) dictMsg(`種別「${b.dataset.tadd}」を一覧に足しました`);
+  }));
+}
+
+function resetTypeForm() {
+  typeEditing = null;
+  $("#dt-name").value = ""; $("#dt-desc").value = ""; $("#dt-emoji").value = ""; $("#dt-emoji").placeholder = "例: 🤝";
+  $("#dt-save").textContent = "追加"; $("#dt-cancel").classList.add("hidden");
+}
+
+async function dictCall(action, body) {
+  const r = await api(`/api/entity-dict/${action}`, body);
+  if (r.error) { dictMsg(r.error, true); return null; }
+  dictChanged = true;
+  renderDict(r);
+  return r;
+}
+
+$("#g-dict").addEventListener("click", () => openDict());
+$("#dict-close").addEventListener("click", closeDict);
+$$("#dict-tabs [data-dtab]").forEach((b) => b.addEventListener("click", () => showDictTab(b.dataset.dtab)));
+$("#de-cancel").addEventListener("click", resetDictForm);
+$("#de-save").addEventListener("click", async () => {
+  const name = $("#de-name").value.trim();
+  if (!name) { $("#de-name").focus(); return; }
+  const r = await dictCall("entry", { name, type: $("#de-type").value.trim(), aliases: $("#de-aliases").value,
+    description: $("#de-desc").value.trim(), match: $("#de-match").checked, old_key: dictEditing || "" });
+  if (r) { dictMsg(`「${r.entry.name}」を${dictEditing ? "保存" : "登録"}しました`); resetDictForm(); }
+});
+$("#de-bulk-add").addEventListener("click", async () => {
+  const r = await dictCall("bulk", { text: $("#de-bulk").value });
+  if (!r) return;
+  const b = r.bulk;
+  dictMsg(`${b.added} 件を登録、${b.updated} 件を更新${b.errors.length ? `。登録できなかった行: ${b.errors.join(" / ")}` : ""}`, b.errors.length > 0);
+  if (!b.errors.length) $("#de-bulk").value = "";
+});
+$("#de-export").addEventListener("click", () => {
+  const cell = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const rows = [["名前", "種別", "別名", "説明", "本文から探す"],
+    ...((dictState && dictState.entries) || []).map((e) => [e.name, e.type, e.aliases.join("|"), e.description, e.match ? "1" : "0"])];
+  const blob = new Blob(["﻿" + rows.map((r) => r.map(cell).join(",")).join("\r\n")], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "entity-dictionary.csv"; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+$("#dt-cancel").addEventListener("click", resetTypeForm);
+$("#dt-save").addEventListener("click", async () => {
+  const name = $("#dt-name").value.trim();
+  if (!name) { $("#dt-name").focus(); return; }
+  const editing = typeEditing;
+  const body = { name, description: $("#dt-desc").value.trim(), emoji: $("#dt-emoji").value.trim() };
+  const r = editing ? await dictCall("type-update", { old: editing, ...body }) : await dictCall("type-add", body);
+  if (!r) return;
+  dictMsg(editing ? (editing !== r.type.name ? `種別「${editing}」を「${r.type.name}」にしました（抽出済みのものも）` : `種別「${r.type.name}」を保存しました`)
+    : `種別「${r.type.name}」を足しました`);
+  resetTypeForm();
+});
+$("#dt-name").addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.isComposing) $("#dt-save").click(); });
+$("#dt-reset").addEventListener("click", async () => {
+  if (!confirm("種別の一覧を標準の 13 種に戻しますか？（名前の変更・まとめも取り消します。辞書でエンティティに決めた種別はそのまま）")) return;
+  if (await dictCall("type-reset", {})) dictMsg("標準の種別に戻しました");
+});
+$("#dx-save").addEventListener("click", async () => {
+  if (await dictCall("excludes", { names: $("#dx-text").value.split("\n") })) dictMsg("外す語を保存しました");
+});
+$("#dr-add").addEventListener("click", async () => {
+  const r = await dictCall("relation", { source: $("#dr-a").value, target: $("#dr-b").value, description: $("#dr-desc").value });
+  if (r) { dictMsg("関係を追加しました"); ["#dr-a", "#dr-b", "#dr-desc"].forEach((id) => { $(id).value = ""; }); }
+});
 
 $$("#g-view [data-view]").forEach((b) => b.addEventListener("click", () => {
   if (graphViewMode() === b.dataset.view) return;
@@ -1775,6 +2213,11 @@ $("#g-isolated").addEventListener("change", () => {
   graphView().setShowIsolated($("#g-isolated").checked); updateGraphHint(); renderLegend();
 });
 $("#g-color").addEventListener("change", () => { graphView().setColorMode($("#g-color").value); updateGraphHint(); renderLegend(); });
+$("#g-emoji").checked = !!store("dv-graph-emoji");
+$("#g-emoji").addEventListener("change", () => {
+  store("dv-graph-emoji", $("#g-emoji").checked);
+  applyGlyphs(); updateGraphHint(); renderLegend();
+});
 $("#g-fit").addEventListener("click", () => graphView().fit());
 $("#g-zoom-in").addEventListener("click", () => graphView().zoomBy(1.3));
 $("#g-zoom-out").addEventListener("click", () => graphView().zoomBy(1 / 1.3));

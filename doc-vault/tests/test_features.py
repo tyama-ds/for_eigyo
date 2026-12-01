@@ -7,6 +7,10 @@
   - グラフの作り方: 高速（説明なし）・語の共起（LLM なし）
   - 文字起こし: Whisper 互換 API への中継（ローカル既定・クラウドは許可制）
   - 旧データの移行: 読み込み結果の導入前の要約・グラフ・埋め込みを「以前の取り込み」として残す
+  - エンティティ辞書: 別名をまとめる・種別・外す語・本文から探す・関係の追加と削除・グラフ画面の手直し
+  - 種別の一覧: LLM への指示・名前の変更とまとめる（抽出済みにも当てる）・標準に戻す・読み直しの対象と読み直し
+  - 種別の絵文字（グラフの絵文字モード）: 標準の絵文字・名前からの推測・決めた絵文字・古い DB への列の追加
+  - 根拠マップ: 出典ごとに、一致した質問の語・GraphRAG でたどったエンティティ・DecisionRAG の道・フォルダを記録
 """
 from __future__ import annotations
 
@@ -27,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("DOCVAULT_QUIET", "1")
 
 import mock_llm  # noqa: E402
-from docvault import config, db, folders, graph, readings, speech, terms  # noqa: E402
+from docvault import config, db, entitydict, folders, graph, readings, speech, terms  # noqa: E402
 from docvault.indexer import INDEXER  # noqa: E402
 from docvault.retrieval import INDEX  # noqa: E402
 
@@ -404,6 +408,103 @@ class TestFeatures(unittest.TestCase):
         self.assertTrue({n["name"] for n in docs["nodes"]} <= titles)
 
 
+    def test_51_entity_dict_api_edits_graph_and_restores(self):
+        before = self.api("/api/graph?limit=2000")
+        node = max(before["nodes"], key=lambda n: (n["degree"], n["id"]))
+        r = self.api("/api/entity-dict/rename", {"key": node["id"], "name": node["name"], "to": "テスト用の正式名"})
+        self.assertTrue(r["ok"], r)
+        key = r["renamed"]["key"]
+        self.assertEqual(r["entries"][0]["name"], "テスト用の正式名")           # 辞書の一覧も返す
+        after = {n["id"]: n for n in self.api("/api/graph?limit=2000")["nodes"]}
+        self.assertNotIn(node["id"], after)
+        self.assertEqual((after[key]["name"], after[key]["dict"], after[key]["degree"]),
+                         ("テスト用の正式名", True, node["degree"]))
+        self.assertIn(node["name"], after[key]["aliases"])
+        self.api("/api/entity-dict/type", {"key": key, "name": "テスト用の正式名", "type": "注目"})
+        typed = {n["id"]: n for n in self.api("/api/graph?limit=2000")["nodes"]}
+        self.assertEqual(typed[key]["type"], "注目")
+        self.assertIn("注目", self.api("/api/entity-dict")["types"])
+        bad = self.api("/api/entity-dict/entry", {"name": "別の名前", "aliases": [node["name"]]})
+        self.assertIn("登録済み", bad["error"])
+        self.assertIn("error", self.api("/api/entity-dict/unknown", {}))
+        # グラフから外す → 外す語を空にすると元に戻る
+        self.api("/api/entity-dict/exclude", {"key": key, "name": "テスト用の正式名"})
+        gone = {n["id"] for n in self.api("/api/graph?limit=2000")["nodes"]}
+        self.assertNotIn(key, gone)
+        self.assertNotIn(node["id"], gone)
+        st = self.api("/api/entity-dict")
+        self.assertEqual(st["entries"], [])
+        self.assertEqual({x["name"] for x in st["excludes"]}, {"テスト用の正式名", node["name"]})
+        self.api("/api/entity-dict/excludes", {"names": []})
+        back = {n["id"]: n for n in self.api("/api/graph?limit=2000")["nodes"]}
+        self.assertEqual((back[node["id"]]["name"], back[node["id"]]["degree"]), (node["name"], node["degree"]))
+
+
+    def test_52_entity_types_api_and_reread(self):
+        g = self.api("/api/graph?limit=2000")                         # 絵文字モード用に、出てくる種別の絵文字
+        self.assertEqual(set(g["type_glyphs"]), {n["type"] for n in g["nodes"]})
+        self.assertEqual(g["type_glyphs"]["組織"], "🏢")
+        st = self.api("/api/entity-dict")
+        self.assertFalse(st["types_customized"])
+        self.assertEqual(st["stale"]["count"], 0)
+        self.assertGreater(st["type_counts"].get("組織", 0), 0)
+        # 名前の変更は、読み込み済みのグラフにもすぐ当たる（読み直しの対象にはならない）
+        r = self.api("/api/entity-dict/type-update", {"old": "組織", "name": "取引先"})
+        self.assertEqual(r["type"]["name"], "取引先")
+        self.assertNotIn("組織", r["type_counts"])
+        self.assertGreater(r["type_counts"].get("取引先", 0), 0)
+        self.assertEqual(r["stale"]["count"], 0)
+        self.assertIn("取引先", {n["type"] for n in self.api("/api/graph?limit=2000")["nodes"]})
+        self.assertIn("既に", self.api("/api/entity-dict/type-update", {"old": "取引先", "name": "人物"})["error"])
+        # 種別を足すと、LLM で読んだグラフが読み直しの対象になり、読み直すと新しい種別が LLM への指示に入る
+        r = self.api("/api/entity-dict/type-add", {"name": "顧客", "description": "製品を買う会社"})
+        stale = r["stale"]["count"]
+        self.assertGreater(stale, 0)
+        mock_llm.REQUESTS.clear()
+        r = self.api("/api/entity-dict/reread", {})
+        self.assertEqual(r["reread"], stale)
+        self.assertTrue(INDEXER.wait_idle(60))
+        self.assertEqual(self.api("/api/entity-dict")["stale"]["count"], 0)
+        prompts = [m.get("content", "") for q in mock_llm.REQUESTS for m in q["body"].get("messages", [])]
+        extract = [p for p in prompts if "[TASK:graph_extract" in p]
+        self.assertEqual(len({p.split("文書「")[1].split("」")[0] for p in extract}), stale)
+        self.assertTrue(all("  - 顧客: 製品を買う会社" in p and "/ 顧客" in p for p in extract))
+        # 標準に戻す
+        r = self.api("/api/entity-dict/type-reset", {})
+        self.assertFalse(r["types_customized"])
+        self.assertEqual(r["type_map"], {})
+        self.assertIn("組織", {n["type"] for n in self.api("/api/graph?limit=2000")["nodes"]})
+
+
+    def test_53_evidence_map_trace_on_sources(self):
+        chat = self.api("/api/chats", {"strategy": "custom", "methods": ["bm25", "vector", "graph", "decision"]})["chat"]
+        msg = self.ask(chat["id"], "北浜電機と SkyEdge S-2 の関係は？ 品質保証部の対応は？")
+        srcs = [x for x in msg["meta"]["sources"] if x["kind"] == "chunk"]
+        self.assertTrue(srcs)
+        docs = {d["id"]: d for d in self.api("/api/docs")["docs"]}
+        for x in srcs:
+            self.assertEqual(x["folder"], docs[x["doc_id"]]["folder"])
+            self.assertIn("terms", x["trace"])
+            body = graph.norm_key(x["snippet"] + " ".join(c["text"] for c in self.api(f"/api/docs/{x['doc_id']}/chunks")["chunks"]
+                                                           if c["id"] == x["chunk_id"]))
+            for t in x["trace"]["terms"]:                                  # 一致した語は本文に出てくる
+                self.assertIn(graph.norm_key(t), body)
+        # GraphRAG: 点数に効いたエンティティと、質問の種からの関係の道（種 → … → エンティティ）
+        g = [x["trace"]["graph"] for x in srcs if "graph" in x["trace"]]
+        self.assertTrue(g)
+        for tr in g:
+            self.assertTrue(tr["entities"] and tr["path"])
+            self.assertEqual(tr["path"][-1], tr["entities"][0])
+        self.assertTrue(any(any(n in ("北浜電機", "SkyEdge S-2", "品質保証部") for n in tr["path"][:1]) for tr in g))
+        # DecisionRAG: 段落ごとのたどった道（文書 → … → 段落と、各段の確率）
+        d = [x["trace"]["decision"] for x in srcs if "decision" in x["trace"]]
+        self.assertTrue(d)
+        for trail in d:
+            self.assertEqual(trail[-1]["kind"], "chunk")
+            self.assertIn("doc", [t["kind"] for t in trail])
+            self.assertTrue(all(0 <= t["p"] <= 1 for t in trail))
+
+
 class TestGraphGroups(unittest.TestCase):
     """フォルダのまとめ方と、共通のエンティティでつなぐ全体図（ありふれたエンティティは軽く数える）。"""
 
@@ -458,6 +559,311 @@ class TestGraphGroups(unittest.TestCase):
         docs = graph.group_payload(self.g, {d: d for d in self.folder_of}, kind="doc",
                                    color_of={d: f for d, f in self.folder_of.items()})
         self.assertEqual({n["folder"] for n in docs["nodes"]}, {"A", "A/x", "B"})
+
+
+class TestEntityDict(unittest.TestCase):
+    """エンティティ辞書とグラフ画面の手直し（グラフを組み立てるときに当て、抽出結果は書き換えない）。"""
+
+    TEXTS = {
+        "d1": "北浜電機の購買部と SkyEdge S-2 の追加発注を協議した。北電の担当は早瀬。AirFeeder は別の製品。",
+        "d2": "熱処理炉の点検で AirFeed の給電を試験した。品質保証部が確認した。",
+        "d3": "AirFeed は SkyEdge S-2 に搭載する。",
+    }
+    ENTS = {
+        "d1": ([("北浜電機", "組織"), ("北電", "組織"), ("SkyEdge S-2", "製品")],
+               [("北浜電機", "SkyEdge S-2"), ("北電", "SkyEdge S-2")]),
+        "d2": ([("熱処理炉", "設備"), ("品質保証部", "組織"), ("確認", "概念")],
+               [("熱処理炉", "品質保証部"), ("品質保証部", "確認")]),
+        "d3": ([("AirFeed", "製品"), ("SkyEdge S-2", "製品")], [("AirFeed", "SkyEdge S-2")]),
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        db.set_data_dir(Path(self.tmp.name))
+        for doc_id, text in self.TEXTS.items():
+            db.write("INSERT INTO documents(id,title,filename,ext,sha256,folder,sensitivity,created_at,updated_at)"
+                     " VALUES(?,?,?,?,?,?,?,0,0)", (doc_id, f"文書{doc_id}", f"{doc_id}.md", ".md", doc_id, "",
+                                                   "internal"))
+            db.write("INSERT INTO chunks(id,doc_id,ord,text) VALUES(?,?,0,?)", (f"{doc_id}#0", doc_id, text))
+            ents, rels = self.ENTS[doc_id]
+            graph.save_extraction(doc_id, f"{doc_id}#0", graph._clean_extraction({
+                "entities": [{"name": n, "type": t} for n, t in ents],
+                "relations": [{"source": a, "target": b, "description": f"{a}と{b}"} for a, b in rels]}))
+        self.sens = {d: "internal" for d in self.TEXTS}
+
+    def tearDown(self):
+        db.close()
+        self.tmp.cleanup()
+
+    def g(self):
+        return graph.get_graph(None, self.sens)
+
+    def rel(self, g, a, b):
+        ka, kb = graph.norm_key(a), graph.norm_key(b)
+        return g.relations.get((ka, kb) if ka <= kb else (kb, ka))
+
+    def test_aliases_merge_type_and_question_by_alias(self):
+        before = self.g()
+        self.assertIn(graph.norm_key("北電"), before.entities)
+        entitydict.save_entry({"name": "北浜電機", "type": "顧客", "aliases": "北電、北浜電機株式会社",
+                               "description": "主要顧客"})
+        g = self.g()
+        self.assertIsNot(g, before)                                   # 辞書を変えたらグラフを作り直す
+        self.assertNotIn(graph.norm_key("北電"), g.entities)
+        ent = g.entities[graph.norm_key("北浜電機")]
+        self.assertEqual((ent["name"], ent["type"], ent["dict"]), ("北浜電機", "顧客", True))
+        self.assertTrue(ent["description"].startswith("主要顧客"))
+        self.assertEqual(ent["aliases"], ["北電"])                     # 「北浜電機株式会社」は同じ照合キーなので省く
+        self.assertEqual(self.rel(g, "北浜電機", "SkyEdge S-2")["count"], 2)   # 北電の関係もまとまる
+        self.assertIn(graph.norm_key("北浜電機"), g.seed_entities("北電への発注は？", []))
+        node = next(n for n in g.to_payload()["nodes"] if n["name"] == "北浜電機")
+        self.assertEqual((node["dict"], node["aliases"]), (True, ["北電"]))
+        # 抽出結果は書き換えない（辞書を消せば元に戻る）
+        entitydict.delete_entry(graph.norm_key("北浜電機"))
+        self.assertIn(graph.norm_key("北電"), self.g().entities)
+
+    def test_excludes_remove_entity_and_its_relations(self):
+        entitydict.set_excludes("確認\n資料")
+        g = self.g()
+        self.assertNotIn(graph.norm_key("確認"), g.entities)
+        self.assertIsNone(self.rel(g, "品質保証部", "確認"))
+        self.assertEqual([x["name"] for x in entitydict.excludes()], ["確認", "資料"])
+        entitydict.set_excludes([])
+        self.assertIn(graph.norm_key("確認"), self.g().entities)
+
+    def test_match_in_text_adds_chunks_and_sentence_cooccurrence(self):
+        key = graph.norm_key("AirFeed")
+        self.assertEqual(self.g().entities[key]["chunks"], {"d3#0"})
+        entitydict.save_entry({"name": "AirFeed", "type": "製品"})          # 本文から探す（既定）
+        g = self.g()
+        ent = g.entities[key]
+        self.assertEqual(ent["chunks"], {"d2#0", "d3#0"})                   # LLM が拾わなかった d2 にも
+        self.assertEqual(ent["found"], 1)                                   # 「AirFeeder」は別の語（d1 は無し）
+        self.assertEqual(ent["docs"], {"d2", "d3"})
+        self.assertIsNotNone(self.rel(g, "AirFeed", "熱処理炉"))             # 同じ文に出てくる
+        self.assertEqual(self.rel(g, "AirFeed", "熱処理炉")["strength"], 3)
+        self.assertIsNone(self.rel(g, "AirFeed", "品質保証部"))             # 別の文
+        # 辞書にだけある語（LLM が1度も拾っていない）も本文から見つかればエンティティになる
+        entitydict.save_entry({"name": "購買部", "type": "組織", "description": "北浜電機の部署"})
+        ent = self.g().entities[graph.norm_key("購買部")]
+        self.assertEqual((ent["docs"], ent["type"]), ({"d1"}, "組織"))
+        self.assertTrue(ent["description"].startswith("北浜電機の部署"))
+        # 本文から探さない設定なら足さない
+        entitydict.save_entry({"name": "AirFeed", "type": "製品", "match": False}, old_key=key)
+        self.assertEqual(self.g().entities[key]["chunks"], {"d3#0"})
+
+    def test_rename_and_merge_from_graph(self):
+        hq = graph.norm_key("熱処理炉")
+        r = entitydict.rename(hq, "熱処理炉", "熱処理炉 A 号機")
+        self.assertFalse(r["merged"])
+        g = self.g()
+        self.assertNotIn(hq, g.entities)
+        self.assertEqual(g.entities[r["key"]]["name"], "熱処理炉 A 号機")
+        self.assertIn("熱処理炉", g.entities[r["key"]]["aliases"])
+        # ほかのエンティティと同じ名前にすると統合する（その間の関係は消え、ほかの関係は付け替わる）
+        qa = graph.norm_key("品質保証部")
+        r2 = entitydict.rename(qa, "品質保証部", "熱処理炉 A 号機")
+        self.assertTrue(r2["merged"])
+        self.assertEqual(r2["key"], r["key"])
+        g = self.g()
+        self.assertNotIn(qa, g.entities)
+        ent = g.entities[r["key"]]
+        self.assertEqual(set(ent["aliases"]), {"熱処理炉", "品質保証部"})
+        self.assertNotIn((r["key"], r["key"]), g.relations)
+        self.assertIsNotNone(self.rel(g, "熱処理炉 A 号機", "確認"))
+        # 自分の別名を正式名にする
+        r3 = entitydict.rename(r["key"], "熱処理炉 A 号機", "熱処理炉")
+        self.assertEqual((r3["key"], r3["merged"]), (hq, False))
+        ent = self.g().entities[hq]
+        self.assertEqual(ent["name"], "熱処理炉")
+        self.assertEqual(set(ent["aliases"]), {"熱処理炉 A 号機", "品質保証部"})
+        # 種別の変更
+        entitydict.set_type(hq, "熱処理炉", "重要設備")
+        self.assertEqual(self.g().entities[hq]["type"], "重要設備")
+        with self.assertRaises(ValueError):
+            entitydict.rename(hq, "熱処理炉", "  ")
+
+    def test_relations_added_and_hidden_and_exclude_dict_entity(self):
+        a, s2 = graph.norm_key("AirFeed"), graph.norm_key("SkyEdge S-2")
+        entitydict.hide_relation(a, s2, "AirFeed", "SkyEdge S-2")
+        self.assertIsNone(self.rel(self.g(), "AirFeed", "SkyEdge S-2"))
+        entitydict.add_relation("熱処理炉", "SkyEdge S-2", "筐体の熱処理", 8)
+        rel = self.rel(self.g(), "熱処理炉", "SkyEdge S-2")
+        self.assertTrue(rel["manual"])
+        self.assertEqual((rel["description"], rel["strength"]), ("筐体の熱処理", 8))
+        edge = next(e for e in self.g().to_payload()["edges"] if e["manual"])
+        self.assertEqual({edge["source"], edge["target"]}, {graph.norm_key("熱処理炉"), s2})
+        self.assertEqual(len(entitydict.relations()), 2)
+        entitydict.delete_relation(s2, a)                                 # 取り消し（向きは問わない）
+        self.assertIsNotNone(self.rel(self.g(), "AirFeed", "SkyEdge S-2"))
+        with self.assertRaises(ValueError):
+            entitydict.add_relation("熱処理炉", "熱処理炉")
+        # 辞書のエンティティをグラフから外すと、名前と別名をまとめて外す語にする
+        entitydict.save_entry({"name": "北浜電機", "aliases": ["北電"]})
+        entitydict.exclude_entity(graph.norm_key("北浜電機"), "北浜電機")
+        g = self.g()
+        self.assertNotIn(graph.norm_key("北浜電機"), g.entities)
+        self.assertNotIn(graph.norm_key("北電"), g.entities)
+        self.assertEqual(entitydict.entries(), [])
+        self.assertEqual({x["name"] for x in entitydict.excludes()}, {"北浜電機", "北電"})
+        # 登録し直すと、外す語から消える
+        entitydict.save_entry({"name": "北浜電機"})
+        self.assertIn(graph.norm_key("北浜電機"), self.g().entities)
+
+    def test_matcher_word_boundaries_spaces_and_longest(self):
+        rx = entitydict._terms_regex(["airfeed", "skyedge s-2", "北浜電機", "北浜"])
+        found = lambda t: [m.group(0) for m in rx.finditer(t)]  # noqa: E731
+        self.assertEqual(found("XAirFeed と AirFeeder"), [])                 # 英数字の語は単語の区切りで
+        self.assertEqual(found("AirFeed は"), ["AirFeed"])
+        self.assertEqual(found("SKYEDGE  S-2 と SkyEdgeS-2"), ["SKYEDGE  S-2", "SkyEdgeS-2"])  # 大小・空白
+        self.assertEqual(found("北浜電機の件と北浜の件"), ["北浜電機", "北浜"])  # 長いほうを優先
+
+    def test_type_list_prompt_rename_merge_reset(self):
+        nk = graph.norm_key
+        std = graph.ENTITY_TYPES
+        self.assertEqual(entitydict.types_prompt(), std)              # 標準のままなら従来の指示と同じ
+        self.assertFalse(entitydict.types_customized())
+        v0 = entitydict.types_version()
+        entitydict.add_type("顧客", "当社の製品を買う会社")
+        self.assertTrue(entitydict.types_customized())
+        self.assertEqual(entitydict.types_version(), v0 + 1)
+        prompt = entitydict.types_prompt()
+        self.assertTrue(prompt.startswith(std + " / 顧客"))
+        self.assertIn("\n  - 顧客: 当社の製品を買う会社", prompt)
+        with self.assertRaisesRegex(ValueError, "既に"):
+            entitydict.add_type("顧客")
+
+        class FakeLLM:                                               # LLM への指示に入ることを確かめる
+            prompts = []
+
+            def chat_json(self, profile, prompt, **kw):
+                self.prompts.append(prompt)
+                return {"entities": [{"name": "北浜電機", "type": "顧客"}], "relations": []}, \
+                    {"finish": "stop", "seconds": 0.1, "reason": ""}
+        fake = FakeLLM()
+        data, _ = graph.extract_chunk(fake, "local", "internal", "文書", {"text": "北浜電機に納入", "locator": ""})
+        self.assertIn("種別は次から選ぶ: " + std + " / 顧客\n  - 顧客: 当社の製品を買う会社", fake.prompts[0])
+        self.assertEqual(data["entities"][0]["type"], "顧客")
+        # 名前の変更: 抽出済みの種別・辞書の行にもすぐ当てる（読み直し不要なので版は上げない）
+        entitydict.save_entry({"name": "北浜電機", "type": "組織", "match": False})
+        entitydict.update_type("組織", "取引先")
+        g = self.g()
+        self.assertEqual(g.entities[nk("北浜電機")]["type"], "取引先")
+        self.assertEqual(g.entities[nk("品質保証部")]["type"], "取引先")    # LLM が「組織」と付けたもの
+        self.assertEqual(entitydict.get(nk("北浜電機"))["type"], "取引先")
+        self.assertEqual(entitydict.types_version(), v0 + 1)
+        self.assertIn("取引先", entitydict.types_prompt())
+        self.assertNotIn("組織", entitydict.types_prompt())
+        # もう一度変えても、元の種別から届く
+        entitydict.update_type("取引先", "相手先")
+        self.assertEqual(self.g().entities[nk("品質保証部")]["type"], "相手先")
+        self.assertEqual(entitydict.type_map(), {"組織": "相手先", "取引先": "相手先"})
+        # 元の名前に戻すと付け替えもやめる
+        entitydict.update_type("相手先", "組織")
+        self.assertEqual(entitydict.type_map(), {"取引先": "組織", "相手先": "組織"})
+        self.assertEqual(self.g().entities[nk("品質保証部")]["type"], "組織")
+        # まとめる（一覧から削除）
+        entitydict.delete_type("設備", "製品")
+        self.assertEqual(self.g().entities[nk("熱処理炉")]["type"], "製品")
+        self.assertNotIn("設備", [t["name"] for t in entitydict.entity_types()])
+        with self.assertRaisesRegex(ValueError, "まとめ先"):
+            entitydict.delete_type("製品", "設備")
+        entitydict.delete_type("部署", "組織")                            # 一覧に無い種別（LLM が付けた種別）も
+        self.assertEqual(entitydict.type_map()["部署"], "組織")
+        # 説明の変更は読み直しで効くので版を上げる
+        entitydict.update_type("顧客", "顧客", "買う会社")
+        self.assertEqual(entitydict.types_version(), v0 + 2)
+        # 標準に戻す
+        entitydict.reset_types()
+        self.assertEqual((entitydict.types_prompt(), entitydict.type_map()), (std, {}))
+        self.assertEqual(self.g().entities[nk("熱処理炉")]["type"], "設備")
+        self.assertEqual(entitydict.types_version(), v0 + 3)
+
+    def test_type_emoji_defaults_guess_and_edit(self):
+        d = entitydict.default_emoji
+        self.assertEqual((d("組織"), d("人物"), d("規格・法令"), d("概念")), ("🏢", "👤", "📜", "💡"))
+        # 利用者が足した種別は名前から推し量る（「部品」は部署、「社員」は会社にしない）
+        self.assertEqual([d(t) for t in ("取引先", "競合", "案件", "品質保証部", "部品", "社員", "不具合")],
+                         ["🤝", "⚔️", "💼", "👥", "📦", "👤", "⚠️"])
+        self.assertEqual(d("なにか"), entitydict.DEFAULT_EMOJI)
+        types = {t["name"]: t for t in entitydict.entity_types()}
+        self.assertEqual((types["組織"]["emoji"], types["組織"]["glyph"]), ("", "🏢"))
+        v0 = entitydict.types_version()
+        # 名前を変えると、決めていなければ新しい名前から選び直す
+        entitydict.update_type("組織", "取引先")
+        self.assertEqual(entitydict.type_glyphs(["取引先"]), {"取引先": "🤝"})
+        # 決めた絵文字が優先。絵文字だけの変更は読み直しの対象にしない
+        t = entitydict.update_type("取引先", "取引先", emoji=" 🏭 ")
+        self.assertEqual((t["emoji"], t["glyph"]), ("🏭", "🏭"))
+        self.assertEqual(entitydict.types_version(), v0)
+        self.assertEqual(entitydict.add_type("顧客", emoji="🛒")["glyph"], "🛒")
+        self.assertEqual(entitydict.type_glyphs(["取引先", "顧客", "部署", ""]),
+                         {"取引先": "🏭", "顧客": "🛒", "部署": "👥"})   # 一覧に無い種別も推し量る
+        # 空にすると自動に戻る
+        self.assertEqual(entitydict.update_type("取引先", "取引先", emoji="")["glyph"], "🤝")
+        self.assertEqual(entitydict.state()["type_list"][0]["glyph"], "🤝")
+
+    def test_type_emoji_column_added_to_old_database(self):
+        db.close()
+        old = Path(self.tmp.name) / "old"
+        old.mkdir()
+        c = sqlite3.connect(old / "docvault.sqlite3")
+        c.execute("CREATE TABLE entity_types (name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', "
+                  "ord INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL)")       # 絵文字の列が無かった版
+        c.execute("INSERT INTO entity_types VALUES ('取引先', '', 0, 0)")
+        c.commit()
+        c.close()
+        db.set_data_dir(old)
+        self.assertEqual(entitydict.entity_types(), [{"name": "取引先", "description": "", "emoji": "", "glyph": "🤝"}])
+        self.assertEqual(entitydict.update_type("取引先", "取引先", emoji="🏢")["glyph"], "🏢")
+
+    def test_stale_readings_only_llm_graphs_after_adding_types(self):
+        r = readings.start("d1", "graph", {"profile": "local", "provider": "openai", "model": "m",
+                                           "endpoint": "http://h"}, "standard")
+        readings.update_data(r["id"], types_version=entitydict.types_version())
+        readings.finish(r["id"], "done")
+        t = readings.start("d2", "graph", readings.terms_identity(), "terms")
+        readings.finish(t["id"], "done")
+        self.assertEqual(entitydict.stale_readings(), [])
+        entitydict.update_type("組織", "取引先")                          # 名前の変更だけなら読み直し不要
+        self.assertEqual(entitydict.stale_readings(), [])
+        entitydict.add_type("顧客")
+        stale = entitydict.stale_readings()
+        self.assertEqual([x["doc_id"] for x in stale], ["d1"])         # 語の共起・手動のグラフは対象外
+        readings.update_data(r["id"], types_version=entitydict.types_version())
+        self.assertEqual(entitydict.stale_readings(), [])
+
+    def test_explain_chunks_path_from_seed(self):
+        g = self.g()
+        seeds = {graph.norm_key("北浜電機"): 1.0}
+        rank = g.ppr(seeds)
+        ex = g.explain_chunks(seeds, rank, ["d3#0", "d1#0"])
+        # d3 の段落は AirFeed・SkyEdge S-2。種（北浜電機）から SkyEdge S-2 を経由してたどる
+        self.assertEqual(ex["d3#0"]["path"][0], "北浜電機")
+        self.assertIn(ex["d3#0"]["path"][-1], ex["d3#0"]["entities"][:1])
+        self.assertEqual(ex["d3#0"]["path"][:2], ["北浜電機", "SkyEdge S-2"])
+        for cid in ("d1#0", "d3#0"):                                      # 道は種から始まり、いちばん効いたエンティティで終わる
+            self.assertEqual(ex[cid]["path"][0], "北浜電機")
+            self.assertEqual(ex[cid]["path"][-1], ex[cid]["entities"][0])
+        self.assertEqual(g.explain_chunks({graph.norm_key("熱処理炉"): 1.0}, g.ppr({graph.norm_key("熱処理炉"): 1.0}),
+                                          ["d2#0"])["d2#0"]["path"][0], "熱処理炉")
+
+    def test_conflicts_and_bulk(self):
+        entitydict.save_entry({"name": "北浜電機", "aliases": "北電"})
+        with self.assertRaisesRegex(ValueError, "北浜電機"):
+            entitydict.save_entry({"name": "北浜グループ", "aliases": "北電"})
+        with self.assertRaisesRegex(ValueError, "登録済み"):
+            entitydict.save_entry({"name": "北浜電機株式会社"})
+        r = entitydict.bulk_add("名前,種別,別名\n北浜電機,顧客,KHD|北浜\nSkyEdge S-2\t製品\tS-2\n"
+                                "# コメント\n北浜グループ,組織,北電\n")
+        self.assertEqual((r["added"], r["updated"]), (1, 1))
+        self.assertEqual(len(r["errors"]), 1)
+        self.assertIn("5 行目", r["errors"][0])
+        e = entitydict.get(graph.norm_key("北浜電機"))
+        self.assertEqual((e["type"], e["aliases"]), ("顧客", ["北電", "KHD", "北浜"]))
+        st = entitydict.state()
+        self.assertIn("顧客", st["types"])
+        self.assertIn("組織", st["types"])
 
 
 class TestTerms(unittest.TestCase):
