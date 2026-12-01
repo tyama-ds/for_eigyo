@@ -18,7 +18,7 @@ import re
 import time
 from typing import Iterator
 
-from . import db, decision, decision_api, folders, graph, ragopts
+from . import db, decision, decision_api, folders, graph, ragopts, terms
 from .config import embed_space, load_config
 from .llm import LLM, LLMError, strip_think
 from .retrieval import INDEX, load_chunks
@@ -296,7 +296,7 @@ def retrieve(ctx: Ctx, plan: dict, allowed: set[str], doc_sens: dict[str, str]) 
     q = plan["standalone"]
     query_text = " ".join([q, *plan["keywords"]])
     ev = {"passages": [], "graph": None, "communities": [], "doc_summaries": [], "via": [],
-          "decision": None, "why": {}, "methods": []}
+          "decision": None, "why": {}, "methods": [], "trace": new_trace(plan)}
     fusion = Fusion()
     opts = ctx.opts
 
@@ -325,6 +325,7 @@ def retrieve(ctx: Ctx, plan: dict, allowed: set[str], doc_sens: dict[str, str]) 
                           "hits": len(res["hits"]), "error": res["error"],
                           "choice": res["choice"], "judges": res["judges"],
                           "api": res["api"]}
+        ev["trace"]["decision"] = res.get("trails") or {}
         if res["error"]:
             ctx.warnings.append(f"DecisionRAG: {res['error']}")
         if res["api"] and res["api"]["refusals"]:
@@ -395,6 +396,7 @@ def retrieve(ctx: Ctx, plan: dict, allowed: set[str], doc_sens: dict[str, str]) 
             if seeds:
                 rank = g.ppr(seeds)
                 graph_ranked = g.rank_chunks(rank, k=k * 3)
+                ev["trace"]["graph"] = g.explain_chunks(seeds, rank, [cid for cid, _ in graph_ranked])
                 if graph_ranked:
                     # relation は グラフを主、他は補助として融合
                     fusion.add("GraphRAG（グラフ PPR）", graph_ranked, 1.5 if plan["type"] == "relation" else 0.8,
@@ -652,23 +654,61 @@ def rerank(ctx: Ctx, question: str, passages: list[dict], k: int, why: dict | No
 
 # ---------------------------------------------------------------- 回答
 
+def new_trace(plan: dict) -> dict:
+    """根拠マップ用の記録。質問の語（ルーターのキーワード・対象と、質問文から拾った語）と、段落ごとの
+    GraphRAG の経由・DecisionRAG の道。出典を作るときに、出典ごとの trace にまとめる。"""
+    seen, words = set(), []
+    for t in [*plan.get("entities", []), *plan.get("keywords", []), *terms.find_terms(plan.get("standalone", ""))]:
+        k = graph.norm_key(t)
+        if len(k) >= 2 and k not in seen and len(t) <= 40:
+            seen.add(k)
+            words.append(t)
+    return {"terms": words[:16], "graph": {}, "decision": {}}
+
+
+def _matched_terms(words: list[str], text: str, limit: int = 4) -> list[str]:
+    """質問の語のうち、本文に出てくるもの（表記ゆれは norm_key でそろえる）。長い語を優先。"""
+    body = graph.norm_key(text)
+    hits = [w for w in words if graph.norm_key(w) in body]
+    hits.sort(key=lambda w: -len(w))
+    out: list[str] = []
+    for w in hits:                                     # 「SkyEdge」と「SkyEdge S-2」のような重なりは長い方だけ
+        if not any(graph.norm_key(w) in graph.norm_key(o) for o in out):
+            out.append(w)
+    return out[:limit]
+
+
 def build_context(ev: dict) -> tuple[str, list[dict]]:
-    """回答プロンプトの参考資料ブロックと、出典リスト（番号つき）を作る。"""
+    """回答プロンプトの参考資料ブロックと、出典リスト（番号つき）を作る。
+
+    出典には根拠マップ用に folder（文書のフォルダ）と trace（一致した質問の語・GraphRAG の経由・
+    DecisionRAG の道）を付ける。
+    """
     blocks, sources = [], []
+    tr = ev.get("trace") or {}
+    words = tr.get("terms") or []
+    folder_of = {d["id"]: d["folder"] for d in db.list_docs()}
     for i, p in enumerate(ev["passages"], 1):
         head = f"[S{i}] 文書「{p['doc_title']}」{p['locator']}" + \
                (f"（{p['heading'][:40]}）" if p.get("heading") else "")
         blocks.append(f"{head}\n{p['text'][:1800]}")
         why = dict((ev.get("why") or {}).get(p["id"]) or {})
         why["position"] = i
+        trace = {"terms": _matched_terms(words, p["text"])}
+        if (tr.get("graph") or {}).get(p["id"]):
+            trace["graph"] = tr["graph"][p["id"]]
+        if (tr.get("decision") or {}).get(p["id"]):
+            trace["decision"] = tr["decision"][p["id"]]
         sources.append({"ref": f"S{i}", "kind": "chunk", "doc_id": p["doc_id"],
                         "doc_title": p["doc_title"], "locator": p["locator"], "page": p["page"],
-                        "chunk_id": p["id"], "ext": p.get("ext", ""),
-                        "snippet": p["text"][:300], "sensitivity": p["sensitivity"], "why": why})
+                        "chunk_id": p["id"], "ext": p.get("ext", ""), "folder": folder_of.get(p["doc_id"], ""),
+                        "snippet": p["text"][:300], "sensitivity": p["sensitivity"], "why": why, "trace": trace})
     for i, d in enumerate(ev["doc_summaries"], 1):
         blocks.append(f"[D{i}] 文書「{d['title']}」の要約\n{d['summary'][:1500]}")
         summary_reading = (d.get("flags") or {}).get("summary_label") or ""
         sources.append({"ref": f"D{i}", "kind": "doc", "doc_id": d["id"], "doc_title": d["title"],
+                        "folder": folder_of.get(d["id"], ""),
+                        "trace": {"terms": _matched_terms(words, f"{d['title']} {d['summary']}")},
                         "locator": "文書要約", "page": None, "snippet": d["summary"][:300],
                         "sensitivity": d["sensitivity"], "ext": d["ext"],
                         "why": {"position": i, "signals": [{

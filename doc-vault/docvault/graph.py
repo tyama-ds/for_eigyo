@@ -404,6 +404,41 @@ class KnowledgeGraph:
                 break
         return rank
 
+    def explain_chunks(self, seeds: dict[str, float], rank: dict[str, float], chunk_ids,
+                       *, top: int = 3, max_hops: int = 4) -> dict[str, dict]:
+        """根拠マップ用: 段落ごとに、点数に効いたエンティティ（上位 top 件）と、質問の種のエンティティから
+        そこまでの関係の道（名前の列。種 → … → エンティティ）を返す。
+
+        PPR は確率の伝播なので「この道を通った」とは言い切れないが、種から最短でつながる道を示す
+        （画面では「関係をたどって」と表示する）。種からの探索は 1 回だけ（複数の種から同時に幅優先）。
+        """
+        prev: dict[str, str | None] = {s: None for s in seeds if s in self.entities}
+        frontier = list(prev)
+        for _ in range(max_hops):
+            nxt = []
+            for node in frontier:
+                for nb in sorted(self.adj.get(node, {}), key=lambda x: -self.adj[node][x]):
+                    if nb not in prev:
+                        prev[nb] = node
+                        nxt.append(nb)
+            frontier = nxt
+            if not frontier:
+                break
+        out: dict[str, dict] = {}
+        for cid in chunk_ids:
+            keys = [k for k in self.chunk_entities.get(cid, ()) if rank.get(k, 0) > 0]
+            if not keys:
+                continue
+            keys.sort(key=lambda k: (-rank[k] / math.log(2 + len(self.entities[k]["chunks"])), k))
+            best = keys[0]
+            path, node = [], best if best in prev else None
+            while node is not None:
+                path.append(self.entities[node]["name"])
+                node = prev[node]
+            out[cid] = {"entities": [self.entities[k]["name"] for k in keys[:top]],
+                        "path": path[::-1] or [self.entities[best]["name"]]}
+        return out
+
     def rank_chunks(self, rank: dict[str, float], k: int = 20) -> list[tuple[str, float]]:
         """エンティティの PPR スコアをチャンクへ伝播（出現エンティティの和、頻出語は割引）。"""
         scores: dict[str, float] = defaultdict(float)

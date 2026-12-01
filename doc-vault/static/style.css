@@ -367,6 +367,35 @@ body.dragging-docs .folder { background: rgba(167,139,250,.06); }
 
 /* ---------------- 相談先の選択・文書の情報 ---------------- */
 .modal-box.wide-box { width: min(860px, 100%); }
+
+/* ---------------- 根拠マップ（evidencemap.js） ---------------- */
+.modal-box.emap-box { width: min(1280px, 100%); max-height: 94vh; }
+.emap-qa { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: 12px; margin: 8px 0 10px; }
+.emap-q { background: #22304d; border-radius: 12px 12px 4px 12px; padding: 8px 12px; font-size: 14px; align-self: start; }
+.emap-a { background: var(--bg2); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; font-size: 14px; line-height: 1.7; max-height: 9.5em; overflow: auto; }
+.emap-a .sent { border-radius: 4px; transition: background .2s; }
+.emap-a .sent.on { background: #2b3a5c; }
+.emap-cite { display: inline-block; border: 0; border-radius: 6px; padding: 0 6px; margin: 0 2px; font: 700 12px inherit; font-family: inherit; color: #0b1020; cursor: pointer; line-height: 1.6; }
+.emap-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+.emap-views { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; }
+.emap-views .seg { flex: none; white-space: nowrap; }
+.emap-views i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
+.emap-speed { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; }
+.emap-mapbox { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: radial-gradient(ellipse at 50% 40%, #18213a 0, #121827 70%); }
+.emap-mapbox svg { display: block; }
+.emap-mapbox text { font-family: "Noto Sans JP", "Hiragino Sans", "Yu Gothic UI", "Meiryo", system-ui, sans-serif; }
+.em-edge { fill: none; stroke-linecap: round; transition: opacity .25s; }
+.em-node rect { transition: opacity .25s; }
+.em-click { cursor: pointer; }
+.em-dim { opacity: .16; }
+.emap-steps { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; counter-reset: st; }
+.emap-steps li { counter-increment: st; display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 8px; align-items: start; font-size: 13px; color: #c8d1e6; padding: 5px 8px; border-radius: 8px; cursor: pointer; }
+.emap-steps li::before { content: counter(st); display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--card); border: 1px solid var(--border); font-size: 12px; font-weight: 700; }
+.emap-steps li.now { background: #22304d; color: #fff; }
+.emap-steps li.now::before { background: var(--accent); color: #0b1020; border-color: var(--accent); }
+.sources-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+@media (max-width: 760px) { .emap-qa { grid-template-columns: minmax(0, 1fr); } }
+@media (prefers-reduced-motion: reduce) { .em-edge, .em-node rect, .emap-a .sent { transition: none; } }
 .scope-pick { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 8px; }
 .scope-col { min-width: 0; }
 .scope-list { max-height: 46vh; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 4px; }
