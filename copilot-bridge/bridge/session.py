@@ -26,6 +26,27 @@ def fingerprint(messages: list[dict]) -> str:
     return h[:12]
 
 
+def split_instructions(messages: list[dict]) -> tuple[list[dict], list[dict]]:
+    """(先頭に並ぶ指示（system / developer）, その後の会話)。"""
+    n = 0
+    while n < len(messages) and messages[n]["role"] in ("system", "developer"):
+        n += 1
+    return messages[:n], messages[n:]
+
+
+def continues_at(sent: list[dict], norm: list[dict], own_records: bool = False) -> int:
+    """norm が sent の続きなら、新しく増えた分が始まる位置。続きでなければ -1。"""
+    if not sent or len(sent) >= len(norm):
+        return -1
+    if all(same_message(a, b) for a, b in zip(sent, norm)):
+        return len(sent)
+    last = len(sent) - 1
+    if (own_records and sent[last]["role"] == "assistant" and norm[last]["role"] == "assistant"
+            and all(same_message(a, b) for a, b in zip(sent[:last], norm))):
+        return last
+    return -1
+
+
 class Session:
     def __init__(self, fp: str):
         self.id = f"s{next(_counter)}"
@@ -33,6 +54,7 @@ class Session:
         self.key: str | None = None   # 呼び出し元が付けた会話 ID（X-Conversation-Id）
         self.sent: list[dict] = []   # Copilot の今の会話に送った（正規化済み）message 列
         self.worker_id: str | None = None   # 最後に使った担当（続きを送れるかは pool が判定）
+        self.chat_address: str | None = None   # この会話の Copilot 側のアドレス（別のウインドウでも開き直せる）
         self.created = time.time()
         self.last_used = self.created
         self.turns = 0
@@ -76,13 +98,18 @@ class SessionStore:
                     self._prune()
                     return s, norm, []
                 s.last_used = time.time()
-                if s.sent and len(s.sent) < len(norm) and all(same_message(a, b) for a, b in zip(s.sent, norm)):
-                    return s, norm, norm[len(s.sent):]
-                last = len(s.sent) - 1
-                if (own_records and s.sent and len(s.sent) < len(norm)
-                        and s.sent[last]["role"] == "assistant" and norm[last]["role"] == "assistant"
-                        and all(same_message(a, b) for a, b in zip(s.sent[:last], norm))):
-                    return s, norm, norm[last:]
+                at = continues_at(s.sent, norm, own_records)
+                if at >= 0:
+                    return s, norm, norm[at:]
+                # 実機での様子: 呼び出し元（agent-workbench）の指示は、作業の進み具合で変わる（計画の前後、使える操作の
+                # 一覧など）。指示が 1 文字でも変わると「別の会話」と見て、毎回新しい Copilot 会話を作り、履歴を
+                # 切り詰めて送り直していた。会話 ID が同じで、指示より後の会話が続きになっていれば、同じ会話のまま
+                # 「今の指示」と増えた分を送る（差分の先頭が指示になる）。
+                old_lead, old_rest = split_instructions(s.sent)
+                new_lead, new_rest = split_instructions(norm)
+                at = continues_at(old_rest, new_rest, own_records)
+                if at >= 0 and new_lead:
+                    return s, norm, new_lead + new_rest[at:]
                 s.sent = []
                 return s, norm, []
             best: Session | None = None

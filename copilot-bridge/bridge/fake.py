@@ -28,9 +28,25 @@ class FakeWorker(Worker):
         self.sent_texts: list[str] = []
         self._lock = threading.Lock()
 
+    # テスト用: True にすると、会話ごとのアドレスを持つ画面（開き直せる）をまねる。既定は持たない画面
+    addresses = False
+    known_chats: set = set()
+
     def new_chat(self, model: str | None = None) -> None:
         self.chats += 1
         self.models_selected.append(model)
+        self.address = f"fake://chat/{self.id}/{self.chats}"
+        type(self).known_chats.add(self.address)
+
+    def chat_address(self) -> str | None:
+        return getattr(self, "address", None) if type(self).addresses else None
+
+    def open_chat(self, address: str) -> bool:
+        if not type(self).addresses or address not in type(self).known_chats:
+            return False
+        self.address = address
+        self.reopened = getattr(self, "reopened", 0) + 1
+        return True
 
     def send(self, text: str) -> str:
         with self._lock:

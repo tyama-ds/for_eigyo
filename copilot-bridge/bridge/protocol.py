@@ -306,6 +306,88 @@ def render_tools(tools: list | None) -> str:
     return "\n".join(lines)
 
 
+# 続きの会話で、指示だけが新しくなったときの前置きと締め
+UPDATED = "【指示の更新】ここから下が現在の指示です（これまでの指示と置き換えます）。これまでの会話はそのまま続いています。"
+UPDATED_END = "【指示の更新 ここまで】"
+UPDATED_EN = "[Updated instructions] The text below replaces the earlier instructions. The conversation so far continues."
+UPDATED_END_EN = "[End of updated instructions]"
+OMITTED = "…（これより前の古いやり取り {n} 件は、長さの都合で省略しました。必要なら、操作で確かめ直してください）…"
+OMITTED_EN = "... ({n} older turns before this point were left out for length. Check again with an operation if you need them.) ..."
+
+
+# 1 回の投稿に収まらない長い送信を、切り詰めずに何通かに分けて送るときの前置き
+SPLIT_PART = "【分割送信 {i}/{n}】長い内容を {n} 通に分けて送っています。これはその {i} 通目です。まだ作業も回答もせず、「了解」とだけ返してください。"
+SPLIT_LAST = "【分割送信 {n}/{n}・最後】ここまでの {n} 通をつなげたものが、1 つの送信です。全体を踏まえて答えてください。"
+SPLIT_PART_EN = "[Part {i} of {n}] A long message is being sent in {n} parts; this is part {i}. Do not work or answer yet: reply only \"OK\"."
+SPLIT_LAST_EN = "[Part {n} of {n}, the last] The {n} parts together are one message. Answer with all of it in view."
+
+
+def split_post(text: str, limit: int, lang: str = "ja") -> list[str]:
+    """1 回の投稿の上限（limit 文字）を超える送信文を、何通かに分ける。超えなければそのまま 1 通。
+
+    実機での様子: 長い送信は真ん中を省いて 1 通に収めていたため、大事な指示や文脈が抜け落ちて、その後の作業が
+    おかしくなった。省く代わりに分けて送る。切れ目は段落（なければ行）の境目にし、最後の 1 通以外は「了解」と
+    だけ答えてもらう（その返事は読み捨てる）。
+    """
+    if limit <= 0 or len(text) <= limit:
+        return [text]
+    room, chunks, rest = max(1000, limit - 300), [], text
+    while len(rest) > room:
+        cut = rest.rfind("\n\n", room // 2, room)
+        if cut < 0:
+            cut = rest.rfind("\n", room // 2, room)
+        if cut < 0:
+            chunks.append(rest[:room])
+            rest = rest[room:]
+            continue
+        chunks.append(rest[:cut])
+        rest = rest[cut:].lstrip("\n")
+    if rest:
+        chunks.append(rest)
+    n = len(chunks)
+    part, last = (SPLIT_PART_EN, SPLIT_LAST_EN) if lang == "en" else (SPLIT_PART, SPLIT_LAST)
+    return [(last if index == n else part).replace("{i}", str(index)).replace("{n}", str(n)) + "\n\n" + chunk
+            for index, chunk in enumerate(chunks, 1)]
+
+
+def _is_result(msg: dict) -> bool:
+    """操作の結果（ツール結果）か。呼び出し元が自分の記録の形（user の中の JSON）で送るものも含む。"""
+    text = msg.get("text", "")
+    return msg["role"] == "tool" or (msg["role"] == "user" and text.startswith('{"awb_history"')
+                                     and '"role":"tool"' in text[:120])
+
+
+def fit_turns(messages: list[dict], limit: int, *, max_tool_result_chars: int = 0, lang: str = "ja") -> str:
+    """会話を limit 文字に収めて文章にする。収まらないときは、最初の依頼と、新しいほうから入るだけを残す。
+
+    実機での様子: 文章の途中で真ん中を切り落としていたため、操作の依頼とその結果が泣き別れになり、直前に何を
+    したかが残らないことがあった。切るのは発言の境目で、古いほうから落とす（最初の依頼は残す）。
+    """
+    turns = [(m, render_turn(m, max_tool_result_chars=max_tool_result_chars)) for m in messages]
+    turns = [(m, text) for m, text in turns if text]
+    whole = "\n\n".join(text for _, text in turns)
+    if limit <= 0 or len(whole) <= limit or not turns:
+        return whole
+    first = next((i for i, (m, _) in enumerate(turns) if m["role"] == "user"), 0)
+    head = _clip_middle("\n\n".join(text for _, text in turns[:first + 1]), max(400, limit // 3))
+    marker = OMITTED_EN if lang == "en" else OMITTED
+    budget = limit - len(head) - len(marker) - 8
+    rest, tail = turns[first + 1:], []
+    for m, text in reversed(rest):
+        if len(text) + 2 > budget:
+            break
+        tail.insert(0, (m, text))
+        budget -= len(text) + 2
+    # 依頼が落ちて結果だけが先頭に残らないようにする
+    while len(tail) > 1 and _is_result(tail[0][0]):
+        tail.pop(0)
+    if not tail and rest:
+        tail = [(rest[-1][0], _clip_middle(rest[-1][1], max(400, budget)))]   # いちばん新しい発言は、長くても残す
+    omitted = len(rest) - len(tail)
+    parts = [head] + ([marker.replace("{n}", str(omitted))] if omitted > 0 else []) + [text for _, text in tail]
+    return "\n\n".join(parts)
+
+
 def _clip_middle(text: str, limit: int) -> str:
     if limit <= 0 or len(text) <= limit:
         return text
@@ -344,28 +426,31 @@ def _args_obj(args: str):
 
 def render_opening(messages: list[dict], tools: list | None, *,
                    max_tool_result_chars: int = 0, max_chars: int = 0, lang: str = "ja",
-                   own_format: bool = False) -> str:
+                   own_format: bool = False, min_history_chars: int = 0) -> str:
     """新しい Copilot 会話の最初の送信文（規則＋操作一覧＋元の指示＋これまでの会話全部）。
 
     own_format: 呼び出し元が自分の書式を指示（system）に書いている。この中継の規則・書式・念押しは付けず、
     呼び出し元の指示と会話だけを送る（2 つの書式が 1 通に並ぶと、どちらも守られない）。
     """
     head, body = _opening_parts(messages, tools, max_tool_result_chars=max_tool_result_chars,
-                                max_chars=max_chars, lang=lang, own_format=own_format)
+                                max_chars=max_chars, lang=lang, own_format=own_format,
+                                min_history_chars=min_history_chars)
     return head + body
 
 
 def render_warmup(messages: list[dict], tools: list | None, *,
                   max_tool_result_chars: int = 0, max_chars: int = 0, lang: str = "ja",
-                  own_format: bool = False) -> tuple[str, str]:
+                  own_format: bool = False, min_history_chars: int = 0) -> tuple[str, str]:
     """新しい Copilot 会話を 2 回に分けて始めるときの送信文（決まりだけ, 会話）。
 
     実機での様子: 決まりと最初の指示を 1 通にまとめて送ると、その返事では操作の書式が出ず、
     決まりの後に 1 往復はさんでから指示を送ると出る。1 通目は決まり（規則＋操作一覧＋元の指示）だけで、
     「了解」とだけ答えてもらう。2 通目が会話。2 通を続けて読むと render_opening の 1 通と同じ内容になる。
     """
+    # 2 通に分けて送るので、会話は決まりの長さにかかわらず上限いっぱいまで使える
     head, body = _opening_parts(messages, tools, max_tool_result_chars=max_tool_result_chars,
-                                max_chars=max_chars, lang=lang, own_format=own_format)
+                                max_chars=max_chars, lang=lang, own_format=own_format,
+                                min_history_chars=max(min_history_chars, max_chars))
     return head.rstrip("\n") + "\n\n" + (WARMUP_HINT_EN if lang == "en" else WARMUP_HINT), body.lstrip("\n")
 
 
@@ -381,16 +466,23 @@ def has_instructions(messages: list[dict]) -> bool:
 
 def _opening_parts(messages: list[dict], tools: list | None, *,
                    max_tool_result_chars: int = 0, max_chars: int = 0, lang: str = "ja",
-                   own_format: bool = False) -> tuple[str, str]:
-    """(決まりの部分, 会話の部分)。つなげると最初の送信文になる。"""
+                   own_format: bool = False, min_history_chars: int = 0) -> tuple[str, str]:
+    """(決まりの部分, 会話の部分)。つなげると最初の送信文になる。
+
+    実機での様子: 上限（max_chars）から決まりの長さを引いた残りだけを会話に使っていた。呼び出し元の指示が長いと
+    （agent-workbench は操作一覧を指示の中に書くので数万字）、会話に千字しか残らず、作り直した会話は
+    それまでに何をしたかをほとんど知らなかった。会話には、決まりの長さにかかわらず min_history_chars を確保する。
+    """
     system_parts = [m["text"] for m in messages if m["role"] in ("system", "developer") and m.get("text")]
     rest = [m for m in messages if m["role"] not in ("system", "developer")]
+
+    def room(head: str) -> int:
+        return max(max_chars - len(head), min_history_chars, 1000) if max_chars else 0
+
     if own_format:
         # 呼び出し元の指示だけが決まり。この中継の規則・書式の例・念押しは付けない
         head = "\n\n".join(system_parts)
-        body = render_delta(rest, max_tool_result_chars=max_tool_result_chars, first=True, lang=lang, hints=False)
-        if max_chars and len(head) + len(body) > max_chars:
-            body = _clip_middle(body, max(1000, max_chars - len(head)))
+        body = fit_turns(rest, room(head), max_tool_result_chars=max_tool_result_chars, lang=lang)
         return (head + "\n\n" if head else ""), body
     rules = RULES_EN if lang == "en" else RULES
     no_tools = "(no actions; just answer normally)" if lang == "en" else NO_TOOLS
@@ -398,9 +490,9 @@ def _opening_parts(messages: list[dict], tools: list | None, *,
     head = (rules.replace("{tools}", render_tools(tools) if tools else no_tools)
             .replace("{example}", render_example(tools, lang))
             .replace("{system}", "\n\n".join(system_parts) or no_system))
-    body = render_delta(rest, max_tool_result_chars=max_tool_result_chars, first=True, lang=lang)
-    if max_chars and len(head) + len(body) > max_chars:
-        body = _clip_middle(body, max(1000, max_chars - len(head)))
+    body = fit_turns(rest, room(head), max_tool_result_chars=max_tool_result_chars, lang=lang)
+    if any(m["role"] == "tool" for m in rest):
+        body += "\n\n" + (CONTINUE_HINT_EN if lang == "en" else CONTINUE_HINT)
     closing = ("\n\n" + (CLOSING_HINT_EN if lang == "en" else CLOSING_HINT)) if tools else ""
     return head, ("\n[Conversation]\n" if lang == "en" else "\n【会話】\n") + body + closing
 
@@ -408,7 +500,15 @@ def _opening_parts(messages: list[dict], tools: list | None, *,
 def render_delta(messages: list[dict], *, max_tool_result_chars: int = 0, first: bool = False,
                  lang: str = "ja", hints: bool = True) -> str:
     """続きの送信文（前回以降に増えた message だけ）。hints=False なら、この中継の書式の念押しを付けない。"""
-    parts = [render_turn(m, max_tool_result_chars=max_tool_result_chars) for m in messages]
+    parts = []
+    for m in messages:
+        if m["role"] in ("system", "developer"):
+            # 続きの途中で届いた指示: 呼び出し元の指示が新しくなった（同じ会話のまま、今の指示を伝える）
+            if m.get("text"):
+                parts.append((UPDATED_EN if lang == "en" else UPDATED) + "\n" + m["text"] + "\n"
+                             + (UPDATED_END_EN if lang == "en" else UPDATED_END))
+            continue
+        parts.append(render_turn(m, max_tool_result_chars=max_tool_result_chars))
     text = "\n\n".join(p for p in parts if p)
     has_tool = any(m["role"] == "tool" for m in messages)
     if hints and (has_tool or not first):

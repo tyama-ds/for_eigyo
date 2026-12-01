@@ -69,6 +69,36 @@ class StoreTests(unittest.TestCase):
         p.sent = pnorm + [{"role": "assistant", "text": "the answer as Copilot wrote it"}]
         self.assertEqual(plain.resolve([SYS, U1, record, U2], own_records=True)[2], [])
 
+    def test_changed_instructions_continue_the_same_conversation(self):
+        """実機での様子: 呼び出し元の指示は作業の途中で変わる（計画の前後、使える操作の一覧）。指示が変わるたびに
+        新しい Copilot 会話を作り、履歴を切り詰めて送り直していた。"""
+        new_sys = {"role": "system", "content": "sys, after the plan"}
+        store = SessionStore()
+        s, norm, _ = store.resolve([SYS, U1], key="run/pm")
+        s.sent = norm + [{"role": "assistant", "text": "hi"}]
+        # 会話 ID が同じで、指示より後が続き → 同じ会話。差分は「今の指示」と増えた分
+        s2, _, delta = store.resolve([new_sys, U1, A1, U2], key="run/pm")
+        self.assertIs(s2, s)
+        self.assertEqual([(m["role"], m["text"]) for m in delta], [("system", "sys, after the plan"), ("user", "more")])
+        # 呼び出し元が回答を自分の記録で送り返す場合も同じ（差分は 今の指示・その記録・増えた分）
+        record = {"role": "assistant", "content": '{"record":"of the answer"}'}
+        s.sent = norm + [{"role": "assistant", "text": "the answer as Copilot wrote it"}]
+        delta = store.resolve([new_sys, U1, record, U2], key="run/pm", own_records=True)[2]
+        self.assertEqual([m["role"] for m in delta], ["system", "assistant", "user"])
+        # 指示が同じなら、指示は送り直さない
+        s.sent = norm + [{"role": "assistant", "text": "hi"}]
+        self.assertEqual([m["role"] for m in store.resolve([SYS, U1, A1, U2], key="run/pm")[2]], ["user"])
+        # 会話のほうが違えば（要約で書き換わった等）、指示が変わっていても作り直す
+        s.sent = norm + [{"role": "assistant", "text": "hi"}]
+        self.assertEqual(store.resolve([new_sys, {"role": "user", "content": "rewritten"}, A1, U2], key="run/pm")[2], [])
+        # 会話 ID が無いときは、これまでどおり別の会話（指示が違えば指紋が違う）
+        plain = SessionStore()
+        p, pnorm, _ = plain.resolve([SYS, U1])
+        p.sent = pnorm + [{"role": "assistant", "text": "hi"}]
+        other, _, delta = plain.resolve([new_sys, U1, A1, U2])
+        self.assertIsNot(other, p)
+        self.assertEqual(delta, [])
+
     def test_prune(self):
         store = SessionStore(max_sessions=2)
         for i in range(4):

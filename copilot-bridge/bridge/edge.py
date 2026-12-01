@@ -382,6 +382,42 @@ class EdgeWorker(Worker):
             n = -1
         self._log(f"チャット画面の準備完了 tabs={n} url={_safe_url(self.driver)}")
 
+    def chat_address(self) -> str | None:
+        """今の会話のアドレス。画面が会話ごとのアドレスを持たない（最初の画面と同じ）なら None。"""
+        try:
+            url = self.driver.current_url if self.driver is not None else ""
+        except Exception:  # noqa: BLE001
+            return None
+        if not url or _same_page(url, self.cfg.chat_url) or self.chat_turns == 0:
+            return None
+        return url
+
+    def open_chat(self, address: str) -> bool:
+        """前の会話を開き直す。アドレスがそのまま開き、これまでの回答が画面に出ていれば、続きを送れる。"""
+        ok, _ = self._alive()
+        if not ok or not address or _same_page(address, self.cfg.chat_url):
+            return False
+        try:
+            self.driver.get(address)
+            self._focus_chat_window()
+            self._editor(60.0)
+            time.sleep(2.0)
+            self._focus_chat_window()
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and self._count(self.sel["copy_button"]) == 0:
+                time.sleep(0.5)
+            here = self.driver.current_url
+            shown = self._count(self.sel["copy_button"])
+        except Exception as e:  # noqa: BLE001
+            self._log(f"前の会話を開けませんでした: {e}")
+            return False
+        if not _same_page(here, address) or shown == 0:
+            self._log(f"前の会話を開き直せませんでした（別の画面になった／回答が出ていない）url={here} 回答 {shown} 件")
+            return False
+        self.chat_turns = max(1, shown)
+        self._log(f"前の会話を開き直しました（回答 {shown} 件）url={here}")
+        return True
+
     # 入力方式。社内 Edge では DevTools 関連のポリシーで CDP（Input.insertText）が接続切れを招くことが
     # あるため、既定（auto）は CDP を使わない: js → paste → keys の順
     INPUT_ORDER = {"auto": ["js", "paste", "keys"], "js": ["js"], "paste": ["paste"], "keys": ["keys"],
@@ -635,6 +671,12 @@ _DISCONNECT_MARKS = ("not connected to devtools", "disconnected", "invalid sessi
 def _is_disconnect(msg: str) -> bool:
     m = msg.lower()
     return any(k in m for k in _DISCONNECT_MARKS)
+
+
+def _same_page(a: str, b: str) -> bool:
+    """2 つのアドレスが同じ画面を指すか（末尾の / と # 以降は見ない）。"""
+    clean = lambda url: str(url or "").split("#", 1)[0].rstrip("/")  # noqa: E731
+    return clean(a) == clean(b)
 
 
 def _safe_url(driver) -> str:

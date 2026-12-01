@@ -148,6 +148,68 @@ class ParseTests(unittest.TestCase):
         long = [msgs[0], normalize_message({"role": "user", "content": "x" * 5000})]
         self.assertLess(len(render_opening(long, None, own_format=True, max_chars=2000)), 2200)
 
+    def test_a_rebuilt_conversation_keeps_room_for_the_history_whatever_the_length_of_the_instructions(self):
+        """実機での様子: 上限 4 万字から指示の長さを引いた残りだけが会話に使われ、指示が長い呼び出し元
+        （操作一覧を指示に書く agent-workbench）では、会話が千字に切られていた。"""
+        from bridge.protocol import OMITTED, fit_turns, render_opening, render_warmup
+        system = {"role": "system", "text": "S" * 39500}
+        turns = [{"role": "user", "text": "最初の依頼: 報告書を読んで要約を作る"}]
+        for index in range(30):
+            turns.append({"role": "assistant", "text": f"request {index} " + "a" * 300})
+            turns.append({"role": "user", "text": '{"awb_history":"copilot-json-v1","role":"tool","call_id":"c%d","result_text":"%s"}' % (index, "r" * 900)})
+        turns.append({"role": "user", "text": "最後の指示: 表を直す"})
+        text = render_opening([system] + turns, None, max_chars=40000, own_format=True, min_history_chars=20000)
+        body = text[39502:]
+        self.assertGreater(len(body), 15000)                       # 千字ではなく、確保した分量が会話に使われる
+        self.assertLessEqual(len(body), 20000)
+        self.assertTrue(body.startswith("最初の依頼: 報告書を読んで要約を作る"))     # 最初の依頼は残る
+        self.assertTrue(body.endswith("最後の指示: 表を直す"))                         # 新しいほうが残る
+        self.assertIn("request 29 ", body)
+        self.assertNotIn("request 0 ", body)                       # 古いほうから、発言の単位で省く
+        self.assertIn(OMITTED.split("{n}")[0], body)
+        # 省いた後の先頭が「結果だけ」にならない（依頼とその結果が泣き別れにならない）
+        after = body.split(OMITTED.split("{n}")[1])[1].lstrip()
+        self.assertTrue(after.startswith("<assistant>"), after[:60])
+        # 確保分を指定しなければ、これまでどおり上限から指示を引いた残り（最低千字）
+        self.assertLess(len(render_opening([system] + turns, None, max_chars=40000, own_format=True)[39502:]), 1400)
+        # 2 通に分けて送るとき（暖機）は、会話は指示の長さに関係なく上限いっぱいまで
+        rules, conversation = render_warmup([system] + turns, None, max_chars=40000, own_format=True, min_history_chars=20000)
+        self.assertGreater(len(conversation), 30000)
+        self.assertIn("request 0 ", conversation)                  # この例では全部入る
+        # 収まるときは何も省かない。いちばん新しい発言は、それだけで上限を超えても（真ん中を省いて）残す
+        self.assertEqual(fit_turns(turns[:3], 100000), "\n\n".join([turns[0]["text"], "<assistant>\n" + turns[1]["text"] + "\n</assistant>", turns[2]["text"]]))
+        long = fit_turns([turns[0], {"role": "user", "text": "x" * 5000 + "END"}], 2000)
+        self.assertTrue(long.endswith("END") and len(long) < 2300)
+
+    def test_a_text_too_long_for_one_post_is_sent_in_parts_and_nothing_is_cut(self):
+        """実機での様子: 長い送信は真ん中を省いて 1 通にしていたので、大事な指示や文脈が抜け落ちた。"""
+        from bridge.protocol import SPLIT_LAST, SPLIT_PART, split_post
+        self.assertEqual(split_post("short", 1000), ["short"])
+        self.assertEqual(split_post("x" * 5000, 0), ["x" * 5000])           # 0 = 分けない
+        paragraphs = [f"段落 {index}: " + "あ" * 700 for index in range(12)]
+        text = "\n\n".join(paragraphs)
+        parts = split_post(text, 3000)
+        self.assertGreater(len(parts), 2)
+        self.assertTrue(all(len(part) <= 3000 for part in parts))
+        n = len(parts)
+        self.assertTrue(parts[0].startswith(SPLIT_PART.replace("{i}", "1").replace("{n}", str(n))))
+        self.assertTrue(parts[-1].startswith(SPLIT_LAST.replace("{n}", str(n))))
+        self.assertIn("「了解」とだけ返してください", parts[0])
+        # 前置きを除いてつなげると、元の文と同じ段落がすべて残る（切れ目は段落の境目）
+        bodies = [part.split("\n\n", 1)[1] for part in parts]
+        self.assertEqual("\n\n".join(bodies), text)
+        self.assertTrue(all(body.startswith("段落 ") for body in bodies))
+        # 段落も行も無い長い 1 文は、文字数で分ける（何も省かない）
+        solid = split_post("y" * 7000, 3000)
+        self.assertEqual("".join(part.split("\n\n", 1)[1] for part in solid), "y" * 7000)
+        self.assertTrue(split_post(text, 3000, "en")[0].startswith("[Part 1 of "))
+
+    def test_instructions_that_arrive_in_a_continuation_are_marked_as_an_update(self):
+        from bridge.protocol import UPDATED, UPDATED_END, UPDATED_EN, render_delta
+        delta = [{"role": "system", "text": "新しい指示"}, {"role": "user", "text": "続き"}]
+        self.assertEqual(render_delta(delta, hints=False), UPDATED + "\n新しい指示\n" + UPDATED_END + "\n\n続き")
+        self.assertTrue(render_delta(delta, hints=False, lang="en").startswith(UPDATED_EN + "\n新しい指示\n"))
+
     def test_bare_json_without_tags(self):
         # 画面から読むと <tool_call> タグが消え、JSON だけが残ることがある
         text = 'ファイルを読みます。\n{"name": "read_file", "arguments": {"path": "a.py"}}\n{"name": "read_file", "arguments": {"path": "b.py"}}'

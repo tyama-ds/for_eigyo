@@ -36,7 +36,7 @@ from bridge.config import load_config  # noqa: E402
 from bridge.pool import BridgeError, ModelStalled, WorkerPool, WorkerRestarted  # noqa: E402
 from bridge.protocol import (  # noqa: E402
     has_instructions, has_rules_to_explain, needs_nudge, normalize_message, nudge_invalid_text, nudge_text, parse_reply,
-    render_delta, render_opening, render_warmup, validate_calls,
+    render_delta, render_opening, render_warmup, split_post, validate_calls,
 )
 from bridge.session import SessionStore  # noqa: E402
 
@@ -95,6 +95,27 @@ class Bridge:
             try:
                 # 差分が無い／担当が別の会話に使われた後／まだ何も送っていない → 会話を作り直す
                 fresh = not delta or not worker.resumed or not session.sent
+                # ウインドウを別の会話に使われていた: Copilot 側に残っている元の会話を開き直せれば、続きを送る
+                restored = False
+                if (fresh and delta and session.sent and not worker.resumed and session.chat_address
+                        and self.cfg.restore_chats and not self.cfg.delete_chat_on_close):
+                    try:
+                        restored = bool(worker.open_chat(session.chat_address))
+                    except BridgeError as e:
+                        print(f"[{session.id}] 前の会話を開けませんでした: {e}", flush=True)
+                    if restored:
+                        fresh = False
+                        print(f"[{session.id}] 前の会話を開き直して、続きを送ります", flush=True)
+                # なぜ会話を作り直すのか・続きに何を足したのかを、コンソールと記録に残す（実機で「毎回新しい会話に
+                # なる」とき、理由が分からなかった）
+                reason = ("" if not fresh else "最初の要求" if not session.turns else
+                          "届いた履歴が、前回送った分の続きになっていない" if not delta else
+                          "このウインドウが別の会話に使われた（ウインドウ数より会話が多い）")
+                updated = bool(delta) and not fresh and delta[0]["role"] in ("system", "developer")
+                if fresh and session.turns:
+                    print(f"[{session.id}] 会話を作り直します: {reason}", flush=True)
+                elif updated:
+                    print(f"[{session.id}] 指示が変わったので、同じ会話のまま今の指示を送ります", flush=True)
                 lang = self.cfg.prompt_lang
                 # 暖機: 決まりだけを先に送り、会話は次の発言で送る（設定と、呼び出し元の頼みで決まる）
                 mode = str(self.cfg.warmup or "client").lower()
@@ -104,13 +125,15 @@ class Bridge:
                 def opening() -> str:
                     """新しい会話を作り、最初に送る文を返す。暖機するときは、決まりをここで先に送る。"""
                     nonlocal warmed
+                    session.chat_address = None   # 新しい会話になる（前の会話のアドレスは、もうこの会話のものではない）
                     worker.new_chat(model=model_label)
                     limits = {"max_tool_result_chars": self.cfg.max_tool_result_chars,
-                              "max_chars": self.cfg.max_resend_chars, "lang": lang, "own_format": own}
+                              "max_chars": self.cfg.max_resend_chars, "lang": lang, "own_format": own,
+                              "min_history_chars": self.cfg.min_history_chars}
                     if not warm:
                         return render_opening(norm, tools, **limits)
                     rules, conversation = render_warmup(norm, tools, **limits)
-                    answer = worker.send(rules)   # 返事は読み捨てる（操作として読まない・呼び出し元にも返さない）
+                    answer = self._post(worker, session, rules, lang)   # 返事は読み捨てる（操作として読まない・呼び出し元にも返さない）
                     warmed = True
                     print(f"[{session.id}] 暖機: 決まりを先に送りました（返事 {len(answer or '')} 文字）", flush=True)
                     return conversation
@@ -125,7 +148,7 @@ class Bridge:
                                 text = opening() if fresh else render_delta(
                                     delta, max_tool_result_chars=self.cfg.max_tool_result_chars, lang=lang,
                                     hints=not own)
-                            reply = worker.send(text)
+                            reply = self._post(worker, session, text, lang)
                         except WorkerRestarted as e:
                             # ブラウザが再起動された → 会話を作り直して 1 回だけやり直す
                             if restarted:
@@ -193,14 +216,27 @@ class Bridge:
                     assistant["tool_calls"] = calls
                 session.sent = norm + [normalize_message(assistant)]
                 session.worker_id = worker.id
+                try:
+                    session.chat_address = worker.chat_address() or session.chat_address
+                except Exception:  # noqa: BLE001
+                    pass
                 session.turns += 1
-                self._log({"session": session.id, "worker": worker.id, "fresh": fresh, "warmup": warmed, "own_format": own, "nudges": nudges,
+                self._log({"session": session.id, "worker": worker.id, "fresh": fresh, "fresh_reason": reason, "restored": restored,
+                           "instructions_updated": updated, "warmup": warmed, "own_format": own, "nudges": nudges,
                            "model": model_label,
                            "sent": text, "reply": reply, "latency_sec": round(time.time() - t0, 1)},
                           session=session)
             finally:
                 self.pool.release(worker, detach=detach)
         return self._completion(body, assistant, calls)
+
+    def _post(self, worker, session, text: str, lang: str) -> str:
+        """1 つの送信文を Copilot へ送り、その回答を返す。1 回の投稿に収まらない長さなら、何通かに分けて送る。"""
+        parts = split_post(text, int(self.cfg.max_message_chars or 0), lang)
+        for index, part in enumerate(parts[:-1], 1):
+            answer = worker.send(part)   # 途中の返事（「了解」）は読み捨てる
+            print(f"[{session.id}] 分割送信 {index}/{len(parts)}（{len(part)} 文字、返事 {len(answer or '')} 文字）", flush=True)
+        return worker.send(parts[-1])
 
     def _model_label(self, name) -> str | None:
         """API の model 名を Copilot 画面のモデル表示名にする（config.models）。無ければ切り替えない。"""
@@ -300,7 +336,7 @@ class Bridge:
                     if new:
                         f.write(f"# 会話 {session.id}（開始 {stamp}）\n\n")
                     f.write(f"## 往復 {session.turns}（{rec['time']} / {rec.get('worker')} / "
-                            f"{'新規' if rec.get('fresh') else '続き'} / 言い直し {rec.get('nudges', 0)} / "
+                            f"{'新規（' + str(rec.get('fresh_reason') or '') + '）' if rec.get('fresh') else '続き（指示を更新）' if rec.get('instructions_updated') else '続き'} / 言い直し {rec.get('nudges', 0)} / "
                             f"{rec.get('latency_sec')} 秒）\n\n### 送信\n\n{rec.get('sent', '')}\n\n"
                             f"### 回答\n\n{rec.get('reply', '')}\n\n")
 

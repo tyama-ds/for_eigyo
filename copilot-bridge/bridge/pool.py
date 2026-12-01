@@ -52,6 +52,19 @@ class Worker:
     def send(self, text: str) -> str:
         raise NotImplementedError
 
+    def chat_address(self) -> str | None:
+        """今この担当に開いている Copilot 会話を、後で開き直せるアドレス。分からなければ None。"""
+        return None
+
+    def open_chat(self, address: str) -> bool:
+        """前に使っていた Copilot 会話を開き直す。その会話の続きを送れる状態になったら True。
+
+        実機での様子: 担当（会話）がウインドウより多いと、ウインドウを取り上げられた会話は、戻るたびに新しい
+        会話として作り直していた。Copilot 側には元の会話が残っているので、それを開き直せば履歴はそのまま続く。
+        開けなければ False を返し、呼び出し側はこれまでどおり作り直す。
+        """
+        return False
+
     def close(self) -> None:
         pass
 

@@ -95,10 +95,18 @@ class Config:
     # ウインドウを並べる位置（index 順に横へずらす）
     window_width: int = 900
     window_height: int = 900
-    # Copilot へ送るツール結果 1 件の上限文字数（超えたら中央を省略）
-    max_tool_result_chars: int = 12000
-    # 会話を作り直して全履歴を送るときの上限文字数
-    max_resend_chars: int = 40000
+    # 1 回の投稿に入れる上限文字数。これを超える送信は、切り詰めずに何通かに分けて送る
+    # （最後の 1 通以外は「了解」とだけ答えてもらい、その返事は読み捨てる）。0 で分けない。
+    # 既定は、実際に通ることを確かめてある長さ（2 万字）。もっと長く通る環境なら上げると往復が減る
+    # （python tools\probe.py long --chars 40000 などで確かめる）
+    max_message_chars: int = 20000
+    # Copilot へ送るツール結果 1 件の上限文字数（超えたら中央を省略）。この中継の書式を使う呼び出し元だけに効く
+    max_tool_result_chars: int = 40000
+    # 会話を作り直して全履歴を送るときの上限文字数（決まり＋会話の合計。max_message_chars ごとに分けて送る）
+    max_resend_chars: int = 160000
+    # そのとき、決まり（規則・操作一覧・呼び出し元の指示）がどれだけ長くても、会話に確保する文字数。
+    # 収まらないときは、最初の依頼と新しいほうのやり取りを残し、古いほうを発言の単位で省く
+    min_history_chars: int = 30000
     # ツールがあるのに <tool_call> を出さず「自分で探して無かった」「ツールが使えない」等と答えたときの言い直し回数
     nudge_retries: int = 2
     # Copilot へ送る規則文の言語（ja / en）。日本語で断られるときは en を試す
@@ -115,6 +123,9 @@ class Config:
     # 送受信ログの保存先（相対なら copilot-bridge フォルダ基準。空なら保存しない）。
     # <log_dir>/YYYYMMDD.jsonl に全往復、<log_dir>/sessions/<日時>_<会話>.md に会話ごとの全文を残す
     log_dir: str = "logs"
+    # ウインドウを別の会話に使われた後で戻ってきた会話は、Copilot 側に残っている元の会話を開き直して続きを送る
+    # （開けなければ、新しい会話を作って履歴を送り直す）。会話を削除する設定（delete_chat_on_close）のときは使わない
+    restore_chats: bool = True
     # 使い終えた Copilot の会話を画面操作で削除する（次の会話に移るとき・終了時）。
     # 削除メニューのセレクタ（selectors.chat_menu_button / delete_menu_item / confirm_delete）は要確認なので既定は無効
     delete_chat_on_close: bool = False

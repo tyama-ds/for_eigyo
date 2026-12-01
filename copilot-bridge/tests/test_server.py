@@ -454,6 +454,59 @@ class OwnFormatTests(ServerTestCase):
         self.ask(msgs + [record, result], "own/3", own=False)
         self.assertIn("【書式】", self.seen[1])
 
+    def test_instructions_that_change_during_the_work_do_not_start_a_new_chat(self):
+        """実機での様子: agent-workbench の指示は作業の途中で変わる。そのたびに新しい会話になり、
+        Copilot は自分が何をしたかを覚えていなかった（同じ操作を繰り返した）。"""
+        from bridge.protocol import UPDATED, UPDATED_END
+        self.record("回答 1", "回答 2", "回答 3")
+        first = [self.SYSTEM, {"role": "user", "content": "u-first"}]
+        chats = sum(w["chats"] for w in self.get("/status")["windows"])
+        self.ask(first, "own/upd")
+        record = {"role": "assistant", "content": '{"history":"assistant","requests":[{"call_id":"c1","tool":"plan_work"}]}'}
+        result = {"role": "user", "content": '{"history":"tool","call_id":"c1","result_text":"計画を受理"}'}
+        changed = {"role": "system", "content": "呼び出し元の決まり J: JSON を 1 つだけ返す\n計画は受理済み。使える操作: a, b, c"}
+        r2 = self.ask([changed, first[1], record, result], "own/upd")
+        self.assertEqual(r2["choices"][0]["message"]["content"], "回答 2")
+        self.assertEqual(sum(w["chats"] for w in self.get("/status")["windows"]), chats + 1)     # 新しい会話は作らない
+        self.assertEqual(self.seen[1], UPDATED + "\n" + changed["content"] + "\n" + UPDATED_END
+                         + "\n\n<assistant>\n" + record["content"] + "\n</assistant>\n\n" + result["content"])
+        # 次に指示が同じなら、増えた分だけ
+        record2 = {"role": "assistant", "content": '{"history":"assistant","text":"回答 2 の記録"}'}
+        self.ask([changed, first[1], record, result, record2, {"role": "user", "content": "u-next"}], "own/upd")
+        self.assertEqual(self.seen[2], "<assistant>\n" + record2["content"] + "\n</assistant>\n\nu-next")
+        self.assertEqual(sum(w["chats"] for w in self.get("/status")["windows"]), chats + 1)
+
+    def test_long_instructions_and_history_go_in_several_posts_instead_of_being_cut(self):
+        """実機での様子: 作り直した会話では、長い指示の後に履歴が千字しか残らず、同じ操作を繰り返した。"""
+        from bridge.protocol import SPLIT_LAST, SPLIT_PART
+        self.cfg.max_message_chars, self.cfg.max_resend_chars, self.cfg.min_history_chars = 3000, 100000, 30000
+        try:
+            system = {"role": "system", "content": "\n\n".join(f"決まり {i}: " + "き" * 500 for i in range(10))}
+            msgs = [system, {"role": "user", "content": "最初の依頼"}]
+            for index in range(8):
+                msgs.append({"role": "assistant", "content": '{"history":"assistant","n":%d}' % index})
+                msgs.append({"role": "user", "content": '{"history":"tool","n":%d,"result_text":"%s"}' % (index, "け" * 600)})
+            msgs.append({"role": "user", "content": "最後の指示"})
+            # 途中の投稿には「了解」、最後の投稿にだけ回答を返す
+            def responder(text, worker):
+                self.seen.append(text)
+                return "了解" if "まだ作業も回答もせず" in text else '{"kind":"final","text":"done"}'
+            FakeWorker.responder = staticmethod(responder)
+            r = self.ask(msgs, "own/long")
+            self.assertEqual(r["choices"][0]["message"]["content"], '{"kind":"final","text":"done"}')
+            self.assertGreater(len(self.seen), 3)
+            self.assertTrue(all(len(text) <= 3000 for text in self.seen))
+            n = len(self.seen)
+            self.assertTrue(self.seen[0].startswith(SPLIT_PART.replace("{i}", "1").replace("{n}", str(n))))
+            self.assertTrue(self.seen[-1].startswith(SPLIT_LAST.replace("{n}", str(n))))
+            whole = "\n\n".join(text.split("\n\n", 1)[1] for text in self.seen)
+            for needle in ("決まり 0: ", "決まり 9: ", "最初の依頼", '"n":0', '"n":7', "最後の指示"):
+                self.assertIn(needle, whole)                       # 指示も履歴も、何も省かれていない
+            self.assertNotIn("中略", whole)
+            self.assertNotIn("省略しました", whole)
+        finally:
+            self.cfg.max_message_chars, self.cfg.max_resend_chars, self.cfg.min_history_chars = 20000, 160000, 30000
+
     def test_with_warmup_the_instructions_go_first(self):
         from bridge.protocol import WARMUP_HINT
         self.record("了解", '{"kind":"final","text":"x"}')
@@ -611,6 +664,43 @@ class EvictionTests(ServerTestCase):
         self.assertIn("a1", seen[2])
         self.assertIn("<assistant>", seen[2])
         self.assertIn("a2", seen[2])
+
+    def test_a_conversation_that_lost_its_window_reopens_its_own_chat(self):
+        """実機での様子: ウインドウ 2 つに対して担当（PM・作業者・レビュー担当）が多く、ウインドウを取り上げられた
+        会話は、戻るたびに新しい会話として作り直していた。Copilot 側に残っている元の会話を開き直して続ける。"""
+        seen = []
+        FakeWorker.responder = staticmethod(lambda text, w: (seen.append(text), "ok")[1])
+        FakeWorker.addresses = True
+        try:
+            a = [{"role": "system", "content": "A2"}, {"role": "user", "content": "a1"}]
+            b = [{"role": "system", "content": "B2"}, {"role": "user", "content": "b1"}]
+            ra = self.post({"messages": a})
+            rb = self.post({"messages": b})         # 唯一のウインドウを B が取る
+            chats = self.get("/status")["windows"][0]["chats"]
+            a2 = a + [ra["choices"][0]["message"], {"role": "user", "content": "a2"}]
+            self.post({"messages": a2})             # A は元の会話を開き直し、増えた分だけを送る
+            self.assertEqual(self.get("/status")["windows"][0]["chats"], chats)        # 新しい会話は作らない
+            self.assertTrue(seen[2].startswith("a2"), seen[2][:80])
+            self.assertNotIn("a1", seen[2])
+            b2 = b + [rb["choices"][0]["message"], {"role": "user", "content": "b2"}]
+            self.post({"messages": b2})             # B も同じ
+            self.assertEqual(self.get("/status")["windows"][0]["chats"], chats)
+            self.assertTrue(seen[3].startswith("b2"))
+            # 開き直せないとき（会話が残っていない）は、これまでどおり作り直して履歴を送る
+            FakeWorker.known_chats.clear()
+            a3 = a2 + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "a3"}]
+            self.post({"messages": a3})
+            self.assertEqual(self.get("/status")["windows"][0]["chats"], chats + 1)
+            self.assertIn("a1", seen[4])
+            self.assertIn("a3", seen[4])
+            # 設定で止められる
+            self.cfg.restore_chats = False
+            b3 = b2 + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "b3"}]
+            self.post({"messages": b3})
+            self.assertIn("b1", seen[5])
+        finally:
+            FakeWorker.addresses = False
+            self.cfg.restore_chats = True
 
 
 if __name__ == "__main__":
