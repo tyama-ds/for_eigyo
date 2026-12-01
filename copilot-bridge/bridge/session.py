@@ -138,6 +138,21 @@ class SessionStore:
             if s.key:
                 self._by_key.pop(s.key, None)
 
+    def with_prefix(self, prefix: str) -> list[Session]:
+        """会話 ID（X-Conversation-Id）が prefix で始まる会話。"""
+        with self._lock:
+            return [s for s in self._by_key.values() if s.key and s.key.startswith(prefix)]
+
+    def remove(self, s: Session) -> None:
+        with self._lock:
+            if s.key and self._by_key.get(s.key) is s:
+                del self._by_key[s.key]
+            group = self._by_fp.get(s.fingerprint, [])
+            if s in group:
+                group.remove(s)
+                if not group:
+                    del self._by_fp[s.fingerprint]
+
     def all(self) -> list[Session]:
         with self._lock:
             return [s for v in self._by_fp.values() for s in v]

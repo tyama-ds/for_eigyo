@@ -126,6 +126,10 @@ class Config:
     # ウインドウを別の会話に使われた後で戻ってきた会話は、Copilot 側に残っている元の会話を開き直して続きを送る
     # （開けなければ、新しい会話を作って履歴を送り直す）。会話を削除する設定（delete_chat_on_close）のときは使わない
     restore_chats: bool = True
+    # 呼び出し元が「この作業の会話を閉じて」と頼んだとき（POST /v1/conversations/close）、Copilot 側の会話を
+    # 画面操作で削除する。agent-workbench は、作業が終わった・止めたときに頼む（エラーで終わった作業は頼まない）。
+    # false にすると、頼まれても削除せず、この中継の中の記録だけを片づける
+    delete_chats_on_request: bool = True
     # 使い終えた Copilot の会話を画面操作で削除する（次の会話に移るとき・終了時）。
     # 削除メニューのセレクタ（selectors.chat_menu_button / delete_menu_item / confirm_delete）は要確認なので既定は無効
     delete_chat_on_close: bool = False

@@ -703,5 +703,59 @@ class EvictionTests(ServerTestCase):
             self.cfg.restore_chats = True
 
 
+class CloseTests(ServerTestCase):
+    """作業が終わった・止めたときに、呼び出し元の頼みで Copilot 側の会話を片づける。"""
+    windows = 2
+
+    def ask(self, msgs, key):
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps({"messages": msgs}).encode(),
+                                     headers={"Content-Type": "application/json", "X-Conversation-Id": key})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode())
+
+    def close(self, body):
+        req = urllib.request.Request(self.base + "/v1/conversations/close", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def test_the_chats_of_a_finished_work_are_deleted_and_those_to_keep_are_left(self):
+        FakeWorker.addresses, FakeWorker.deleted = True, []
+        try:
+            for key in ("r-1/pm", "r-1/w1", "r-1/w2", "r-2/pm"):     # 2 ウインドウに会話 4 つ
+                self.ask([{"role": "system", "content": key}, {"role": "user", "content": "go"}], key)
+            keys = lambda: sorted(s["key"] for s in self.get("/status")["sessions"] if s["key"])   # noqa: E731
+            self.assertEqual([k for k in keys() if k.startswith("r-")], ["r-1/pm", "r-1/w1", "r-1/w2", "r-2/pm"])
+            # 作業 r-1 が終わった: その会話だけを閉じる。エラーで止まった担当（w2）の会話は残す
+            status, result = self.close({"prefix": "r-1/", "keep": ["r-1/w2"]})
+            self.assertEqual((status, result["sessions"], result["deleted"], result["kept"], result["not_deleted"]), (200, 3, 2, 1, []))
+            self.assertEqual(len(FakeWorker.deleted), 2)              # ウインドウに無かった会話も、開き直して削除する
+            self.assertEqual([k for k in keys() if k.startswith("r-")], ["r-1/w2", "r-2/pm"])
+            # 同じ頼みをもう一度: 残っているのは残す 1 件だけ
+            self.assertEqual(self.close({"prefix": "r-1/", "keep": ["r-1/w2"]})[1]["deleted"], 0)
+            # 閉じた会話に続きが来たら、新しい会話として作り直す（履歴を送り直す）
+            seen = []
+            FakeWorker.responder = staticmethod(lambda text, w: (seen.append(text), "ok")[1])
+            self.ask([{"role": "system", "content": "r-1/pm"}, {"role": "user", "content": "go"},
+                      {"role": "assistant", "content": "（fake）"}, {"role": "user", "content": "more"}], "r-1/pm")
+            self.assertIn("go", seen[0])
+            self.assertIn("more", seen[0])
+            # 設定で止めてあれば、Copilot 側は削除せず、この中継の記録だけを片づける
+            self.cfg.delete_chats_on_request = False
+            before = len(FakeWorker.deleted)
+            status, result = self.close({"prefix": "r-2/"})
+            self.assertEqual((result["deleted"], len(result["not_deleted"]), len(FakeWorker.deleted)), (0, 1, before))
+            self.assertNotIn("r-2/pm", keys())
+            # prefix の無い頼みは受けない（全部の会話を消してしまわないように）
+            for bad in ({}, {"prefix": ""}, {"prefix": "r-"}, {"prefix": 3}):
+                self.assertEqual(self.close(bad)[0], 400)
+        finally:
+            FakeWorker.addresses = False
+            self.cfg.delete_chats_on_request = True
+
+
 if __name__ == "__main__":
     unittest.main()

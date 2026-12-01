@@ -12,6 +12,7 @@
   "max_resend_chars": 160000,
   "min_history_chars": 30000,
   "restore_chats": true,
+  "delete_chats_on_request": true,
   "warmup": "client",
   "own_format": "client",
   "models": {

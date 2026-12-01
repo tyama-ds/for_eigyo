@@ -38,6 +38,17 @@ class FakeWorker(Worker):
         self.address = f"fake://chat/{self.id}/{self.chats}"
         type(self).known_chats.add(self.address)
 
+    deleted: list = []
+
+    def delete_current_chat(self) -> tuple[bool, str]:
+        address = getattr(self, "address", None)
+        if not address or address not in type(self).known_chats:
+            return False, "削除する会話がない"
+        type(self).known_chats.discard(address)
+        type(self).deleted.append(address)
+        self.address = None
+        return True, ""
+
     def chat_address(self) -> str | None:
         return getattr(self, "address", None) if type(self).addresses else None
 

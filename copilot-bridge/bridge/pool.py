@@ -65,6 +65,10 @@ class Worker:
         """
         return False
 
+    def delete_current_chat(self) -> tuple[bool, str]:
+        """今開いている Copilot 会話を、Copilot 側の履歴から削除する。(できたか, できなかった理由)。"""
+        return False, "この裏方では会話を削除できません"
+
     def close(self) -> None:
         pass
 

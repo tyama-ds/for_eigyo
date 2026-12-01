@@ -123,6 +123,15 @@ Copilot の画面が会話ごとのアドレスを持っていて、そのアド
 新しい会話を作って履歴を送り直す。会話を削除する設定（`delete_chat_on_close`）のときは使わない。
 開き直しが効くかどうかは実機で未確認なので、**`windows` を、Copilot を使う担当の人数以上にする**のが確実。
 
+**作業が終わったら Copilot 側の会話を削除する**: 呼び出し元が `POST /v1/conversations/close`
+（本文 `{"prefix": "<作業 ID>/", "keep": ["残す会話 ID", ...]}`）を送ると、会話 ID がその prefix で始まる会話を閉じ、
+Copilot 側の会話を画面操作で削除する（ウインドウに開いていない会話は、開き直してから削除する）。
+agent-workbench（0.1.1.dev104 以降）は、作業が終わった・止めたときにこれを送る。エラーで終わった作業は、
+原因を調べられるように送らない。削除には会話一覧のセレクタ（`selectors.chat_item` / `chat_menu_button` /
+`delete_menu_item` / `confirm_delete`）が合っている必要がある（`python tools\probe.py cleanup` で確かめる）。
+合っていなければ削除できず、応答の `not_deleted` に理由が入る（この中継の中の記録は片づく）。
+`delete_chats_on_request: false` にすると、頼まれても Copilot 側は削除しない。
+
 なぜ会話を作り直したか・指示を更新したか・開き直したかは、コンソールと `logs/sessions/*.md` に出る
 （「新規（理由）」「続き（指示を更新）」「続き」）。
 

@@ -238,6 +238,54 @@ class Bridge:
             print(f"[{session.id}] 分割送信 {index}/{len(parts)}（{len(part)} 文字、返事 {len(answer or '')} 文字）", flush=True)
         return worker.send(parts[-1])
 
+    # ------------------------------------------------------------ 会話を閉じる
+    def close_conversations(self, prefix: str, keep=()) -> dict:
+        """会話 ID が prefix で始まる会話を閉じ、Copilot 側の会話を削除する（keep にある ID は残す）。
+
+        実機での様子: 担当ごとに Copilot の会話が増えていき、作業が終わっても Copilot 側の履歴に残り続けた。
+        呼び出し元（agent-workbench）が、作業の終了・停止時に「作業 ID/」を prefix にして頼む。
+        """
+        if not isinstance(prefix, str) or len(prefix.strip()) < 4 or len(prefix) > 200:
+            raise BadRequest("prefix（会話 ID の先頭。4 文字以上）が必要です")
+        keep = {str(k) for k in (keep or []) if isinstance(k, str)}
+        result = {"ok": True, "sessions": 0, "deleted": 0, "kept": 0, "not_deleted": []}
+        for session in self.store.with_prefix(prefix):
+            result["sessions"] += 1
+            if session.key in keep:
+                result["kept"] += 1
+                continue
+            done, why = self._delete_chat(session)
+            self.store.remove(session)
+            if done:
+                result["deleted"] += 1
+            else:
+                result["not_deleted"].append({"session": session.id, "reason": why[:200]})
+            print(f"[{session.id}] 会話を閉じました（Copilot 側の会話: {'削除' if done else '残っています - ' + why}）", flush=True)
+        return result
+
+    def _delete_chat(self, session) -> tuple[bool, str]:
+        if not self.cfg.delete_chats_on_request:
+            return False, "設定（delete_chats_on_request）で、削除しないことになっています"
+        if not session.turns:
+            return False, "まだ何も送っていない会話です"
+        if not session.lock.acquire(timeout=30):
+            return False, "この会話は使用中です"
+        try:
+            try:
+                worker = self.pool.acquire(session.id, 30)
+            except BridgeError as e:
+                return False, str(e)
+            try:
+                if not worker.resumed and not (session.chat_address and worker.open_chat(session.chat_address)):
+                    return False, "元の会話がどのウインドウにも開いておらず、開き直せませんでした"
+                return worker.delete_current_chat()
+            except Exception as e:  # noqa: BLE001
+                return False, f"{type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}"
+            finally:
+                self.pool.release(worker, detach=True)
+        finally:
+            session.lock.release()
+
     def _model_label(self, name) -> str | None:
         """API の model 名を Copilot 画面のモデル表示名にする（config.models）。無ければ切り替えない。"""
         if not name or not self.cfg.models:
@@ -384,13 +432,20 @@ def make_handler(bridge: Bridge):
 
         def do_POST(self):  # noqa: N802
             path = self.path.split("?", 1)[0]
-            if path not in ("/v1/chat/completions", "/chat/completions"):
+            if path not in ("/v1/chat/completions", "/chat/completions", "/v1/conversations/close"):
                 return self._error(404, f"not found: {path}", "invalid_request_error")
             try:
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
             except (ValueError, json.JSONDecodeError) as e:
                 return self._error(400, f"JSON を読めません: {e}", "invalid_request_error")
+            if path == "/v1/conversations/close":
+                try:
+                    return self._json(200, bridge.close_conversations(body.get("prefix"), body.get("keep")))
+                except BadRequest as e:
+                    return self._error(400, str(e), "invalid_request_error")
+                except Exception as e:  # noqa: BLE001
+                    return self._error(500, f"{type(e).__name__}: {e}")
             # 呼び出し元が会話 ID を付けてくれれば、指紋の推測ではなく確実に続きを結びつける
             key = (self.headers.get("X-Conversation-Id") or self.headers.get("X-Session-Id") or "").strip() or None
             # 呼び出し元が暖機を頼んでいるか（設定 warmup が client のときだけ効く）
