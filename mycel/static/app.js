@@ -44,7 +44,7 @@
   const fail = (e) => toast(e.message || String(e), true);
   const titleOf = (p) => p.split("/").pop().replace(/\.md$/i, "");
   const isDoc = (p) => p.startsWith("@") || !/\.(md|markdown)$/i.test(p);
-  const CLIENT_VERSION = "0.6.9";          // サーバの __version__ と合わせる（tests/test_api が確認）
+  const CLIENT_VERSION = "0.6.10";          // サーバの __version__ と合わせる（tests/test_api が確認）
   const FT = { word: "W", excel: "X", powerpoint: "P", pdf: "PDF", email: "✉", csv: "CSV", html: "HTML", text: "TXT", code: "{ }", note: "MD", image: "IMG" };
   const GRP_NAME = { word: "Word", excel: "Excel", powerpoint: "PowerPoint", pdf: "PDF", email: "メール", csv: "CSV", html: "HTML", text: "テキスト", code: "データ", image: "画像" };
   const fmtDate = (t) => { if (!t) return "—"; const d = new Date(t * 1000), now = new Date(); return d.getFullYear() === now.getFullYear() ? d.toLocaleDateString("ja-JP", { month: "numeric", day: "numeric" }) : d.toLocaleDateString("ja-JP", { year: "numeric", month: "numeric", day: "numeric" }); };
@@ -2668,8 +2668,9 @@
     const card = (s) => `<label class="card sug${s.llm_skipped ? " dim" : ""}" data-open="${esc(s.path)}">
         <input type="checkbox" class="sugck" data-p="${esc(s.path)}" data-label="${esc(s.reason || "")}"${s.score >= 0.5 && !s.llm_skipped ? " checked" : ""}>
         <b>${s.kind === "note" ? "" : ftBadge(s.grp)}${esc(s.title)}<i class="pm sm" title="近さ ${pct(s)}%"><u style="width:${pct(s)}%"></u></i></b>
-        ${s.reason ? `<span class="why ai"><small class="sb">AI</small> ${esc(s.reason)}</span>` : ""}
-        <span class="why">${esc(s.why || (s.llm_skipped ? "AI は関係が薄いと判断" : s.snippet))}</span>
+        ${s.reason ? `<span class="why ai"><small class="sb">AI</small> <b class="rel">${esc(s.reason)}</b>${s.confidence ? ` <small class="conf c${esc(s.confidence)}" title="AI の確信度">${esc(s.confidence)}</small>` : ""}${s.basis ? `<span class="basis">${esc(s.basis)}</span>` : ""}</span>` : ""}
+        ${s.llm_skipped ? `<span class="why ai"><small class="sb">AI</small> 関係は薄いと判断${s.skip_reason ? `<span class="basis">${esc(s.skip_reason)}</span>` : ""}</span>` : ""}
+        <span class="why">${esc(s.why || s.snippet)}</span>
         <div class="acts"><button class="btn xs" data-relto="${esc(s.path)}" data-label="${esc(s.reason || "")}">つなぐ</button><button class="btn xs" data-relto="${esc(s.path)}" data-ask="1">説明を付けてつなぐ…</button></div></label>`;
     const tips = !sug.length ? `<div class="hint">候補は見つかりませんでした。${SUG.kind ? "絞り込みを「すべて」にするか、" : ""}索引を「更新」してから試してください。内容の重なりが無い文書は候補になりません（既にリンク・つながりがあるものは出しません）。</div>` : "";
     out.innerHTML = seg + sug.map(card).join("") + tips + `<div class="relbtns sugfoot">

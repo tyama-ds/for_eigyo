@@ -243,9 +243,12 @@ class AIService:
         return list(out.values())[:k]
 
     # ------------------------------------------------------------ つながり（資料同士）
-    def pick_related(self, subject: str, cands: list[dict], client: LLMClient | None = None) -> list[dict]:
+    def pick_related(self, subject: str, cands: list[dict], client: LLMClient | None = None,
+                     detailed: bool = False) -> list[dict]:
         """RAG で集めた候補から、LLM に本当に関係するものを選ばせて理由を付ける。
-        LLM が無い・失敗したときは検索順のまま返す。"""
+        LLM が無い・失敗したときは検索順のまま返す。
+        detailed=True では、関係の名前（reason）に加えて根拠（basis）・確信度（confidence）を付け、
+        選ばなかった候補にも理由（skip_reason）を付けて返す（選ばなかったものは llm_skipped=True）。"""
         cfg = self.get_config()
         if not cands:
             return []
@@ -253,14 +256,25 @@ class AIService:
             if not chat_configured(cfg):
                 return cands
             client = LLMClient(cfg)
-        lst = "\n".join(f"{i}. 「{c['title']}」 {c.get('snippet', '')[:160]}" for i, c in enumerate(cands, 1))
+        def line(i, c):
+            hint = f"（手がかり: {c['why']}）" if detailed and c.get("why") else ""
+            return f"{i}. 「{c['title']}」{hint} {c.get('snippet', '')[:160]}"
+        lst = "\n".join(line(i, c) for i, c in enumerate(cands, 1))
+        if detailed:
+            prompt = ("[TASK:relate]\n対象の文書と、既存のノート・資料の候補があります。各候補について、対象の文書と本当に関係があるかを判断し、"
+                      "関係があるものは「関係」を 10 字程度で端的に名付け（例: 同じプロジェクト / 同じ顧客 / この見積の改訂版 / 前提資料 / 同じ担当者）、"
+                      "「根拠」として何が重なるかを 30 字以内で一言で書き（例: どちらも A社の生産管理システム導入を扱う）、「確信度」を 高/中/低 で付けてください。"
+                      "関係が薄い候補は related を false にし、なぜ薄いかを「根拠」に 20 字以内で書いてください。手がかりは参考で、本文で確かめてください。\n"
+                      '出力は JSON 配列だけ: [{"n": 候補番号, "related": true/false, "reason": "関係", "basis": "根拠", "confidence": "高|中|低"}]\n'
+                      f"# 対象の文書\n{subject[:1500]}\n# 候補\n{lst}")
+        else:
+            prompt = ("[TASK:relate]\n対象の文書と、既存のノート・資料の候補があります。"
+                      "本当に関係がある候補だけを選び、関係を 20 字程度で説明してください"
+                      "（例: 同じ顧客の案件 / この見積の改訂版 / 前提となる仕様）。関係が薄いものは選ばないでください。\n"
+                      '出力は JSON 配列だけ: [{"n": 候補番号, "reason": "関係"}]\n'
+                      f"# 対象の文書\n{subject[:1500]}\n# 候補\n{lst}")
         try:
-            raw = client.chat(
-                "[TASK:relate]\n対象の文書と、既存のノート・資料の候補があります。"
-                "本当に関係がある候補だけを選び、関係を 20 字程度で説明してください"
-                "（例: 同じ顧客の案件 / この見積の改訂版 / 前提となる仕様）。関係が薄いものは選ばないでください。\n"
-                '出力は JSON 配列だけ: [{"n": 候補番号, "reason": "関係"}]\n'
-                f"# 対象の文書\n{subject[:1500]}\n# 候補\n{lst}", temperature=0.0)
+            raw = client.chat(prompt, temperature=0.0)
         except LLMError:
             return cands
         m = re.search(r"\[.*\]", raw, re.DOTALL)
@@ -270,14 +284,31 @@ class AIService:
             data = None
         if not isinstance(data, list):
             return cands
-        out = []
+        out, skipped, seen = [], {}, set()
+        conf_ok = {"高": "高", "中": "中", "低": "低", "high": "高", "medium": "中", "low": "低"}
         for it in data:
             try:
-                c = cands[int(it.get("n")) - 1]
+                idx = int(it.get("n")) - 1
+                c = cands[idx]
             except (TypeError, ValueError, IndexError, AttributeError):
                 continue
-            if c not in out:
-                out.append({**c, "reason": str(it.get("reason") or "").strip()[:60]})
+            if idx in seen:
+                continue
+            seen.add(idx)
+            basis = str(it.get("basis") or "").strip()[:80]
+            related = it.get("related")
+            if detailed and related is False:
+                skipped[idx] = basis
+                continue
+            row = {**c, "reason": str(it.get("reason") or "").strip()[:60]}
+            if detailed:
+                row["basis"] = basis
+                row["confidence"] = conf_ok.get(str(it.get("confidence") or "").strip().lower(), "")
+            out.append(row)
+        if detailed:
+            for idx, c in enumerate(cands):
+                if idx not in seen or idx in skipped:
+                    out.append({**c, "llm_skipped": True, "skip_reason": skipped.get(idx, "")})
         return out
 
     def _subject(self, item: dict) -> str:
@@ -430,10 +461,12 @@ class AIService:
                         "vector": round(s_vec, 3) if vec_sims else None}
         out = sorted(cands.values(), key=lambda c: -c["score"])[:k]
         if use_llm and out:
-            judged = self.pick_related(self._subject(item), out)
-            byp = {c["path"]: c for c in judged}
-            # LLM が選んだものを先に、理由を付けて。選ばれなかったものも（薄い候補として）後ろに残す
-            out = [byp[c["path"]] for c in out if c["path"] in byp] + [{**c, "llm_skipped": True} for c in out if c["path"] not in byp]
+            judged = self.pick_related(self._subject(item), out, detailed=True)
+            # LLM が選んだものを先に（関係・根拠・確信度つき）。選ばれなかったものは理由つきで薄く後ろに残す
+            order = {"高": 0, "中": 1, "低": 2, "": 1}
+            picked = [c for c in judged if not c.get("llm_skipped")]
+            picked.sort(key=lambda c: (order.get(c.get("confidence", ""), 1), -c["score"]))
+            out = picked + [c for c in judged if c.get("llm_skipped")]
         return out
 
     def propose_relations(self, prefix: str, per_item: int = 2, limit: int = 300,
