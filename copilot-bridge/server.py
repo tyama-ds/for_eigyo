@@ -31,14 +31,23 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError):
         pass
 
-from bridge import __version__  # noqa: E402
-from bridge.config import load_config  # noqa: E402
-from bridge.pool import BridgeError, ModelStalled, WorkerPool, WorkerRestarted  # noqa: E402
-from bridge.protocol import (  # noqa: E402
-    has_instructions, has_rules_to_explain, needs_nudge, normalize_message, nudge_invalid_text, nudge_text, parse_reply,
-    render_delta, render_opening, render_warmup, split_post, validate_calls,
-)
-from bridge.session import SessionStore  # noqa: E402
+from bridge import __version__, integrity  # noqa: E402
+
+try:
+    from bridge.config import load_config  # noqa: E402
+    from bridge.pool import BridgeError, ModelStalled, WorkerPool, WorkerRestarted  # noqa: E402
+    from bridge.protocol import (  # noqa: E402
+        has_instructions, has_rules_to_explain, needs_nudge, normalize_message, nudge_invalid_text, nudge_text, parse_reply,
+        render_delta, render_opening, render_warmup, split_post, validate_calls,
+    )
+    from bridge.instdiff import changes as instruction_changes  # noqa: E402
+    from bridge.session import SessionStore, split_instructions  # noqa: E402
+except (SyntaxError, ImportError) as _broken:
+    # プログラムが書き換えられて読み込めない: どのファイルが配布版と違うかを挙げて終わる（長いエラー表示だけにしない）
+    print(f"Copilot Bridge を読み込めません: {type(_broken).__name__}: {_broken}\n"
+          + integrity.summary(integrity.check())
+          + "\n元に戻す方法は README の「動かなくなったとき」を見てください", file=sys.stderr, flush=True)
+    raise SystemExit(1) from _broken
 
 
 def _next_midnight() -> float:
@@ -55,19 +64,32 @@ class Bridge:
     def __init__(self, cfg):
         self.cfg = cfg
         self.store = SessionStore()
-        if cfg.backend == "fake":
-            from bridge.fake import FakeWorker as W
-        else:
-            from bridge.edge import EdgeWorker as W
-        self.pool = WorkerPool([W(i, cfg) for i in range(max(1, int(cfg.windows)))])
+        try:
+            if cfg.backend == "fake":
+                from bridge.fake import FakeWorker as W
+            else:
+                from bridge.edge import EdgeWorker as W
+        except (SyntaxError, ImportError) as e:
+            raise SystemExit(f"Copilot Bridge を読み込めません: {type(e).__name__}: {e}\n"
+                             + integrity.summary(integrity.check())
+                             + "\n元に戻す方法は README の「動かなくなったとき」を見てください") from e
+        self.pool = WorkerPool([W(i, cfg) for i in range(max(1, int(cfg.windows)))],
+                               factory=lambda index: W(index, cfg), max_workers=int(cfg.max_windows or 0))
         self.started = time.time()
         self._log_lock = threading.Lock()
         self._cooldown: dict[str, float] = {}   # 画面の表示名 → この時刻まで使わない
         self._stalls: dict[str, int] = {}       # 画面の表示名 → 今日の詰まり回数（成功でリセット）
         self._cool_lock = threading.Lock()
+        # プログラムが配布版のままか（別の人や AI が書き換えた後に動かなくなったとき、どこが変わったかが分かるように）
+        try:
+            self.integrity = integrity.check()
+        except Exception:  # noqa: BLE001  確かめられなくても、中継は動かす
+            self.integrity = {"known": False}
 
     def start(self) -> None:
-        self.pool.start_all()
+        for line in self.pool.start_all():
+            print(f"起動できなかったウインドウがあります: {line}\n"
+                  "  → 中継は動かしたままにします。このウインドウは、最初に使うときにもう一度起動を試みます", flush=True)
 
     def close(self) -> None:
         self.pool.close_all()
@@ -115,7 +137,8 @@ class Bridge:
                 if fresh and session.turns:
                     print(f"[{session.id}] 会話を作り直します: {reason}", flush=True)
                 elif updated:
-                    print(f"[{session.id}] 指示が変わったので、同じ会話のまま今の指示を送ります", flush=True)
+                    delta, note = self._instruction_changes(session, delta)
+                    print(f"[{session.id}] 指示が変わったので、同じ会話のまま{note}", flush=True)
                 lang = self.cfg.prompt_lang
                 # 暖機: 決まりだけを先に送り、会話は次の発言で送る（設定と、呼び出し元の頼みで決まる）
                 mode = str(self.cfg.warmup or "client").lower()
@@ -229,6 +252,24 @@ class Bridge:
             finally:
                 self.pool.release(worker, detach=detach)
         return self._completion(body, assistant, calls)
+
+    def _instruction_changes(self, session, delta: list) -> tuple[list, str]:
+        """続きの会話で指示が変わったとき、送る差分を「変わった部分だけ」にする。(差分, コンソールに出す説明)。
+
+        実機での様子: 約 2 万 5 千字の指示が 1 行変わるたびに、全文を 2 通に分けて送り直していた。Copilot の会話が
+        同じ指示の繰り返しで埋まり、前の話が引き継がれなくなった。違いが多いとき・設定が full のときは全文を送る。
+        """
+        lead, rest = split_instructions(delta)
+        full = "今の指示を送ります"
+        if str(self.cfg.instruction_updates or "changes").lower() != "changes":
+            return delta, full
+        old = "\n".join(m.get("text", "") for m in split_instructions(session.sent)[0])
+        new = "\n".join(m.get("text", "") for m in lead)
+        note = instruction_changes(old, new, self.cfg.prompt_lang)
+        if not note:
+            return delta, full
+        return ([{"role": "system", "text": note, "partial": True}] + rest,
+                f"変わった部分だけを送ります（{len(note)} 文字。指示の全体は {len(new)} 文字）")
 
     def _post(self, worker, session, text: str, lang: str) -> str:
         """1 つの送信文を Copilot へ送り、その回答を返す。1 回の投稿に収まらない長さなら、何通かに分けて送る。"""
@@ -391,6 +432,9 @@ class Bridge:
     def status(self) -> dict:
         return {"version": __version__, "backend": self.cfg.backend, "model": self.cfg.model_name,
                 "uptime_sec": round(time.time() - self.started),
+                "program": {"as_distributed": integrity.same(self.integrity),
+                            **{key: list(self.integrity.get(key) or [])
+                               for key in ("changed", "missing", "added", "broken")}},
                 "windows": self.pool.describe(),
                 "cooldown": {k: round(v - time.time()) for k, v in self._cooldown.items() if v > time.time()},
                 "stalls": dict(self._stalls),
@@ -414,8 +458,9 @@ def make_handler(bridge: Bridge):
             self.end_headers()
             self.wfile.write(data)
 
-        def _error(self, code: int, message: str, kind: str = "server_error") -> None:
-            self._json(code, {"error": {"message": message, "type": kind, "code": code}})
+        def _error(self, code: int, message: str, kind: str = "server_error", reason: str = "") -> None:
+            # reason: 理由を表す短い語（BridgeError.code）。呼び出し元は文を画面に出さないので、理由はここで伝える
+            self._json(code, {"error": {"message": message, "type": kind, "code": reason or code}})
 
         def do_GET(self):  # noqa: N802
             path = self.path.split("?", 1)[0]
@@ -457,7 +502,7 @@ def make_handler(bridge: Bridge):
             except BadRequest as e:
                 return self._error(400, str(e), "invalid_request_error")
             except BridgeError as e:
-                return self._error(503, str(e))
+                return self._error(503, str(e), reason=str(getattr(e, "code", "") or ""))
             except Exception as e:  # noqa: BLE001
                 import traceback
 
@@ -506,6 +551,11 @@ def serve(cfg, *, ready=None):
         ready(httpd, bridge)
     print(f"Copilot Bridge v{__version__}  http://{cfg.host}:{httpd.server_address[1]}/v1  "
           f"backend={cfg.backend} windows={len(bridge.pool.workers)}", flush=True)
+    if not integrity.same(bridge.integrity):
+        print("注意: このフォルダのプログラムは、配布版と違います。\n  "
+              + integrity.summary(bridge.integrity).replace("\n", "\n  ")
+              + "\n  動きがおかしいときは  python tools/verify.py  で確かめ、README の「動かなくなったとき」で元に戻してください",
+              flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

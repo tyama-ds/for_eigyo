@@ -14,7 +14,19 @@ import time
 
 
 class BridgeError(RuntimeError):
-    """担当側の失敗（制限・画面の異常など）。HTTP 503 で返す。"""
+    """担当側の失敗（制限・画面の異常など）。HTTP 503 で返す。
+
+    code は、理由を表す短い語（英小文字と _）。呼び出し元（agent-workbench）は、失敗の文を画面に出さない
+    （送った内容が混じることがあるため）ので、人に伝えたい理由はこの語で渡す:
+    sign_in_required / not_chat_page / editor_missing / edge_start_failed / no_free_window
+    """
+
+    code = ""
+
+    def __init__(self, *args, code: str = ""):
+        super().__init__(*args)
+        if code:
+            self.code = code
 
 
 class ModelStalled(BridgeError):
@@ -25,6 +37,11 @@ class ModelStalled(BridgeError):
 class WorkerRestarted(BridgeError):
     """担当がブラウザを起動し直した（接続切れ）。Copilot 側の会話は失われているので、
     呼び出し側は会話を作り直して 1 回だけやり直す。"""
+
+
+class ChatLost(WorkerRestarted):
+    """送ろうとしたら、ウインドウに入力欄が無かった（別の画面になっている・会話が消えた・案内が出ている）。
+    ブラウザは生きているので、呼び出し側は WorkerRestarted と同じく、会話を作り直して 1 回だけやり直す。"""
 
 
 class Worker:
@@ -80,24 +97,51 @@ class Worker:
 class WorkerPool:
     clipboard_lock = threading.Lock()
 
-    def __init__(self, workers: list[Worker]):
+    # ウインドウを増やせなかったとき、この秒数は増やすのを試さない（要求のたびに起動を試して待たせないため）
+    GROW_RETRY_SEC = 600.0
+
+    def __init__(self, workers: list[Worker], *, factory=None, max_workers: int = 0):
         self.workers = workers
         self._cv = threading.Condition()
+        # factory(index) で担当を作れるなら、会話がウインドウより多くなったとき max_workers まで増やす
+        self.factory = factory
+        self.max_workers = max(len(workers), int(max_workers or 0))
+        self._growing = 0
+        self._next_index = len(workers)
+        self._grow_blocked_until = 0.0
 
-    def start_all(self) -> None:
+    def start_all(self) -> list[str]:
+        """全部の担当を起動する。起動できなかった担当があっても止めず、その理由の一覧を返す。
+
+        実機での様子: ウインドウの 1 つがサインイン待ちのまま時間切れになると、中継ごと終了していた。呼び出し元には
+        「起動できなかった」としか伝わらず、理由が分からなかった。起動できなかった担当は、最初に使うときに
+        もう一度起動を試み、だめならその要求に理由を返す。
+        """
+        failed = []
         for w in self.workers:
-            w.start()
+            try:
+                w.start()
+            except BridgeError as e:
+                w.error = str(e)[:300]
+                failed.append(f"{w.id}: {e}")
+        return failed
 
     def close_all(self) -> None:
-        for w in self.workers:
+        for w in list(self.workers):
             try:
                 w.close()
             except Exception:  # noqa: BLE001
                 pass
 
-    def acquire(self, session_id: str, timeout: float) -> Worker:
-        """会話に担当を割り当てて返す。返った担当は busy。"""
+    def acquire(self, session_id: str, timeout: float, *, grow: bool = True) -> Worker:
+        """会話に担当を割り当てて返す。返った担当は busy。
+
+        実機での様子: ウインドウ（2 つ）より会話（PM と作業担当）が多く、会話のたびにウインドウを取り上げ合って、
+        毎回新しい Copilot 会話を作り直していた。空きが無ければ、まずウインドウを増やす（max_workers まで）。
+        増やせないとき（上限・起動できない）だけ、使っていない会話からウインドウを取り上げる。
+        """
         deadline = time.monotonic() + timeout
+        index = None
         with self._cv:
             while True:
                 mine = next((w for w in self.workers if w.session_id == session_id), None)
@@ -108,14 +152,55 @@ class WorkerPool:
                     free = [w for w in self.workers if not w.busy and w.session_id is None]
                     if free:
                         return self._take(free[0], session_id)
+                    if (grow and self.factory is not None and time.monotonic() >= self._grow_blocked_until
+                            and len(self.workers) + self._growing < self.max_workers):
+                        self._growing += 1
+                        index = self._next_index
+                        self._next_index += 1
+                        break
                     idle = [w for w in self.workers if not w.busy]
                     if idle:
                         victim = min(idle, key=lambda w: w.last_used)
                         return self._take(victim, session_id)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise BridgeError(f"空きウインドウを {timeout:.0f} 秒待ちましたが取れませんでした")
+                    raise BridgeError(f"空きウインドウを {timeout:.0f} 秒待ちましたが取れませんでした",
+                                      code="no_free_window")
                 self._cv.wait(timeout=min(remaining, 5.0))
+
+        return self._grow(index, session_id, max(1.0, deadline - time.monotonic()))
+
+    def _grow(self, index: int, session_id: str, timeout: float) -> Worker:
+        """ウインドウを 1 つ増やして、この会話に割り当てる。起動できなければ、これまでどおり空きを待つ・取り上げる。"""
+        worker = None
+        try:
+            worker = self.factory(index)
+            print(f"[{worker.id}] 会話がウインドウより多いので、ウインドウを増やします"
+                  f"（{len(self.workers) + 1} 個目。上限 {self.max_workers}）。サインイン画面が出たら、サインインしてください",
+                  flush=True)
+            worker.start()
+        except BridgeError as e:
+            print(f"ウインドウを増やせませんでした: {e}\n  → 今あるウインドウで続けます"
+                  f"（{self.GROW_RETRY_SEC:.0f} 秒は、増やすのを試しません）", flush=True)
+            if worker is not None:
+                try:
+                    worker.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            with self._cv:
+                self._growing -= 1
+                self._grow_blocked_until = time.monotonic() + self.GROW_RETRY_SEC
+                self._cv.notify_all()
+            return self.acquire(session_id, timeout, grow=False)
+        except BaseException:
+            with self._cv:
+                self._growing -= 1
+                self._cv.notify_all()
+            raise
+        with self._cv:
+            self._growing -= 1
+            self.workers.append(worker)
+            return self._take(worker, session_id)
 
     def _take(self, w: Worker, session_id: str) -> Worker:
         w.resumed = (w.session_id == session_id)
