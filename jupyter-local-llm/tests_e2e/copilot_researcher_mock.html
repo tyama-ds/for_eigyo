@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><title>Microsoft 365 Copilot（模擬）</title>
+<!-- M365 Copilot のチャット画面（サイドバーのエージェント一覧・リサーチツール）を模したページ。
+     m365_edge.ResearcherSession の画面操作を、実際の Copilot 無しで実ブラウザに通すためのもの。
+     セレクタ（入力欄 id・長さボタン・コピー・停止）は m365_user_script.py の定数と同じ。
+
+     クエリで画面の作りを変えられる:
+       iframe=1        入力欄と会話を iframe の中に置く（実機で起きうる作り）
+       editor=other    入力欄の id を変える（既定の id が無いときの代わりの探し方を確かめる）
+       later=length|direct|clarify  2 回目以降の送信へのリサーチツールの反応
+       gen=ミリ秒      調査の生成時間（既定 1500）
+-->
+<style>
+body{font-family:sans-serif;margin:0;display:flex;height:100vh}
+nav{width:220px;border-right:1px solid #ccc;padding:10px}
+nav button{display:block;width:100%;text-align:left;margin:4px 0;padding:6px}
+nav button[aria-current]{background:#dde}
+main{flex:1;display:flex;flex-direction:column;padding:10px}
+#frame{flex:1;border:0;width:100%}
+</style></head><body>
+<nav role="navigation" aria-label="ナビゲーション">
+  <div>エージェント</div>
+  <!-- 1 番目はリサーチツールではない（原文の「一覧の 1 番目」を押すと別のエージェントになる） -->
+  <button class="agent" data-agent="アナリスト">アナリスト</button>
+  <button class="agent" data-agent="リサーチツール" title="リサーチツール">リサーチツール</button>
+  <button class="agent" data-agent="Copilot" aria-current="page">Copilot</button>
+  <div>チャット</div>
+  <button>先週の会話</button>
+</nav>
+<main id="main"><h1 id="agentName">Copilot</h1><div id="chatHost"></div></main>
+<script>
+var q = new URLSearchParams(location.search);
+window.mock = {agent: 'Copilot', later: q.get('later') || 'length', gen: +(q.get('gen') || 1500),
+               sent: [], researchSent: 0, length: '', iframe: q.get('iframe') === '1',
+               editorId: q.get('editor') === 'other' ? 'chat-input-xyz' : 'm365-chat-editor-target-element'};
+document.querySelectorAll('nav .agent').forEach(function (b) {
+  b.onclick = function () {
+    document.querySelectorAll('nav .agent').forEach(function (x) { x.removeAttribute('aria-current'); });
+    b.setAttribute('aria-current', 'page');
+    mock.agent = b.dataset.agent;
+    document.getElementById('agentName').textContent = mock.agent;
+    var ed = chatDoc().getElementById(mock.editorId);
+    if (ed) ed.setAttribute('aria-label', mock.agent + ' にメッセージを送信');
+  };
+});
+function chatDoc() { return mock.iframe ? document.getElementById('frame').contentDocument : document; }
+
+var CHAT_HTML =
+  '<div role="log" id="log" style="white-space:pre-wrap"></div>' +
+  '<button id="stop" aria-label="生成を停止する" style="display:none">■</button>' +
+  '<div id="EDITOR" contenteditable="true" role="textbox" aria-multiline="true" ' +
+  'aria-label="Copilot にメッセージを送信" style="border:1px solid #888;min-height:40px;padding:6px"></div>';
+
+function setupChat(doc) {
+  doc.body ? null : null;
+  var host = mock.iframe ? doc.body : document.getElementById('chatHost');
+  host.innerHTML = CHAT_HTML.replace('EDITOR', mock.editorId);
+  var editor = doc.getElementById(mock.editorId);
+  editor.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    e.preventDefault();
+    var text = editor.innerText.replace(/\n$/, '');
+    editor.innerHTML = '';
+    if (!text.trim()) return;
+    onSend(doc, text);
+  });
+}
+
+function addMessage(doc, cls, text, extra) {
+  var log = doc.getElementById('log');
+  var msg = doc.createElement('div'); msg.className = cls;
+  var body = doc.createElement('div'); body.setAttribute('data-testid', 'chat-message-content');
+  body.textContent = text; msg.appendChild(body);
+  if (extra) extra(msg);
+  if (cls === 'assistant') {
+    var bar = doc.createElement('div'); bar.setAttribute('role', 'toolbar');
+    var b = doc.createElement('button'); b.setAttribute('aria-label', '応答のコピー'); b.textContent = 'copy';
+    b.onclick = function () { try { navigator.clipboard.writeText(text); } catch (err) {} };
+    var like = doc.createElement('button'); like.textContent = 'いいね';
+    bar.appendChild(b); bar.appendChild(like); msg.appendChild(bar);
+  }
+  log.appendChild(msg);
+}
+
+function generate(doc, ms, text, extra) {
+  var stop = doc.getElementById('stop');
+  stop.style.display = 'inline-block';
+  setTimeout(function () { addMessage(doc, 'assistant', text, extra); stop.style.display = 'none'; }, ms);
+}
+
+function lengthButtons(msg) {
+  [['短い, 1-2 ページ', '短い'], ['長い, 5 ページ以上', '長い']].forEach(function (p) {
+    var b = msg.ownerDocument.createElement('button'); b.setAttribute('aria-label', p[0]); b.textContent = p[1];
+    b.onclick = function () { mock.length = p[1]; b.disabled = true; };
+    msg.appendChild(b);
+  });
+}
+
+function onSend(doc, text) {
+  mock.sent.push(text);
+  addMessage(doc, 'user', text);
+  if (mock.agent !== 'リサーチツール') {
+    generate(doc, 400, 'OK（' + mock.agent + '）。受信: ' + text.slice(0, 30));
+    return;
+  }
+  if (text === 'go ahead') {
+    generate(doc, mock.gen, report());
+    return;
+  }
+  mock.researchSent += 1;
+  mock.lastPrompt = text;
+  var first = mock.researchSent === 1;
+  if (first || mock.later === 'length') {
+    generate(doc, 300, '調査の前に確認です。レポートの長さを選んでください。', lengthButtons);
+  } else if (mock.later === 'direct') {
+    generate(doc, mock.gen, report());
+  } else {
+    generate(doc, 300, '調査の範囲について確認です。よろしければ「go ahead」と送ってください。');
+  }
+}
+
+function report() {
+  return '# 調査レポート（' + mock.agent + '・長さ=' + (mock.length || '指定なし') + '）\n' +
+         '受け取った指示: ' + (mock.lastPrompt || '').slice(0, 40) + '\n- 根拠: https://example.com/source\n' +
+         Array(40).join('調査の本文です。市場規模・主要企業・用途別の動向を、数値と出典つきで整理しました。\n');
+}
+
+if (mock.iframe) {
+  var f = document.createElement('iframe'); f.id = 'frame';
+  document.getElementById('chatHost').appendChild(f);
+  f.contentDocument.open();
+  f.contentDocument.write('<!doctype html><html><body></body></html>');
+  f.contentDocument.close();
+  setupChat(f.contentDocument);
+} else {
+  setupChat(document);
+}
+</script></body></html>

@@ -23,7 +23,7 @@ jobs:
           cache: pip
       - name: Install
         run: |
-          pip install -e ".[dev]" playwright pytest
+          pip install -e ".[dev,selenium]" playwright pytest
       - name: Make llama_index NLTK cache private
         # ランナーの site-packages は他アカウントから書き込める権限で入るため、
         # NLTK 3.10 以降が llama_index 同梱の stopwords を「改ざんの恐れあり」として読まない。
@@ -40,3 +40,5 @@ jobs:
         run: playwright install --with-deps chromium
       - name: GUI E2E (Playwright)
         run: pytest -q tests_e2e/test_studio_e2e.py
+      - name: Copilot Research — Edge 操作 × 模擬 Copilot 画面（Playwright の Chromium）
+        run: pytest -q tests_e2e/test_copilot_edge_mock.py

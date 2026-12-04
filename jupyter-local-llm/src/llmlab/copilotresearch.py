@@ -49,7 +49,7 @@ from . import m365copilot
 
 APP_NAME = "Copilot Research"
 # llmlab.__version__ と合わせて更新する。/api/status と GUI ヘッダに表示される
-APP_VERSION = "0.9.3"
+APP_VERSION = "0.10.0"
 
 DEFAULT_PORT = 8767
 _UI_PATH = Path(__file__).parent / "copilot_ui.html"
@@ -409,6 +409,7 @@ class _Run:
 
 _runs: dict[str, _Run] = {}
 _runs_lock = threading.Lock()
+_diagnose_lock = threading.Lock()   # 実機診断は同時に 1 つだけ（Edge を何枚も開かない）
 
 
 # ---------------------------------------------------------------------------
@@ -678,6 +679,7 @@ class _Handler(BaseHTTPRequestHandler):
         route = {
             "/api/configure": self._api_configure,
             "/api/connector/test": self._api_connector_test,
+            "/api/connector/diagnose": self._api_connector_diagnose,
             "/api/outline": self._api_outline,
             "/api/run": self._api_run,
             "/api/bridge/respond": self._api_bridge_respond,
@@ -726,6 +728,26 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             ok, msg = False, f"{type(e).__name__}: {e}"
         self._json({"ok": ok, "message": msg})
+
+    def _api_connector_diagnose(self) -> None:
+        """実機診断（selenium のみ）: Edge を開き、どの段階まで進めるかを 1 つずつ確かめる。"""
+        p = self._read_json()
+        conn = m365copilot.make_connector(str(p.get("kind", "demo")), p.get("options") or {})
+        if not hasattr(conn, "diagnose"):
+            self._json({"ok": False, "steps": [], "error": "このコネクタには実機診断がありません"})
+            return
+        if not _diagnose_lock.acquire(blocking=False):
+            self._json({"ok": False, "steps": [], "error": "実機診断は実行中です"}, 409)
+            return
+        lines: list[str] = []
+        try:
+            result = conn.diagnose(emit=lambda evt: lines.append(str(evt.get("text", ""))))
+        except Exception as e:  # noqa: BLE001
+            result = {"ok": False, "steps": [], "error": f"{type(e).__name__}: {e}"}
+        finally:
+            _diagnose_lock.release()
+        result["log"] = lines[-60:]
+        self._json(result)
 
     def _api_outline(self) -> None:
         """目次だけ先に生成する（人手編集 UX 用）。"""

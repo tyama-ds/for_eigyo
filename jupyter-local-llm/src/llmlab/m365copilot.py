@@ -10,10 +10,10 @@ Microsoft 365 Copilot の「Researcher（リサーチ）」エージェントに
                「比較」「最新」等を含むほど濃い回答を返すので、擬似GEPAの改善曲線を体験できる。
 - ``bridge`` : 人手ブリッジ。各章の完成プロンプトを UI に表示 → 人が M365 Copilot に貼り付け、
                返ってきた回答を貼り戻す。自動化/API が塞がれた社内環境でも確実に動く既定手段。
-- ``selenium`` : 同梱の ``m365_user_script.py``（実運用で動作確認済みのスクリプト）で
-               リサーチツールを操作。壊れやすい「リサーチツールを選ぶ」1 ステップだけは
-               アプリ画面で人に確認/代行してもらい（bridge と同じ仕組み）、残りは自動。
-               章は同じチャットで続けて調べる。失敗時はブラウザを開いたままにする。
+- ``selenium`` : Edge でリサーチツールを操作（``m365_edge.py``。copilot-bridge の実機対応を
+               取り込んだもの）。「リサーチツールを選ぶ」1 ステップだけはアプリ画面で人に
+               確認/代行してもらい（bridge と同じ仕組み）、残りは自動。章は同じチャットで
+               続けて調べる。失敗時はブラウザを開いたままにし、画面の写真と記録を保存する。
 - ``graph``  : 任意の HTTP エンドポイント（Microsoft Graph / 社内 Copilot プロキシ等）へ
                Bearer トークンで POST する汎用コネクタ。要求/応答の JSON パスは設定可能。
 
@@ -203,26 +203,29 @@ class BridgeConnector(BaseConnector):
 # ---------------------------------------------------------------------------
 
 class SeleniumConnector(BaseConnector):
-    r"""ユーザー実証済みスクリプト（``m365_user_script.py``）で Researcher を操作するコネクタ。
+    r"""Edge で M365 Copilot のリサーチツールを操作するコネクタ（``m365_edge.ResearcherSession``）。
 
-    「リサーチツールを選ぶ」ステップだけは壊れやすい（原文の絶対 XPath は「エージェント
-    一覧の 1 番目」を押すため、並びが変わると別のエージェントを開く）。そこで既定では
-    その 1 ステップを **アプリ画面（bridge と同じ仕組み）で人に確認/代行してもらい**、
-    残り（送信→長さ選択→go ahead→完了待ち→コピー）は自動で行う。章は **同じチャット**
-    で続けて調べるので、人の操作は 1 回の実行につき最初の 1 回だけ。
+    v0.10 で、同じリポジトリの copilot-bridge（実機で作業の完遂まで確認済み）が実機で踏んだ
+    不具合への対処を取り込んだ（入口はチャット画面・「リサーチツール」を表示名で探して押す・
+    iframe 内の入力欄・日本語の入力方式・固まらないクリップボード・版ずれの検出・失敗時の記録）。
+    リサーチツールの選択は既定で、自動で押した後にアプリ画面で人に確認してもらう（1 回の実行で
+    最初の 1 回だけ）。章は同じチャットで続けて調べる。
 
     options:
-      agent_select      : "assist"（既定。自動クリック後に人が確認）/ "manual"（人が選ぶ）/
-                          "auto"（原文どおり自動のみ）
-      researcher_url    : リサーチツールを開いた状態の URL（任意。指定するとメニューを辿らず開く）
+      agent_select      : "assist"（既定。自動で押した後に人が確認）/ "manual"（人が選ぶ）/
+                          "auto"（自動のみ）
+      entry             : "chat"（既定。chat_url を開き表示名で探す）/ "office"（原文の手順）
+      chat_url          : Copilot のチャット画面（既定 https://m365.cloud.microsoft/chat/?auth=2）
+      researcher_url    : リサーチツールを開いた状態の URL（任意。指定するとそのページを直接開く）
       session_mode      : "same_chat"（既定。同じチャットで章を続ける）/
                           "per_chapter"（章ごとに Edge を開き直す）
       driver_path       : msedgedriver の場所（既定 C:\Driver\edgedriver_win32\msedgedriver.exe。
-                          環境変数 EDGEDRIVER_PATH / MSEDGEDRIVER_PATH でも指定可）
-      total_timeout_sec : 生成待ちの上限秒（既定 None=無制限・スクリプト準拠）
+                          環境変数 EDGEDRIVER_PATH / MSEDGEDRIVER_PATH でも指定可。無い・版が
+                          合わないときは Selenium Manager で取り直す）
+      total_timeout_sec : 1 章の完了待ちの上限秒（既定なし。画面の「中止」で止められる）
 
-    セレクタや XPath を変えたいときは ``m365_user_script.py`` 上部の定数を直接編集する。
-    失敗した章のブラウザは **開いたまま** にする（どの画面で止まったか目視で確認できる）。
+    失敗した章のブラウザは **開いたまま** にし、画面の写真・状態・記録を
+    ``~/.llmlab/copilot_debug/<日時>/`` に保存する（エラー文に保存先が出る）。
     """
 
     kind = "selenium"
@@ -230,6 +233,8 @@ class SeleniumConnector(BaseConnector):
 
     DEFAULTS = {
         "agent_select": "assist",
+        "entry": "chat",
+        "chat_url": "https://m365.cloud.microsoft/chat/?auth=2",
         "researcher_url": "",
         "session_mode": "same_chat",
         "driver_path": r"C:\Driver\edgedriver_win32\msedgedriver.exe",
@@ -241,7 +246,8 @@ class SeleniumConnector(BaseConnector):
         self._session = None  # same_chat のとき run の間だけ使い回す
 
     def _opt(self, key):
-        return self.options.get(key, self.DEFAULTS.get(key))
+        v = self.options.get(key)
+        return v if v not in (None, "") else self.DEFAULTS.get(key)
 
     def _driver_path(self) -> str:
         import os
@@ -267,22 +273,31 @@ class SeleniumConnector(BaseConnector):
         import os
 
         dp = self._driver_path()
-        if not os.path.exists(dp):
-            return False, f"driver_path が見つかりません: {dp}"
-        clip = "pyperclip 検出" if _has_pyperclip() else \
-            "pyperclip 無し（`pip install pyperclip` 推奨）"
-        how = {"assist": "自動で開いた後にあなたが確認", "manual": "あなたが選ぶ",
+        drv = (f"driver={dp}" if os.path.exists(dp) else
+               f"driver_path が見つからないため Selenium Manager で取得します（{dp}）")
+        clip = ("pyperclip 検出" if _has_pyperclip() else
+                "pyperclip 無し: 回答は画面の文字から読みます"
+                "（書式を保つには `pip install pyperclip`）")
+        how = {"assist": "自動で押した後にあなたが確認", "manual": "あなたが選ぶ",
                "auto": "自動のみ"}.get(str(self._opt("agent_select")), "")
-        return True, (f"selenium 利用可（Edge / driver={dp} / {clip}）。"
-                      f"リサーチツールの選択: {how}")
+        return True, (f"selenium 利用可（Edge / {drv} / {clip}）。リサーチツールの選択: {how}。"
+                      "実機で確かめるには「実機診断」を押してください")
+
+    def _make_session(self, ask_human, log, should_cancel):
+        from . import m365_edge
+
+        return m365_edge.ResearcherSession(
+            driver_path=self._driver_path(), total_timeout_sec=self._total_timeout(),
+            agent_select=str(self._opt("agent_select")), entry=str(self._opt("entry")),
+            chat_url=str(self._opt("chat_url")),
+            researcher_url=str(self.options.get("researcher_url") or ""),
+            ask_human=ask_human, log=log, should_cancel=should_cancel)
 
     def research(self, prompt, *, meta=None, emit=None, ask_bridge=None,
                  should_cancel=None) -> ChapterResult:
         ok, msg = self.test()
         if not ok:
             return ChapterResult(ok=False, connector=self.kind, error=msg)
-
-        from . import m365_user_script
 
         meta = meta or {}
         # 入力欄では Enter=送信のため、章プロンプトは 1 行へ潰して送る（アプリ側の必要調整）
@@ -304,17 +319,14 @@ class SeleniumConnector(BaseConnector):
         def log(text: str) -> None:
             self._emit(emit, type="progress", stage="selenium", text=text)
 
+        cancel = should_cancel or (lambda: False)
         session = self._session if same_chat else None
         if session is None:
-            session = m365_user_script.ResearcherSession(
-                driver_path=self._driver_path(), total_timeout_sec=self._total_timeout(),
-                agent_select=str(self._opt("agent_select")),
-                researcher_url=str(self._opt("researcher_url") or ""),
-                ask_human=ask_human, log=log)
+            session = self._make_session(ask_human, log, cancel)
             if same_chat:
                 self._session = session
-        else:  # 章ごとに emit / ask_bridge を最新のものへ
-            session.ask_human, session.log = ask_human, log
+        else:  # 章ごとに emit / ask_bridge / 中止判定を最新のものへ
+            session.ask_human, session._log_fn, session.should_cancel = ask_human, log, cancel
 
         t0 = time.time()
         try:
@@ -324,21 +336,40 @@ class SeleniumConnector(BaseConnector):
             return ChapterResult(
                 text=text, citations=extract_citations(text), connector=self.kind,
                 latency_sec=time.time() - t0, ok=bool(text),
-                error="" if text else
-                "クリップボードから本文を取得できませんでした（`pip install pyperclip` を確認）")
+                error="" if text else "回答を読み取れませんでした")
         except Exception as e:  # noqa: BLE001  失敗は UI に返す（アプリは落とさない）
-            import traceback
+            from . import m365_edge
 
             # 失敗したブラウザは開いたまま残す（目視確認用）。次の章は新しく開き直す。
             if same_chat:
                 self._session = None
-            loc = next((ln.strip() for ln in reversed(traceback.format_exc().splitlines())
-                        if "m365_user_script" in ln), "")
-            where = f"／失敗箇所: {loc}" if loc else ""
+            if isinstance(e, m365_edge.Cancelled):
+                session.close()
+                return ChapterResult(ok=False, connector=self.kind, latency_sec=time.time() - t0,
+                                     error=str(e))
+            if isinstance(e, m365_edge.CopilotStepError):
+                detail = str(e)
+            else:
+                path = session.save_debug(type(e).__name__)
+                detail = f"{type(e).__name__}: {m365_edge.short(e)}" + (f"（記録: {path}）"
+                                                                         if path else "")
             return ChapterResult(
                 ok=False, connector=self.kind, latency_sec=time.time() - t0,
-                error=f"{type(e).__name__}: {e}{where}"
-                      "（ブラウザは開いたままです。画面でどこまで進んだか確認できます）")
+                error=detail + "（ブラウザは開いたままです。画面でどこまで進んだか確認できます）")
+
+    def diagnose(self, emit: EmitFn | None = None) -> dict:
+        """実機診断: 起動 → チャット画面 → 入力欄 → 短い送受信 → リサーチツールの項目。"""
+        try:
+            from . import m365_edge
+        except ImportError as e:
+            return {"ok": False, "steps": [{"step": "selenium", "ok": False, "detail": str(e)}]}
+
+        def log(text: str) -> None:
+            self._emit(emit, type="progress", stage="diagnose", text=text)
+
+        return m365_edge.diagnose(self._driver_path(), chat_url=str(self._opt("chat_url")),
+                                  researcher_url=str(self.options.get("researcher_url") or ""),
+                                  log=log)
 
     def close(self) -> None:
         """run 終了時にオーケストレータから呼ばれる。同じチャットで使った Edge を閉じる。"""

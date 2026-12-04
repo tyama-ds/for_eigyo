@@ -4,232 +4,353 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Copilot Research</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔬</text></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%236366f1'/><stop offset='1' stop-color='%23d946ef'/></linearGradient></defs><rect width='64' height='64' rx='16' fill='url(%23g)'/><circle cx='28' cy='28' r='12' fill='none' stroke='white' stroke-width='5'/><path d='M37 37l11 11' stroke='white' stroke-width='6' stroke-linecap='round'/></svg>">
 <style>
-  /* ============ tokens（llmlab Studio / Loop と共通の意匠） ============ */
+  /* ================= tokens ================= */
   :root{
-    --page:#0a0d13; --panel:rgba(18,22,31,.82); --panel-solid:#12161f;
-    --line:rgba(255,255,255,.08); --line-strong:rgba(255,255,255,.16);
-    --ink:#f2f5fa; --ink-2:#aab3c5; --ink-mute:#78829a;
-    --warn:#fab219;
-    --accent-a:#22d3ee; --accent-b:#8b5cf6;
-    --grad:linear-gradient(92deg,#22d3ee,#8b5cf6);
-    --ok:#34d399; --err:#e66767;
-    --radius:14px; font-size:15px;
+    --bg:#f5f6fb; --bg-2:#eef0f8;
+    --surface:rgba(255,255,255,.82); --surface-solid:#ffffff; --surface-2:#f7f8fc;
+    --line:rgba(17,24,39,.08); --line-strong:rgba(17,24,39,.14);
+    --ink:#111827; --ink-2:#4b5563; --ink-mute:#8a93a6;
+    --accent:#6366f1; --accent-2:#a855f7; --accent-3:#ec4899;
+    --accent-soft:rgba(99,102,241,.10); --accent-ring:rgba(99,102,241,.28);
+    --grad:linear-gradient(120deg,#6366f1 0%,#8b5cf6 50%,#d946ef 100%);
+    --ok:#10b981; --ok-soft:rgba(16,185,129,.12);
+    --warn:#f59e0b; --warn-soft:rgba(245,158,11,.12);
+    --err:#ef4444; --err-soft:rgba(239,68,68,.10);
+    --shadow:0 1px 2px rgba(17,24,39,.04),0 8px 28px rgba(17,24,39,.06);
+    --shadow-lg:0 20px 60px rgba(17,24,39,.16);
+    --radius:18px; --radius-sm:12px;
+    --field:#f3f4f9; --code:#f3f4f9;
+    color-scheme:light;
+  }
+  @media (prefers-color-scheme: dark){
+    :root:not([data-theme="light"]){
+      --bg:#0b0d14; --bg-2:#10131d;
+      --surface:rgba(22,25,36,.78); --surface-solid:#161924; --surface-2:#1b1f2c;
+      --line:rgba(255,255,255,.07); --line-strong:rgba(255,255,255,.13);
+      --ink:#eef1f8; --ink-2:#b4bccd; --ink-mute:#7d879c;
+      --accent:#818cf8; --accent-2:#c084fc; --accent-soft:rgba(129,140,248,.14); --accent-ring:rgba(129,140,248,.35);
+      --ok-soft:rgba(16,185,129,.16); --warn-soft:rgba(245,158,11,.14); --err-soft:rgba(239,68,68,.14);
+      --shadow:0 1px 2px rgba(0,0,0,.3),0 10px 30px rgba(0,0,0,.25); --shadow-lg:0 24px 70px rgba(0,0,0,.5);
+      --field:#11141e; --code:#11141e; color-scheme:dark;
+    }
+  }
+  :root[data-theme="dark"]{
+    --bg:#0b0d14; --bg-2:#10131d;
+    --surface:rgba(22,25,36,.78); --surface-solid:#161924; --surface-2:#1b1f2c;
+    --line:rgba(255,255,255,.07); --line-strong:rgba(255,255,255,.13);
+    --ink:#eef1f8; --ink-2:#b4bccd; --ink-mute:#7d879c;
+    --accent:#818cf8; --accent-2:#c084fc; --accent-soft:rgba(129,140,248,.14); --accent-ring:rgba(129,140,248,.35);
+    --ok-soft:rgba(16,185,129,.16); --warn-soft:rgba(245,158,11,.14); --err-soft:rgba(239,68,68,.14);
+    --shadow:0 1px 2px rgba(0,0,0,.3),0 10px 30px rgba(0,0,0,.25); --shadow-lg:0 24px 70px rgba(0,0,0,.5);
+    --field:#11141e; --code:#11141e; color-scheme:dark;
   }
   *{box-sizing:border-box}
-  html,body{margin:0;height:100%}
+  html,body{margin:0;min-height:100%}
   body{
-    background:
-      radial-gradient(900px 480px at 85% -10%, rgba(139,92,246,.16), transparent 60%),
-      radial-gradient(760px 420px at -10% 20%, rgba(34,211,238,.10), transparent 60%),
-      var(--page);
-    color:var(--ink);
-    font-family:system-ui,-apple-system,"Segoe UI","Hiragino Sans","Noto Sans JP",sans-serif;
-    line-height:1.6;
+    font-family:"Inter","Segoe UI Variable","Segoe UI","Hiragino Sans","Noto Sans JP","Yu Gothic UI",system-ui,sans-serif;
+    font-size:14.5px;line-height:1.65;color:var(--ink);background:var(--bg);
+    background-image:
+      radial-gradient(1100px 520px at 100% -10%, rgba(168,85,247,.13), transparent 60%),
+      radial-gradient(900px 520px at -10% 10%, rgba(99,102,241,.12), transparent 60%),
+      radial-gradient(700px 400px at 50% 110%, rgba(236,72,153,.07), transparent 60%);
+    background-attachment:fixed;-webkit-font-smoothing:antialiased;
   }
-  header{
-    display:flex;align-items:center;gap:14px;padding:14px 22px;border-bottom:1px solid var(--line);
-    backdrop-filter:blur(8px);position:sticky;top:0;z-index:20;background:rgba(10,13,19,.75);
-  }
-  .logo{font-weight:800;font-size:1.15rem;letter-spacing:.12em}
-  .logo b{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
-  .logo small{color:var(--ink-mute);letter-spacing:.28em;font-weight:600;margin-left:8px}
-  .logo .ver{font-size:.66rem;font-weight:700;letter-spacing:.05em;color:var(--ink-mute);
-    border:1px solid var(--line-strong);border-radius:999px;padding:1px 8px;margin-left:10px;
-    vertical-align:2px}
+  ::selection{background:var(--accent-soft)}
+  a{color:var(--accent)}
+
+  /* ================= app bar ================= */
+  header{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:14px;padding:12px 26px;
+    background:color-mix(in srgb,var(--bg) 72%,transparent);backdrop-filter:saturate(1.4) blur(14px);
+    border-bottom:1px solid var(--line)}
+  .brand{display:flex;align-items:center;gap:12px;min-width:0}
+  .mark{width:36px;height:36px;border-radius:11px;background:var(--grad);display:grid;place-items:center;
+    box-shadow:0 6px 18px rgba(139,92,246,.35);flex:none}
+  .mark svg{width:20px;height:20px}
+  .logo{font-weight:750;font-size:1.06rem;letter-spacing:-.01em;white-space:nowrap}
+  .logo b{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent;font-weight:800}
+  .logo small{display:block;font-size:.72rem;font-weight:500;color:var(--ink-mute);letter-spacing:.02em;margin-top:-3px}
+  .ver{font-size:.68rem;font-weight:650;color:var(--accent);background:var(--accent-soft);border-radius:999px;
+    padding:2px 9px;margin-left:4px;vertical-align:2px;white-space:nowrap}
   .spacer{flex:1}
-  .pill{display:inline-flex;align-items:center;gap:8px;font-size:.8rem;color:var(--ink-2);
-    border:1px solid var(--line);border-radius:999px;padding:4px 12px}
-  .dot{width:8px;height:8px;border-radius:50%;background:var(--err);box-shadow:0 0 8px var(--err)}
-  .dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
-  main{display:grid;grid-template-columns:372px 1fr;gap:18px;padding:18px 22px;max-width:1620px;margin:0 auto}
-  @media (max-width:1080px){main{grid-template-columns:1fr}}
-  .panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
-    backdrop-filter:blur(10px);padding:16px;margin-bottom:16px}
-  .panel h2{margin:0 0 12px;font-size:.78rem;letter-spacing:.2em;color:var(--ink-2);
-    text-transform:uppercase;display:flex;align-items:center;gap:8px}
-  .panel h2::before{content:"";width:14px;height:2px;background:var(--grad);border-radius:2px}
+  .pill{display:inline-flex;align-items:center;gap:8px;font-size:.8rem;color:var(--ink-2);background:var(--surface);
+    border:1px solid var(--line);border-radius:999px;padding:6px 12px;white-space:nowrap}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--err);box-shadow:0 0 0 3px var(--err-soft)}
+  .dot.on{background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
+  .iconbtn{width:36px;height:36px;border-radius:11px;border:1px solid var(--line);background:var(--surface);color:var(--ink-2);
+    cursor:pointer;display:grid;place-items:center;font-size:1rem;transition:border-color .15s,color .15s}
+  .iconbtn:hover{border-color:var(--accent);color:var(--accent)}
+  .iconbtn .i-sun{display:none}
+  :root[data-theme="dark"] .iconbtn .i-sun{display:block} :root[data-theme="dark"] .iconbtn .i-moon{display:none}
+  @media (prefers-color-scheme: dark){:root:not([data-theme="light"]) .iconbtn .i-sun{display:block}
+    :root:not([data-theme="light"]) .iconbtn .i-moon{display:none}}
+
+  /* ================= layout ================= */
+  main{display:grid;grid-template-columns:390px minmax(0,1fr);gap:22px;padding:22px 26px 40px;max-width:1640px;margin:0 auto}
+  @media (max-width:1100px){main{grid-template-columns:1fr;padding:16px}}
+  .col{display:flex;flex-direction:column;gap:18px;min-width:0}
+  .panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);
+    backdrop-filter:blur(12px);padding:18px 18px 16px}
+  .panel h2{margin:0 0 12px;font-size:.95rem;font-weight:700;letter-spacing:-.005em;display:flex;align-items:center;gap:10px}
+  .panel h2 .sub{font-size:.75rem;color:var(--ink-mute);font-weight:500}
+  .num{width:24px;height:24px;border-radius:8px;display:inline-grid;place-items:center;font-size:.75rem;font-weight:800;
+    color:#fff;background:var(--grad);flex:none;box-shadow:0 3px 10px rgba(139,92,246,.3)}
+  .ico{width:26px;height:26px;border-radius:9px;display:inline-grid;place-items:center;background:var(--accent-soft);
+    font-size:.85rem;flex:none}
+
+  /* ================= fields ================= */
   input[type=text],input[type=password],input[type=number],textarea,select{
-    width:100%;background:#0d1119;border:1px solid var(--line-strong);color:var(--ink);
-    border-radius:10px;padding:9px 12px;font:inherit;outline:none}
-  input:focus,textarea:focus,select:focus{border-color:var(--accent-a);box-shadow:0 0 0 2px rgba(34,211,238,.15)}
-  textarea{resize:vertical;min-height:86px}
-  label.f{display:block;font-size:.78rem;color:var(--ink-2);margin:10px 0 4px}
-  .btn{cursor:pointer;border:none;border-radius:10px;padding:10px 18px;font:inherit;font-weight:700;
-    color:#06090f;background:var(--grad);letter-spacing:.04em;transition:filter .15s, transform .05s}
-  .btn:hover{filter:brightness(1.12)} .btn:active{transform:translateY(1px)}
-  .btn[disabled]{filter:grayscale(.8) brightness(.6);cursor:not-allowed}
-  .btn.ghost{background:transparent;color:var(--ink-2);border:1px solid var(--line-strong)}
-  .btn.ghost:hover{color:var(--ink);border-color:var(--accent-a)}
-  .btn.warn{background:linear-gradient(92deg,#fab219,#e66767)}
-  .btn.sm{padding:6px 12px;font-size:.8rem}
+    width:100%;background:var(--field);border:1px solid transparent;color:var(--ink);border-radius:var(--radius-sm);
+    padding:10px 13px;font:inherit;outline:none;transition:border-color .15s,box-shadow .15s,background .15s}
+  input:hover,textarea:hover,select:hover{border-color:var(--line-strong)}
+  input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 4px var(--accent-ring);background:var(--surface-solid)}
+  select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--ink-mute) 50%),linear-gradient(135deg,var(--ink-mute) 50%,transparent 50%);
+    background-position:calc(100% - 18px) 52%,calc(100% - 13px) 52%;background-size:5px 5px;background-repeat:no-repeat;padding-right:34px}
+  select:disabled{opacity:.55;cursor:not-allowed}
+  textarea{resize:vertical;min-height:110px}
+  label.f{display:block;font-size:.78rem;font-weight:600;color:var(--ink-2);margin:12px 0 5px}
+  .hint{font-size:.76rem;color:var(--ink-mute);line-height:1.55}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
   .row{display:flex;gap:8px;align-items:center}
-  /* 横の説明文が長くてもボタンの文字を縦に折り返さない（説明文の側を折り返す） */
   .row > .btn{flex:none;white-space:nowrap}
   .row > .hint{min-width:0;overflow-wrap:anywhere}
-  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-  .hint{font-size:.74rem;color:var(--ink-mute)}
-  code.k{background:#0d1119;border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:.78rem}
+
+  /* ================= buttons ================= */
+  .btn{cursor:pointer;border:none;border-radius:12px;padding:11px 20px;font:inherit;font-weight:700;font-size:.9rem;
+    color:#fff;background:var(--grad);background-size:140% 100%;letter-spacing:.01em;
+    box-shadow:0 6px 18px rgba(139,92,246,.28);transition:background-position .3s,transform .06s,box-shadow .2s,opacity .2s;
+    display:inline-flex;align-items:center;gap:8px;justify-content:center}
+  .btn:hover{background-position:100% 0;box-shadow:0 8px 24px rgba(139,92,246,.36)}
+  .btn:active{transform:translateY(1px)}
+  .btn[disabled]{opacity:.5;cursor:not-allowed;box-shadow:none}
+  .btn.ghost{background:var(--surface-solid);color:var(--ink);border:1px solid var(--line-strong);box-shadow:none}
+  .btn.ghost:hover{border-color:var(--accent);color:var(--accent)}
+  .btn.warn{background:linear-gradient(120deg,#f59e0b,#ef4444);box-shadow:0 6px 18px rgba(239,68,68,.25)}
+  .btn.sm{padding:7px 13px;font-size:.8rem;border-radius:10px}
+  .btn.lg{padding:13px 22px;font-size:.95rem}
+  .btn.block{width:100%}
+
   /* segment */
-  .seg{display:flex;gap:6px}
-  .segbtn{flex:1;cursor:pointer;font:inherit;font-size:.76rem;font-weight:700;color:var(--ink-mute);
-    border:1px solid var(--line-strong);border-radius:10px;padding:7px 6px;background:transparent;
-    transition:color .15s,border-color .15s,background .15s}
-  .segbtn.on{color:var(--accent-a);border-color:var(--accent-a);background:rgba(34,211,238,.07)}
-  /* pipeline strip */
-  .flow{display:flex;align-items:stretch;gap:6px;flex-wrap:wrap}
-  .fnode{flex:1;min-width:96px;border:1px solid var(--line-strong);border-radius:12px;padding:9px 8px;
-    text-align:center;background:var(--panel-solid);transition:border-color .2s,box-shadow .2s,background .2s}
-  .fnode .t{font-weight:700;font-size:.82rem} .fnode .s{font-size:.62rem;color:var(--ink-mute);margin-top:2px}
-  .fnode.active{border-color:var(--accent-a);box-shadow:0 0 0 1px rgba(34,211,238,.5),0 0 20px rgba(34,211,238,.22);background:#101b22}
-  .fnode.active .t{color:var(--accent-a)}
-  .fnode.done{border-color:rgba(52,211,153,.55)} .fnode.done .t{color:var(--ok)}
-  .fnode.err{border-color:var(--err)} .fnode.err .t{color:var(--err)}
-  .farr{align-self:center;color:var(--ink-mute)}
+  .seg{display:flex;gap:4px;background:var(--field);padding:4px;border-radius:14px}
+  .segbtn{flex:1;cursor:pointer;font:inherit;font-size:.8rem;font-weight:650;color:var(--ink-2);border:none;border-radius:10px;
+    padding:8px 6px;background:transparent;transition:color .15s,background .15s,box-shadow .15s}
+  .segbtn:hover{color:var(--ink)}
+  .segbtn.on{color:var(--accent);background:var(--surface-solid);box-shadow:0 1px 3px rgba(17,24,39,.08),0 0 0 1px var(--line)}
+
+  /* ================= pipeline stepper ================= */
+  .hero{position:relative;overflow:hidden}
+  .hero::before{content:"";position:absolute;inset:0 0 auto 0;height:3px;background:var(--grad);opacity:.9}
+  .flow{display:flex;align-items:flex-start;gap:0;overflow-x:auto;padding:6px 2px 2px}
+  .fnode{flex:1;min-width:92px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:6px;position:relative}
+  .fnode .c{width:42px;height:42px;border-radius:14px;display:grid;place-items:center;font-size:1.05rem;
+    background:var(--surface-2);border:1px solid var(--line-strong);transition:all .25s;position:relative;z-index:1}
+  .fnode .t{font-weight:700;font-size:.8rem;color:var(--ink-2)}
+  .fnode .s{font-size:.66rem;color:var(--ink-mute);line-height:1.3;max-width:120px}
+  .fnode.active .c{background:var(--grad);border-color:transparent;color:#fff;box-shadow:0 0 0 6px var(--accent-soft),0 8px 20px rgba(139,92,246,.35);
+    animation:pulse 1.8s ease-in-out infinite}
+  .fnode.active .t{color:var(--accent)}
+  .fnode.done .c{background:var(--ok-soft);border-color:rgba(16,185,129,.45)}
+  .fnode.done .t{color:var(--ok)}
+  .fnode.err .c{background:var(--err-soft);border-color:var(--err)}
+  .farr{flex:0 0 26px;height:2px;margin-top:21px;background:var(--line-strong);border-radius:2px}
+  @keyframes pulse{50%{box-shadow:0 0 0 10px transparent,0 8px 20px rgba(139,92,246,.25)}}
+
   /* status bar */
-  .statusbar{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:12px;
-    border-top:1px dashed var(--line);padding-top:10px;font-size:.82rem;color:var(--ink-2)}
-  .st-badge{font-weight:800;letter-spacing:.08em;font-size:.7rem;border-radius:8px;padding:2px 10px}
-  .st-badge.idle{border:1px solid var(--line-strong);color:var(--ink-mute)}
-  .st-badge.running{border:1px solid var(--accent-a);color:var(--accent-a);animation:blink 1.4s ease infinite}
-  .st-badge.waiting{border:1px solid var(--warn);color:var(--warn);animation:blink 1.4s ease infinite}
-  .st-badge.succeeded{border:1px solid var(--ok);color:var(--ok)}
-  .st-badge.failed,.st-badge.cancelled{border:1px solid var(--err);color:var(--err)}
-  @keyframes blink{50%{opacity:.45}}
-  /* cards */
-  .card{border:1px solid var(--line);border-radius:12px;background:rgba(255,255,255,.02);padding:10px 12px;margin:8px 0}
-  .card .hd{display:flex;gap:8px;align-items:center;font-size:.74rem;color:var(--ink-mute);letter-spacing:.05em;margin-bottom:4px;flex-wrap:wrap}
-  .chip{font-size:.66rem;font-weight:800;border-radius:6px;padding:1px 7px;letter-spacing:.05em}
-  .chip.tool{color:#7dd3fc;border:1px solid rgba(57,135,229,.5)}
-  .chip.ok{color:var(--ok);border:1px solid rgba(52,211,153,.5)}
-  .chip.bad{color:var(--warn);border:1px solid rgba(250,178,25,.5)}
-  .chip.pareto{color:#c4b5fd;border:1px solid rgba(144,133,233,.6)}
-  .chip.best{color:#06090f;background:var(--grad)}
-  .card pre{margin:4px 0 0;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:.85rem;color:var(--ink);max-height:200px;overflow-y:auto}
-  /* score bar */
-  .bar{height:7px;border-radius:5px;background:rgba(255,255,255,.08);overflow:hidden;margin-top:5px}
-  .bar>i{display:block;height:100%;background:var(--grad);border-radius:5px;transition:width .4s}
-  .mono{font-variant-numeric:tabular-nums;font-weight:800}
+  .statusbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:16px;padding:12px 14px;border-radius:14px;
+    background:var(--surface-2);border:1px solid var(--line);font-size:.86rem;color:var(--ink-2)}
+  #stText{min-width:0;overflow-wrap:anywhere}
+  .st-badge{font-weight:750;font-size:.72rem;border-radius:999px;padding:3px 11px;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+  .st-badge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+  .st-badge.idle{background:var(--field);color:var(--ink-mute)}
+  .st-badge.running{background:var(--accent-soft);color:var(--accent)}
+  .st-badge.running::before,.st-badge.waiting::before{animation:blink 1.2s ease infinite}
+  .st-badge.waiting{background:var(--warn-soft);color:#b45309}
+  .st-badge.succeeded{background:var(--ok-soft);color:var(--ok)}
+  .st-badge.failed,.st-badge.cancelled{background:var(--err-soft);color:var(--err)}
+  @keyframes blink{50%{opacity:.3}}
+  .mono,.time{font-variant-numeric:tabular-nums}
+  .time{font-weight:650;color:var(--ink-mute);font-size:.8rem}
+
+  /* ================= cards & chips ================= */
+  .card{border:1px solid var(--line);border-radius:14px;background:var(--surface-solid);padding:12px 14px;margin:10px 0;
+    transition:border-color .2s,box-shadow .2s}
+  .card:hover{border-color:var(--line-strong);box-shadow:0 4px 14px rgba(17,24,39,.05)}
+  .card .hd{display:flex;gap:8px;align-items:center;font-size:.78rem;color:var(--ink-mute);margin-bottom:4px;flex-wrap:wrap}
+  .card .hd b{color:var(--ink);font-size:.86rem}
+  .chip{font-size:.68rem;font-weight:700;border-radius:999px;padding:2px 9px;white-space:nowrap}
+  .chip.tool{color:var(--accent);background:var(--accent-soft)}
+  .chip.ok{color:var(--ok);background:var(--ok-soft)}
+  .chip.bad{color:#b45309;background:var(--warn-soft)}
+  .chip.pareto{color:#7c3aed;background:rgba(124,58,237,.12)}
+  .chip.best{color:#fff;background:var(--grad)}
+  .card pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:.85rem;color:var(--ink-2);max-height:210px;overflow-y:auto}
+  .bar{height:6px;border-radius:999px;background:var(--field);overflow:hidden;margin-top:7px}
+  .bar>i{display:block;height:100%;background:var(--grad);border-radius:999px;transition:width .5s}
+  .mono{font-weight:750}
+  .empty{border:1.5px dashed var(--line-strong);border-radius:14px;padding:26px 16px;text-align:center;color:var(--ink-mute);font-size:.82rem}
+  .empty .e{font-size:1.4rem;display:block;margin-bottom:4px}
+
   /* outline editor */
-  .ch{display:grid;grid-template-columns:1fr 1fr auto;gap:6px;margin:6px 0;align-items:center}
-  .ch input{font-size:.85rem;padding:7px 9px}
-  .xbtn{cursor:pointer;border:1px solid var(--line-strong);background:transparent;color:var(--ink-mute);
-    border-radius:8px;padding:6px 10px;font:inherit}
-  .xbtn:hover{color:var(--err);border-color:var(--err)}
-  .cols{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-  @media (max-width:1320px){.cols{grid-template-columns:1fr}}
+  .ch{display:grid;grid-template-columns:28px 1fr 1.3fr auto;gap:8px;margin:8px 0;align-items:center}
+  .ch .n{font-size:.75rem;font-weight:750;color:var(--ink-mute);text-align:center}
+  .ch input{font-size:.86rem;padding:9px 11px}
+  #chapters{counter-reset:ch}
+  #chapters .ch .n::before{counter-increment:ch;content:counter(ch)}
+  .xbtn{cursor:pointer;border:1px dashed var(--line-strong);background:transparent;color:var(--ink-2);
+    border-radius:10px;padding:8px 12px;font:inherit;font-size:.82rem;transition:all .15s}
+  .xbtn:hover{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}
+  .ch .xbtn{border-style:solid;padding:7px 10px}
+  .ch .xbtn:hover{color:var(--err);border-color:var(--err);background:var(--err-soft)}
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+  @media (max-width:1340px){.cols{grid-template-columns:1fr}}
   .scroll{max-height:560px;overflow-y:auto;padding-right:4px}
+  .scroll::-webkit-scrollbar,.md::-webkit-scrollbar{width:8px}
+  .scroll::-webkit-scrollbar-thumb,.md::-webkit-scrollbar-thumb{background:var(--line-strong);border-radius:8px}
+
   /* report markdown */
-  .md{background:rgba(255,255,255,.02);border:1px solid var(--line);border-radius:12px;padding:16px 18px;max-height:640px;overflow:auto}
-  .md h1{font-size:1.3rem;margin:.2em 0 .5em} .md h2{font-size:1.05rem;margin:1em 0 .4em;color:var(--accent-a)}
-  .md h3{font-size:.95rem;margin:.8em 0 .3em} .md ul{margin:.3em 0 .6em;padding-left:1.3em}
-  .md li{margin:.15em 0} .md p{margin:.4em 0} .md code{background:#0d1119;border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:.85em}
-  .md a{color:var(--accent-a);word-break:break-all}
-  /* bridge */
-  .bridge{display:none;border:1px solid var(--warn);border-radius:12px;background:rgba(250,178,25,.06);padding:14px;margin-bottom:16px}
-  .bridge.show{display:block;animation:pop .25s ease}
-  @keyframes pop{from{transform:scale(.98);opacity:.4}}
-  .promptbox{background:#0d1119;border:1px solid var(--line);border-radius:10px;padding:10px 12px;white-space:pre-wrap;
-    font-size:.82rem;max-height:180px;overflow:auto;margin:8px 0}
+  .md{background:var(--surface-solid);border:1px solid var(--line);border-radius:14px;padding:22px 26px;max-height:680px;overflow:auto;font-size:.92rem}
+  .md h1{font-size:1.35rem;margin:.1em 0 .6em;letter-spacing:-.01em}
+  .md h2{font-size:1.05rem;margin:1.3em 0 .5em;padding-bottom:6px;border-bottom:1px solid var(--line)}
+  .md h3{font-size:.95rem;margin:.9em 0 .3em} .md ul{margin:.3em 0 .7em;padding-left:1.3em}
+  .md li{margin:.2em 0} .md p{margin:.45em 0}
+  .md code,code.k{background:var(--code);border-radius:6px;padding:1px 6px;font-size:.85em}
+  .md a{word-break:break-all} .md sup{color:var(--accent);font-weight:700}
+
+  /* ================= action-required cards ================= */
+  .bridge{display:none;position:relative;border-radius:var(--radius);padding:20px;background:var(--surface-solid);
+    box-shadow:var(--shadow-lg);border:1px solid transparent;
+    background-image:linear-gradient(var(--surface-solid),var(--surface-solid)),linear-gradient(120deg,#f59e0b,#ec4899,#8b5cf6);
+    background-origin:border-box;background-clip:padding-box,border-box}
+  .bridge.show{display:block;animation:pop .3s cubic-bezier(.2,.9,.3,1.2)}
+  @keyframes pop{from{transform:translateY(6px) scale(.98);opacity:0}}
+  .bridge .ttl{display:flex;align-items:center;gap:12px;font-weight:750;font-size:1rem;margin-bottom:6px}
+  .bridge .ttl .ico{width:38px;height:38px;border-radius:12px;font-size:1.15rem;background:var(--warn-soft)}
+  .bridge .ttl small{display:block;font-size:.76rem;font-weight:500;color:var(--ink-mute)}
+  .promptbox{background:var(--field);border-radius:12px;padding:12px 14px;white-space:pre-wrap;
+    font-size:.84rem;max-height:200px;overflow:auto;margin:10px 0;color:var(--ink-2)}
+
+  /* diagnose */
+  .diag{margin-top:12px;display:none}
+  .diag.show{display:block}
+  .dstep{display:grid;grid-template-columns:24px 1fr;gap:8px;padding:8px 0;border-bottom:1px solid var(--line);font-size:.8rem}
+  .dstep:last-child{border-bottom:none}
+  .dstep .m{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font-size:.72rem;font-weight:800;color:#fff}
+  .dstep.ok .m{background:var(--ok)} .dstep.ng .m{background:var(--err)}
+  .dstep b{display:block;font-size:.82rem}
+  .dstep .d{color:var(--ink-2);overflow-wrap:anywhere}
+  .diag details{margin-top:8px} .diag summary{cursor:pointer;font-size:.76rem;color:var(--ink-mute)}
+  .diag pre{white-space:pre-wrap;font-size:.72rem;color:var(--ink-mute);max-height:180px;overflow:auto;margin:6px 0 0}
+  .spin{width:14px;height:14px;border-radius:50%;border:2px solid var(--accent-soft);border-top-color:var(--accent);animation:spin .8s linear infinite;display:inline-block}
+  @keyframes spin{to{transform:rotate(360deg)}}
+
   /* modal */
-  .modal{position:fixed;inset:0;background:rgba(4,6,10,.66);backdrop-filter:blur(3px);display:none;
-    align-items:center;justify-content:center;z-index:50}
+  .modal{position:fixed;inset:0;background:rgba(10,12,20,.45);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;z-index:50;padding:16px}
   .modal.show{display:flex}
-  .modal .box{background:var(--panel-solid);border:1px solid var(--line-strong);border-radius:16px;padding:22px;width:520px;max-width:94vw}
-  .runrow{display:flex;gap:8px;align-items:center;justify-content:space-between;border:1px solid var(--line);
-    border-radius:10px;padding:8px 10px;margin:6px 0;cursor:pointer;transition:border-color .15s,background .15s}
-  .runrow:hover{border-color:var(--accent-a);background:rgba(34,211,238,.05)}
-  .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--panel-solid);
-    border:1px solid var(--accent-a);border-radius:10px;padding:10px 18px;font-size:.85rem;opacity:0;
-    transition:opacity .2s;z-index:60;pointer-events:none}
-  .toast.show{opacity:1}
-  svg.curve{width:100%;height:64px;display:block}
-  details.think{border:1px dashed var(--line);border-radius:10px;margin:8px 0;padding:6px 12px}
+  .modal .box{background:var(--surface-solid);border:1px solid var(--line);border-radius:22px;padding:26px;width:520px;max-width:100%;box-shadow:var(--shadow-lg);animation:pop .25s ease}
+  .modal h2{margin:0 0 4px;font-size:1.1rem}
+  .runrow{display:flex;gap:10px;align-items:center;justify-content:space-between;border:1px solid var(--line);background:var(--surface-solid);
+    border-radius:12px;padding:10px 12px;margin:8px 0;cursor:pointer;transition:border-color .15s,transform .1s,box-shadow .15s}
+  .runrow:hover{border-color:var(--accent);box-shadow:0 4px 14px rgba(99,102,241,.12);transform:translateY(-1px)}
+  .toast{position:fixed;bottom:24px;left:50%;transform:translate(-50%,10px);background:var(--ink);color:var(--bg);
+    border-radius:12px;padding:11px 18px;font-size:.85rem;font-weight:600;opacity:0;transition:opacity .2s,transform .2s;z-index:60;
+    pointer-events:none;box-shadow:var(--shadow-lg);max-width:90vw}
+  .toast.show{opacity:1;transform:translate(-50%,0)}
+  svg.curve{width:100%;height:72px;display:block;background:var(--surface-2);border-radius:12px;margin-bottom:8px}
+  details.think{border:1px dashed var(--line-strong);border-radius:12px;margin:8px 0;padding:8px 12px}
   details.think summary{cursor:pointer;color:var(--ink-mute);font-size:.78rem}
-  details.think pre{white-space:pre-wrap;word-break:break-word;font-size:.78rem;
-    color:var(--ink-mute);margin:6px 0 2px}
+  details.think pre{white-space:pre-wrap;word-break:break-word;font-size:.78rem;color:var(--ink-mute);margin:6px 0 2px}
+  details > summary{list-style:none} details > summary::-webkit-details-marker{display:none}
+  .card details summary::before{content:"▸ ";}
+  .card details[open] summary::before{content:"▾ ";}
+  .connopts{margin-top:2px}
+  .callout{margin-top:12px;padding:10px 12px;border-radius:12px;background:var(--accent-soft);color:var(--ink-2);font-size:.77rem;line-height:1.6}
+  .callout b{color:var(--ink)}
 </style>
 </head>
 <body>
 <header>
-  <div class="logo"><b>COPILOT</b> RESEARCH<small>M365 × 擬似GEPA</small><span class="ver" id="appVer" title="アプリのバージョン"></span></div>
+  <div class="brand">
+    <div class="mark"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/></svg></div>
+    <div class="logo"><b>Copilot</b> Research<span class="ver" id="appVer" title="アプリのバージョン"></span><small>M365 Copilot × 擬似GEPA リサーチ</small></div>
+  </div>
   <div class="spacer"></div>
-  <span class="pill"><span class="dot" id="connDot"></span><span id="connText">未接続</span></span>
-  <button class="btn ghost sm" id="btnConnect">CONNECT</button>
+  <span class="pill" title="目次・採点・統合に使う LocalLLM"><span class="dot" id="connDot"></span><span id="connText">未接続</span></span>
+  <button class="iconbtn" id="btnTheme" title="ライト／ダーク切り替え" aria-label="ライト／ダーク切り替え"><svg class="i-moon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg><svg class="i-sun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>
+  <button class="btn ghost sm" id="btnConnect">LocalLLM 接続</button>
 </header>
 
 <main>
-  <!-- ============ 左: コントロール ============ -->
-  <section>
+  <!-- ============ 左: セットアップ ============ -->
+  <section class="col">
     <div class="panel">
-      <h2>調査依頼</h2>
+      <h2><span class="num">1</span>調査依頼</h2>
       <textarea id="request" placeholder="例: 社内文書検索に RAG を導入すべきか。費用対効果・リスク・他社事例を含めて調査したい。"></textarea>
       <label class="f">実行モード</label>
       <div class="seg" id="segMode">
         <button class="segbtn on" data-mode="demo">デモ（接続不要）</button>
         <button class="segbtn" data-mode="live">本番（LocalLLM＋Copilot）</button>
       </div>
-      <div class="hint" id="modeHint" style="margin-top:6px">デモ: LLM も M365 も使わず、目次→擬似GEPA→統合を体験できます。</div>
+      <div class="hint" id="modeHint" style="margin-top:8px">デモ: LLM も M365 も使わず、目次→擬似GEPA→統合を体験できます。</div>
     </div>
 
     <div class="panel">
-      <h2>M365 Copilot コネクタ</h2>
+      <h2><span class="num">2</span>M365 Copilot コネクタ</h2>
       <select id="connector"></select>
-      <div id="connOpts"></div>
-      <div class="row" style="margin-top:10px">
+      <div id="connOpts" class="connopts"></div>
+      <div class="row" style="margin-top:14px;flex-wrap:wrap">
         <button class="btn ghost sm" id="btnTest">接続テスト</button>
-        <span class="hint" id="testMsg"></span>
+        <button class="btn ghost sm" id="btnDiag" style="display:none" title="Edge を開いて、どの段階まで進めるかを確かめます">🩺 実機診断</button>
       </div>
+      <div class="hint" id="testMsg" style="margin-top:8px"></div>
+      <div class="diag" id="diagBox"></div>
     </div>
 
     <div class="panel">
-      <h2>擬似GEPA 設定</h2>
+      <h2><span class="num">3</span>擬似GEPA 設定</h2>
       <div class="grid2">
-        <div><label class="f">進化予算（反復）</label><input type="number" id="budget" value="3" min="0" max="8"></div>
-        <div><label class="f">minibatch（章数）</label><input type="number" id="minibatch" value="2" min="1" max="6"></div>
+        <div><label class="f" style="margin-top:0">進化予算（反復）</label><input type="number" id="budget" value="3" min="0" max="8"></div>
+        <div><label class="f" style="margin-top:0">minibatch（章数）</label><input type="number" id="minibatch" value="2" min="1" max="6"></div>
       </div>
-      <div class="hint" style="margin-top:6px">予算 0 = 進化なし（シード指示で調査）。minibatch = 探索中に評価する代表章の数。</div>
+      <div class="hint" style="margin-top:8px">予算 0 = 進化なし（シード指示で調査）。minibatch = 探索中に評価する代表章の数。</div>
     </div>
 
     <div class="panel">
-      <h2>実行</h2>
-      <div class="row" style="flex-wrap:wrap;gap:8px">
-        <button class="btn ghost" id="btnOutline">① 目次を作成</button>
-        <button class="btn" id="btnRun">② リサーチ実行</button>
-        <button class="btn warn sm" id="btnCancel" style="display:none">中止</button>
+      <h2><span class="num">4</span>実行</h2>
+      <div class="grid2">
+        <button class="btn ghost lg" id="btnOutline">① 目次を作成</button>
+        <button class="btn lg" id="btnRun">② リサーチ実行</button>
       </div>
-      <div class="hint" style="margin-top:8px">「目次を作成」で章立てを確認・編集してから実行できます（そのまま実行も可）。</div>
+      <button class="btn warn sm block" id="btnCancel" style="display:none;margin-top:10px">中止</button>
+      <div class="hint" style="margin-top:10px">「目次を作成」で章立てを確認・編集してから実行できます（そのまま実行も可）。</div>
     </div>
 
     <div class="panel">
-      <h2>実行履歴</h2>
-      <div id="runs" class="scroll" style="max-height:260px"><div class="hint">まだありません</div></div>
+      <h2><span class="ico">🕘</span>実行履歴</h2>
+      <div id="runs" class="scroll" style="max-height:280px"><div class="hint">まだありません</div></div>
     </div>
   </section>
 
   <!-- ============ 右: ワークスペース ============ -->
-  <section>
-    <div class="panel">
-      <h2>パイプライン</h2>
+  <section class="col">
+    <div class="panel hero">
+      <h2><span class="ico">⚡</span>パイプライン<span class="spacer"></span><span id="stMeta" class="time"></span></h2>
       <div class="flow" id="flow"></div>
       <div class="statusbar">
-        <span class="st-badge idle" id="stBadge">IDLE</span>
+        <span class="st-badge idle" id="stBadge">待機中</span>
         <span id="stText">依頼を入力して実行してください</span>
-        <span class="spacer" style="flex:1"></span>
-        <span id="stMeta" class="hint"></span>
       </div>
     </div>
 
     <!-- 人手ブリッジ -->
     <div class="bridge" id="bridge">
-      <div style="font-weight:800;color:var(--warn)">✋ 人手ブリッジ — 下のプロンプトを M365 Copilot（Researcher）に貼り、回答を貼り戻してください</div>
+      <div class="ttl"><span class="ico">✋</span><div>人手ブリッジ — あなたの操作が必要です<small>下のプロンプトを M365 Copilot（Researcher）に貼り、回答を貼り戻してください</small></div></div>
       <div class="hint" id="bridgeMeta"></div>
       <div class="promptbox" id="bridgePrompt"></div>
       <button class="btn ghost sm" id="btnCopyPrompt">プロンプトをコピー</button>
       <label class="f">Copilot の回答を貼り付け</label>
       <textarea id="bridgeAns" placeholder="ここに Copilot の回答を貼り付けて「送信」"></textarea>
-      <div class="row" style="margin-top:8px">
+      <div class="row" style="margin-top:10px">
         <button class="btn" id="btnBridgeSend">送信</button>
         <button class="btn ghost sm" id="btnBridgeSkip">この章をスキップ</button>
       </div>
@@ -237,18 +358,18 @@
 
     <!-- リサーチツールの選択（selenium の半自動ステップ） -->
     <div class="bridge" id="navBox">
-      <div style="font-weight:800;color:var(--warn)">🧭 リサーチツールの選択 — あなたの操作が必要です</div>
+      <div class="ttl"><span class="ico">🧭</span><div>リサーチツールの選択 — あなたの操作が必要です<small>Edge の画面を確認して「準備完了」を押してください（1 回の実行で最初の 1 回だけ）</small></div></div>
       <div class="promptbox" id="navMsg" style="white-space:pre-wrap"></div>
-      <div class="row" style="margin-top:8px">
-        <button class="btn" id="btnNavReady">準備完了</button>
+      <div class="row" style="margin-top:10px">
+        <button class="btn lg" id="btnNavReady">準備完了</button>
         <button class="btn ghost sm" id="btnNavAbort">中止</button>
       </div>
     </div>
 
     <!-- 目次エディタ -->
     <div class="panel" id="outlinePanel" style="display:none">
-      <h2>目次（章立て）— 編集できます</h2>
-      <input type="text" id="outlineTitle" placeholder="レポート題目" style="margin-bottom:8px">
+      <h2><span class="ico">📑</span>目次（章立て）<span class="sub">編集できます</span></h2>
+      <input type="text" id="outlineTitle" placeholder="レポート題目" style="margin-bottom:6px;font-weight:650">
       <div id="chapters"></div>
       <button class="xbtn" id="btnAddCh" style="margin-top:6px">＋ 章を追加</button>
     </div>
@@ -256,45 +377,43 @@
     <div class="cols">
       <!-- GEPA -->
       <div class="panel">
-        <h2>擬似GEPA — 指示の進化</h2>
+        <h2><span class="ico">🧬</span>擬似GEPA<span class="sub">指示の進化</span></h2>
         <svg class="curve" id="curve" viewBox="0 0 300 64" preserveAspectRatio="none"></svg>
         <div class="hint" id="gepaMeta">候補と Pareto フロンティア、スコア推移がここに出ます。</div>
-        <div id="lineage" class="scroll" style="max-height:420px"></div>
+        <div id="lineage" class="scroll" style="max-height:440px"></div>
       </div>
       <!-- 章別リサーチ -->
       <div class="panel">
-        <h2>章別リサーチ（確定）</h2>
-        <div id="finalChapters" class="scroll" style="max-height:504px"><div class="hint">実行するとここに章ごとの結果が出ます。</div></div>
+        <h2><span class="ico">📚</span>章別リサーチ<span class="sub">確定</span></h2>
+        <div id="finalChapters" class="scroll" style="max-height:524px"><div class="hint empty"><span class="e">📄</span>実行するとここに章ごとの結果が出ます。</div></div>
       </div>
     </div>
 
     <!-- レポート -->
     <div class="panel" id="reportPanel" style="display:none">
-      <h2>統合レポート</h2>
-      <div class="row" style="margin-bottom:10px">
+      <h2><span class="ico">✨</span>統合レポート<span class="spacer"></span>
         <button class="btn ghost sm" id="btnCopyReport">コピー</button>
-        <button class="btn ghost sm" id="btnDownload">.md ダウンロード</button>
-        <span class="hint" id="bestInfo"></span>
-      </div>
+        <button class="btn ghost sm" id="btnDownload">.md ダウンロード</button></h2>
+      <div class="hint" id="bestInfo" style="margin:-4px 0 10px"></div>
       <div class="md" id="report"></div>
     </div>
   </section>
 </main>
 
-<!-- CONNECT モーダル -->
+<!-- LocalLLM 接続モーダル -->
 <div class="modal" id="connModal">
   <div class="box">
-    <h2 style="margin-top:0">LocalLLM 接続（OpenAI 互換）</h2>
+    <h2>LocalLLM 接続</h2>
+    <div class="hint">OpenAI 互換のエンドポイント。目次生成・採点・内省・統合に使います（デモ実行なら不要）。</div>
     <label class="f">Base URL</label><input type="text" id="cBase" placeholder="http://localhost:8000/v1">
     <label class="f">API Key</label><input type="password" id="cKey" placeholder="sk-...">
     <label class="f">Model</label><input type="text" id="cModel" placeholder="your-model-name">
-    <label class="f"><input type="checkbox" id="cProxy" style="width:auto;margin-right:6px">プロキシを使用（環境変数 HTTP(S)_PROXY）</label>
-    <div class="row" style="margin-top:14px">
+    <label class="f" style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="cProxy" style="width:auto">プロキシを使用（環境変数 HTTP(S)_PROXY）</label>
+    <div class="row" style="margin-top:18px">
       <button class="btn" id="btnConnSave">保存して接続</button>
       <button class="btn ghost" id="btnConnClose">閉じる</button>
     </div>
-    <div class="hint" style="color:var(--err);margin-top:6px" id="connErr"></div>
-    <div class="hint" style="margin-top:8px">デモ実行なら接続は不要です。本番（目次生成・採点・内省・統合）に LocalLLM を使います。</div>
+    <div class="hint" style="color:var(--err);margin-top:8px" id="connErr"></div>
   </div>
 </div>
 
@@ -311,14 +430,28 @@ const api = async (path, body) => {
 const esc = (t) => String(t ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 let currentRun=null, es=null, mode="demo", t0=0, timer=null, lastReport="", lastTitle="";
 
+/* ================= テーマ ================= */
+(function(){
+  let saved=null; try{ saved=localStorage.getItem("cr-theme"); }catch(e){}
+  if(saved) document.documentElement.dataset.theme=saved;
+  $("btnTheme").onclick=()=>{
+    const dark = document.documentElement.dataset.theme
+      ? document.documentElement.dataset.theme==="dark"
+      : matchMedia("(prefers-color-scheme: dark)").matches;
+    const next = dark ? "light" : "dark";
+    document.documentElement.dataset.theme=next;
+    try{ localStorage.setItem("cr-theme", next); }catch(e){}
+  };
+})();
+
 /* ================= パイプライン ================= */
 const NODES=[
-  {id:"trigger",   t:"依頼",       s:"調査依頼"},
-  {id:"outline",   t:"目次",       s:"LocalLLM 章立て"},
-  {id:"gepa",      t:"擬似GEPA",   s:"調査→採点→内省→進化"},
-  {id:"finalize",  t:"確定リサーチ",s:"勝ち指示で全章"},
-  {id:"integrate", t:"統合",       s:"LocalLLM レポート"},
-  {id:"done",      t:"完了",       s:"成果物"},
+  {id:"trigger",   t:"依頼",       s:"調査依頼",           i:"📝"},
+  {id:"outline",   t:"目次",       s:"LocalLLM 章立て",     i:"📑"},
+  {id:"gepa",      t:"擬似GEPA",   s:"調査→採点→内省→進化", i:"🧬"},
+  {id:"finalize",  t:"確定リサーチ",s:"勝ち指示で全章",       i:"🔎"},
+  {id:"integrate", t:"統合",       s:"LocalLLM レポート",   i:"🧩"},
+  {id:"done",      t:"完了",       s:"成果物",             i:"✨"},
 ];
 // 実 stage → 表示ノード
 const STAGE_MAP={trigger:"trigger",outline:"outline",gepa:"gepa",research:"gepa",judge:"gepa",
@@ -327,15 +460,13 @@ function buildFlow(){
   const f=$("flow"); f.innerHTML="";
   NODES.forEach((n,i)=>{
     const d=document.createElement("div"); d.className="fnode"; d.id="fn_"+n.id;
-    d.innerHTML=`<div class="t">${n.t}</div><div class="s">${n.s}</div>`; f.appendChild(d);
-    if(i<NODES.length-1){const a=document.createElement("div");a.className="farr";a.textContent="→";f.appendChild(a);}
+    d.innerHTML=`<div class="c">${n.i}</div><div class="t">${n.t}</div><div class="s">${n.s}</div>`; f.appendChild(d);
+    if(i<NODES.length-1){const a=document.createElement("div");a.className="farr";f.appendChild(a);}
   });
 }
 function resetFlow(){ NODES.forEach(n=>$("fn_"+n.id).className="fnode"); }
-let flowSeen=[];
 function setStage(stage,extra){
   const node=STAGE_MAP[stage]; if(!node) return;
-  const idx=NODES.findIndex(n=>n.id===node);
   // finalize の research は確定ノード側
   const target=(stage==="research"&&extra&&extra.final)?"finalize":node;
   NODES.forEach((n,i)=>{
@@ -362,15 +493,19 @@ const CONN_OPTS={
   demo:[], bridge:[],
   selenium:[
     {k:"agent_select",label:"リサーチツールの選び方",type:"select",choices:[
-      ["assist","自動で開いてから確認（推奨）"],
+      ["assist","自動で押してから確認（推奨）"],
       ["manual","自分で選ぶ"],
       ["auto","自動のみ（確認なし）"]]},
     {k:"session_mode",label:"章の進め方",type:"select",choices:[
       ["same_chat","同じチャットで続ける（推奨）"],
       ["per_chapter","章ごとに開き直す"]]},
+    {k:"entry",label:"自動で開くときの入口",type:"select",choices:[
+      ["chat","チャット画面で探す（推奨）"],
+      ["office","office.com → メニュー（原文の手順）"]]},
+    {k:"chat_url",label:"Copilot チャット画面の URL",ph:"https://m365.cloud.microsoft/chat/?auth=2"},
     {k:"researcher_url",label:"リサーチツールの URL（任意。開いた状態のアドレスバーをコピー）",ph:"https://m365.cloud.microsoft/chat/..."},
-    {k:"driver_path",label:"msedgedriver の場所（スクリプトと同じ既定値）",ph:"C:\\Driver\\edgedriver_win32\\msedgedriver.exe"},
-    {k:"total_timeout_sec",label:"生成待ち上限秒（空=無制限・スクリプト準拠）",type:"number",ph:"3600"},
+    {k:"driver_path",label:"msedgedriver の場所（無い・版違いなら自動取得を試みます）",ph:"C:\\Driver\\edgedriver_win32\\msedgedriver.exe"},
+    {k:"total_timeout_sec",label:"1 章の完了待ち上限秒（空=無制限。中止ボタンで止められます）",type:"number",ph:"3600"},
   ],
   graph:[
     {k:"endpoint",label:"POST エンドポイント",ph:"https://graph.microsoft.com/beta/..."},
@@ -381,9 +516,11 @@ const CONN_OPTS={
 };
 function renderConnOpts(){
   const kind=$("connector").value, opts=CONN_OPTS[kind]||[], box=$("connOpts"); box.innerHTML="";
-  if(kind==="bridge"){ box.innerHTML=`<div class="hint" style="margin-top:8px">各章のプロンプトを画面に表示 → 人が M365 Copilot に貼り、回答を貼り戻す方式。自動化不可の環境でも確実。</div>`; return; }
-  if(kind==="demo"){ box.innerHTML=`<div class="hint" style="margin-top:8px">モック。指示が濃くなるほど回答も濃くなり、擬似GEPA の改善が見えます。</div>`; return; }
-  if(kind==="selenium"){ box.insertAdjacentHTML("beforeend",`<div class="hint" style="margin-top:8px">ユーザースクリプト（src/llmlab/m365_user_script.py）で Edge を操作します。<b>リサーチツールを選ぶ所だけ、この画面に出る案内であなたが確認/選択</b>し「準備完了」を押すと、残り（送信→長さ選択→go ahead→完了待ち→コピー）は自動です。同じチャットで章を続けるので、確認は最初の1回だけ。<b>失敗時はブラウザを開いたまま</b>にします。擬似GEPA予算は 0〜1 推奨。</div>`); }
+  $("btnDiag").style.display = kind==="selenium" ? "inline-flex" : "none";
+  $("diagBox").classList.remove("show");
+  if(kind==="bridge"){ box.innerHTML=`<div class="callout">各章のプロンプトを画面に表示 → 人が M365 Copilot に貼り、回答を貼り戻す方式。自動化不可の環境でも確実。</div>`; return; }
+  if(kind==="demo"){ box.innerHTML=`<div class="callout">モック。指示が濃くなるほど回答も濃くなり、擬似GEPA の改善が見えます。</div>`; return; }
+  if(kind==="selenium"){ box.insertAdjacentHTML("beforeend",`<div class="callout">Edge で M365 Copilot を操作します。チャット画面で<b>「リサーチツール」を自動で押した後、この画面の案内で確認</b>して「準備完了」を押すと、残り（送信→長さ選択→go ahead→完了待ち→読み取り）は自動です。同じチャットで章を続けるので確認は最初の 1 回だけ。うまく動かないときは <b>🩺 実機診断</b> でどの段階で止まるかを確かめられます。擬似GEPA 予算は 0〜1 推奨。</div>`); }
   opts.forEach(o=>{
     const id="opt_"+o.k, ph=esc(o.ph||"");
     if(o.type==="check"){
@@ -429,6 +566,29 @@ $("btnTest").onclick=async()=>{
   const r=await api("/api/connector/test",{kind:$("connector").value,options:opts});
   $("testMsg").innerHTML=`<span style="color:${r.ok?'var(--ok)':'var(--err)'}">${r.ok?'✅':'❌'} ${esc(r.message||'')}</span>`;
 };
+/* 実機診断（selenium）: Edge を開いて、起動 → チャット画面 → 入力欄 → 送受信 → リサーチツール を確かめる */
+$("btnDiag").onclick=async()=>{
+  const opts=collectConnOpts(); if(opts===null) return;
+  const box=$("diagBox"); box.classList.add("show");
+  box.innerHTML=`<div class="callout"><span class="spin"></span> 実機診断中… Edge が開きます。サインインを求められたら Edge でサインインしてください（最大 2 分待ちます）。</div>`;
+  $("btnDiag").disabled=true;
+  let r;
+  try{ r=await api("/api/connector/diagnose",{kind:"selenium",options:opts}); }
+  catch(e){ r={ok:false,steps:[],error:String(e)}; }
+  $("btnDiag").disabled=false;
+  renderDiag(r);
+};
+function renderDiag(r){
+  const steps=(r.steps||[]).map(s=>`<div class="dstep ${s.ok?'ok':'ng'}"><span class="m">${s.ok?'✓':'✕'}</span>
+    <div><b>${esc(s.step)}</b><span class="d">${esc(s.detail)}</span></div></div>`).join("");
+  const head=r.ok
+    ? `<div class="chip ok" style="display:inline-block;margin-bottom:6px">すべての段階を通過しました</div>`
+    : `<div class="chip bad" style="display:inline-block;margin-bottom:6px">${esc(r.error||"止まった段階があります（✕ の説明を見てください）")}</div>`;
+  const clip = r.pyperclip===false ? `<div class="hint" style="margin-top:6px">pyperclip が無いため回答は画面の文字から読みます（書式を保つには <code class="k">pip install pyperclip</code>）。</div>` : "";
+  const dbg = r.debug ? `<div class="hint" style="margin-top:6px">画面の写真と記録: <code class="k">${esc(r.debug)}</code></div>` : "";
+  const log = (r.log&&r.log.length) ? `<details><summary>▸ 診断の記録（${r.log.length} 行）</summary><pre>${esc(r.log.join("\n"))}</pre></details>` : "";
+  $("diagBox").innerHTML=head+steps+clip+dbg+log;
+}
 
 /* ================= 目次 ================= */
 function renderOutline(o){
@@ -440,9 +600,9 @@ function renderOutline(o){
 function addChapterRow(c){
   c=c||{title:"",goal:""};
   const div=document.createElement("div"); div.className="ch";
-  div.innerHTML=`<input type="text" placeholder="章タイトル" value="${esc(c.title)}">
+  div.innerHTML=`<span class="n"></span><input type="text" placeholder="章タイトル" value="${esc(c.title)}">
     <input type="text" placeholder="この章で明らかにすること" value="${esc(c.goal)}">
-    <button class="xbtn">✕</button>`;
+    <button class="xbtn" title="この章を削除">✕</button>`;
   div.querySelector(".xbtn").onclick=()=>div.remove();
   $("chapters").appendChild(div);
 }
@@ -483,10 +643,12 @@ $("btnRun").onclick=async()=>{
   if(!p) return;                                    // コネクタ設定が不正
   if(!p.request){toast("調査依頼を入力してください");return;}
   // reset UI
-  $("lineage").innerHTML=""; $("finalChapters").innerHTML=""; $("reportPanel").style.display="none";
+  $("lineage").innerHTML=""; $("reportPanel").style.display="none";
+  $("finalChapters").innerHTML='<div class="hint empty"><span class="e">⏳</span>確定リサーチが始まると、章ごとの結果がここに出ます。</div>';
+  Object.keys(cand).forEach(k=>delete cand[k]);
   $("gepaMeta").textContent="実行中…"; curveReset(); resetFlow(); hideBridge(); hideNav();
   setStatus("running","実行中"); startTimer();
-  $("btnRun").disabled=true; $("btnOutline").disabled=true; $("btnCancel").style.display="inline-block";
+  $("btnRun").disabled=true; $("btnOutline").disabled=true; $("btnCancel").style.display="inline-flex";
   const r=await api("/api/run",p);
   if(r.error){setStatus("failed",r.error);finishRun();return;}
   currentRun=r.run_id; attachRun(r.run_id);
@@ -511,7 +673,7 @@ function handleEvent(e){
   switch(e.type){
     case "stage": setStage(e.stage,e); break;
     case "outline": renderOutline({title:e.title,chapters:e.chapters}); break;
-    case "log": $("stMeta").textContent=e.text; break;
+    case "log": $("stMeta").title=e.text; break;
     case "progress": if(e.text) $("stText").textContent=e.text; break;
     case "gepa_candidate": upsertCand(e); break;
     case "gepa_select": markSelect(e); break;
@@ -520,7 +682,8 @@ function handleEvent(e){
     case "chapter": onChapter(e); break;
     case "bridge": showBridge(e); break;
     case "final": onFinal(e); break;
-    case "status": setStatus(e.status, statusText(e.status), e); break;
+    case "status": setStatus(e.status, {succeeded:"リサーチが完了しました。統合レポートを確認してください",
+      failed:"失敗しました（章のカードに理由が出ます）",cancelled:"中止しました"}[e.status]||statusText(e.status), e); break;
     case "error": setStatus("failed", e.message); toast("エラー: "+e.message); break;
     case "done": finishRun(); break;
   }
@@ -538,10 +701,10 @@ function upsertCand(e){
       <span class="hint">反復 ${e.iter}</span>
       <span class="pchip"></span>
       <span class="spacer" style="flex:1"></span>
-      <span class="mono" style="color:var(--accent-a)">agg ${e.agg.toFixed(3)}</span>
+      <span class="mono" style="color:var(--accent)">agg ${e.agg.toFixed(3)}</span>
     </div>
     <div class="bar"><i style="width:${Math.round(e.agg*100)}%"></i></div>
-    <div class="hint" style="margin-top:4px">${esc(e.rationale||"")}</div>
+    <div class="hint" style="margin-top:6px">${esc(e.rationale||"")}</div>
     <div class="hint" style="margin-top:2px">${scores}</div>
     <details style="margin-top:4px"><summary class="hint" style="cursor:pointer">指示文を見る</summary><pre>${esc(e.instruction)}</pre></details>`;
   if(!el){ el=document.createElement("div"); el.className="card"; cand[e.id]=el; $("lineage").appendChild(el); }
@@ -551,7 +714,7 @@ function upsertCand(e){
   curvePts.push(e.agg); drawCurve();
   $("gepaMeta").textContent=`候補 ${Object.keys(cand).length} 件 / 最新 agg ${e.agg.toFixed(3)}`;
 }
-function markSelect(e){ Object.values(cand).forEach(el=>el.style.outline=""); if(cand[e.id]) cand[e.id].style.outline="1px solid var(--warn)"; }
+function markSelect(e){ Object.values(cand).forEach(el=>el.style.outline=""); if(cand[e.id]) cand[e.id].style.outline="2px solid var(--warn)"; }
 function markPareto(e){
   Object.entries(cand).forEach(([id,el])=>{
     const chip=el.querySelector(".pchip");
@@ -567,7 +730,7 @@ function markBest(e){
 function onChapter(e){
   if(e.phase==="gepa") return; // 探索中の章はGEPAカードに集約済み
   const sc=(typeof e.score==="number")?`<span class="chip ${e.score>=0.6?'ok':'bad'}">score ${e.score.toFixed(2)}</span>`:"";
-  const cites=(e.citations&&e.citations.length)?`<div class="hint" style="margin-top:4px">出典: ${e.citations.map(c=>c.startsWith("http")?`<a href="${esc(c)}" target="_blank">${esc(c)}</a>`:esc(c)).join(" / ")}</div>`:"";
+  const cites=(e.citations&&e.citations.length)?`<div class="hint" style="margin-top:6px">出典: ${e.citations.map(c=>c.startsWith("http")?`<a href="${esc(c)}" target="_blank">${esc(c)}</a>`:esc(c)).join(" / ")}</div>`:"";
   const html=`<div class="card">
     <div class="hd"><span class="chip tool">第${e.idx+1}章</span><b>${esc(e.title)}</b>
       ${sc}<span class="hint">${esc(e.connector)}</span>${e.ok?"":'<span class="chip bad">失敗</span>'}</div>
@@ -592,7 +755,7 @@ function showNav(e){
   $("navMsg").textContent=e.prompt||"";
   $("navBox").classList.add("show");
   $("navBox").scrollIntoView({behavior:"smooth",block:"center"});
-  toast("Edge でリサーチツールを開いて「準備完了」を押してください");
+  toast("Edge でリサーチツールを確認して「準備完了」を押してください");
 }
 function hideNav(){ $("navBox").classList.remove("show"); }
 $("btnNavReady").onclick=async()=>{ hideNav(); setStatus("running","実行中");
@@ -623,13 +786,15 @@ $("btnBridgeSkip").onclick=async()=>{ hideBridge(); setStatus("running","実行�
 /* ================= スコア曲線 ================= */
 function curveReset(){ curvePts=[]; $("curve").innerHTML=""; }
 function drawCurve(){
-  const W=300,H=64,pad=6, n=curvePts.length; if(!n) return;
+  const W=300,H=64,pad=8, n=curvePts.length; if(!n) return;
   const xs=(i)=> n===1?W/2 : pad + i*(W-2*pad)/(n-1);
   const ys=(v)=> H-pad - v*(H-2*pad);
   const pts=curvePts.map((v,i)=>`${xs(i).toFixed(1)},${ys(v).toFixed(1)}`).join(" ");
-  const dots=curvePts.map((v,i)=>`<circle cx="${xs(i).toFixed(1)}" cy="${ys(v).toFixed(1)}" r="2.6" fill="#22d3ee"/>`).join("");
-  $("curve").innerHTML=`<polyline points="${pts}" fill="none" stroke="url(#g)" stroke-width="2"/>
-    <defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#8b5cf6"/></linearGradient></defs>${dots}`;
+  const area=`${xs(0).toFixed(1)},${H} ${pts} ${xs(n-1).toFixed(1)},${H}`;
+  const dots=curvePts.map((v,i)=>`<circle cx="${xs(i).toFixed(1)}" cy="${ys(v).toFixed(1)}" r="2.8" fill="#8b5cf6"/>`).join("");
+  $("curve").innerHTML=`<defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#6366f1"/><stop offset="1" stop-color="#d946ef"/></linearGradient>
+    <linearGradient id="ga" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b5cf6" stop-opacity=".28"/><stop offset="1" stop-color="#8b5cf6" stop-opacity="0"/></linearGradient></defs>
+    <polygon points="${area}" fill="url(#ga)"/><polyline points="${pts}" fill="none" stroke="url(#g)" stroke-width="2.2" stroke-linejoin="round"/>${dots}`;
 }
 
 /* ================= レポート md ================= */
@@ -688,12 +853,15 @@ $("btnDownload").onclick=()=>{
 };
 
 /* ================= ステータス ================= */
+const STATUS_LABEL={idle:"待機中",running:"実行中",waiting:"操作待ち",succeeded:"完了",failed:"失敗",cancelled:"中止"};
 function setStatus(cls,text,extra){
-  $("stBadge").className="st-badge "+cls; $("stBadge").textContent=(cls||"idle").toUpperCase();
+  cls=cls||"idle";
+  $("stBadge").className="st-badge "+cls; $("stBadge").textContent=STATUS_LABEL[cls]||cls;
   if(text) $("stText").textContent=text;
-  if(extra&&extra.elapsed_sec!=null) $("stMeta").textContent=`${extra.elapsed_sec}s`;
+  if(extra&&extra.elapsed_sec!=null) $("stMeta").textContent=`⏱ ${fmtSec(extra.elapsed_sec)}`;
 }
-function startTimer(){ t0=Date.now(); timer=setInterval(()=>{ $("stMeta").textContent=((Date.now()-t0)/1000).toFixed(1)+"s"; },200); }
+function fmtSec(s){ s=Math.max(0,+s||0); const m=Math.floor(s/60); return m?`${m}分${Math.floor(s%60)}秒`:`${s.toFixed(1)}秒`; }
+function startTimer(){ t0=Date.now(); timer=setInterval(()=>{ $("stMeta").textContent="⏱ "+fmtSec((Date.now()-t0)/1000); },200); }
 function stopTimer(){ if(timer){clearInterval(timer);timer=null;} }
 
 /* ================= 履歴 ================= */
@@ -706,7 +874,7 @@ async function refreshRuns(){
     const div=document.createElement("div"); div.className="runrow";
     const bad=(run.status!=="succeeded");
     div.innerHTML=`<div style="min-width:0">
-        <div style="font-size:.85rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(run.title||run.request||"")}</div>
+        <div style="font-size:.86rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(run.title||run.request||"")}</div>
         <div class="hint">${esc(run.ts)} · ${esc(run.connector)}${run.demo?"(demo)":""} · ${run.chapters}章 · agg ${(run.gepa&&run.gepa.best_agg||0).toFixed(2)}</div>
       </div>
       <span class="chip ${bad?'bad':'ok'}">${esc(statusText(run.status))}</span>`;
@@ -725,9 +893,10 @@ async function openRun(id){
   $("reportPanel").scrollIntoView({behavior:"smooth"});
 }
 
-/* ================= CONNECT ================= */
+/* ================= LocalLLM 接続 ================= */
 $("btnConnect").onclick=()=>{ $("connModal").classList.add("show"); };
 $("btnConnClose").onclick=()=>{ $("connModal").classList.remove("show"); };
+$("connModal").addEventListener("click",e=>{ if(e.target===$("connModal")) $("connModal").classList.remove("show"); });
 $("btnConnSave").onclick=async()=>{
   $("connErr").textContent="";
   const r=await api("/api/configure",{base_url:$("cBase").value,api_key:$("cKey").value,
@@ -740,14 +909,14 @@ async function refreshStatus(){
   $("appVer").textContent=s.version?("v"+s.version):"";
   document.title=`Copilot Research${s.version?" v"+s.version:""}`;
   $("connDot").className="dot"+(s.configured?" on":"");
-  $("connText").textContent=s.configured?`${s.model||"接続済み"}`:"未接続";
+  $("connText").textContent=s.configured?`LocalLLM: ${s.model||"接続済み"}`:"LocalLLM 未接続";
   if(s.configured&&s.base_url){ $("cBase").value=s.base_url; $("cModel").value=s.model||""; }
 }
 
 /* ================= toast ================= */
 let toastT=null;
 function toast(msg){ const t=$("toast"); t.textContent=msg; t.classList.add("show");
-  clearTimeout(toastT); toastT=setTimeout(()=>t.classList.remove("show"),2200); }
+  clearTimeout(toastT); toastT=setTimeout(()=>t.classList.remove("show"),2400); }
 
 /* ================= init ================= */
 (async function init(){

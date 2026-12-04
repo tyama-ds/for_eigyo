@@ -4,10 +4,10 @@
   "path": "jupyter-local-llm/",
   "summary": "JupyterLab × ローカルLLM。補完・チャット・各種RAG・Studio・Loop・Copilot Research をひとつのパッケージで提供。",
   "status": "maintenance",
-  "phase": "v0.9.3 Copilot Research 実機検証待ち",
+  "phase": "v0.10.0 Copilot Research 実機対応（実テナントでの確認待ち）",
   "progress": 85,
   "started": "2026-07-04",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "ports": [
     8765,
     8766,
@@ -59,6 +59,11 @@
       "date": "2026-11-09"
     },
     {
+      "title": "Copilot Research の実機対応（copilot-bridge の知見）・実機診断・GUI 刷新（v0.10.0）",
+      "state": "done",
+      "date": "2026-12-04"
+    },
+    {
       "title": "Copilot Research の実テナント（M365）での通し確認",
       "state": "doing"
     },
@@ -68,15 +73,19 @@
     }
   ],
   "next": [
-    "Copilot Research を実際の M365 テナントで通し確認（リサーチツール選択→同一チャットで全章）",
+    "Copilot Research を実際の M365 テナントで確認（まず GUI の 🩺 実機診断 → 通れば 1 章だけのリサーチ）",
     "実運用フィードバックの反映",
     "別リポジトリへの切り出し（README に手順あり）の要否判断"
   ],
   "risks": [
     "BookRAG は論文の完全再現ではない軽量版",
-    "Copilot Research は M365 画面の変更に弱い（Selenium スクリプト依存。リサーチツールの選択は人の確認で補う）"
+    "Copilot Research は M365 画面の変更に弱い（入力欄・リサーチツールの表示名・長さボタンのセレクタ依存）。実テナントでは未確認で、模擬画面 × 本物のブラウザでのみ確認"
   ],
   "log": [
+    {
+      "date": "2026-12-04",
+      "summary": "Copilot Research: 実機で動かなかった selenium を、copilot-bridge が実機で踏んだ不具合への対処を取り込んで作り直し（固まらないクリップボード・日本語の入力方式・iframe 内の入力欄・表示名でリサーチツールを押す・版ずれの検出・失敗時の記録）、🩺 実機診断を追加、GUI のデザインを刷新（v0.10.0）"
+    },
     {
       "date": "2026-11-09",
       "summary": "Copilot Research: リサーチツール選択を人が1回確認する半自動 Selenium（bridge 併用・同一チャットで全章継続）、章別結果表示・接続テストのボタン折り返しの不具合修正（v0.9.3）",
@@ -113,8 +122,32 @@
       "ref": "#9〜#12"
     }
   ],
-  "updated": "2026-11-09",
+  "updated": "2026-12-04",
   "images": [
+    {
+      "file": "images/jupyter-local-llm/2026-12-04-copilot-redesign.jpg",
+      "kind": "gui",
+      "caption": "Copilot Research v0.10.0（刷新したデザイン・章別リサーチと統合レポート）",
+      "date": "2026-12-04"
+    },
+    {
+      "file": "images/jupyter-local-llm/2026-12-04-copilot-dark.jpg",
+      "kind": "gui",
+      "caption": "Copilot Research v0.10.0（ダークモード・完了画面）",
+      "date": "2026-12-04"
+    },
+    {
+      "file": "images/jupyter-local-llm/2026-12-04-copilot-diagnose.jpg",
+      "kind": "change",
+      "caption": "Copilot Research: 🩺 実機診断 — 起動・チャット画面と入力欄・送受信・リサーチツールの項目を段階ごとに確かめる",
+      "date": "2026-12-04"
+    },
+    {
+      "file": "images/jupyter-local-llm/2026-12-04-copilot-navigate-v010.jpg",
+      "kind": "change",
+      "caption": "Copilot Research: 「リサーチツール」を表示名で探して押した結果（選択状態）を案内に表示し、人は確認して「準備完了」を押すだけ",
+      "date": "2026-12-04"
+    },
     {
       "file": "images/jupyter-local-llm/2026-11-09-copilot-selenium-settings.jpg",
       "kind": "gui",
