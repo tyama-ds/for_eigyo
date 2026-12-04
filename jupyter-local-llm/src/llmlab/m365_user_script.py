@@ -2,7 +2,8 @@
 
 このファイルの Selenium 操作は、実運用で動作確認済みのスクラッチスクリプトの原文です。
 テナント / 言語 / UI 改定でセレクタや XPath が変わったときは、下の「セレクタ」定数を
-直接編集してください（原文と同じ値。``run_research`` と ``ResearcherSession`` の両方が使う）。
+直接編集してください（原文と同じ値。``run_research`` と ``m365_edge.ResearcherSession``
+の両方が使う）。
 
 原文からの変更:
 - RESEARCH_PROMPT とドライバのパスを引数化（``run_research()``）
@@ -10,25 +11,21 @@
 - セレクタを定数にまとめた（値は原文のまま）
 - 本フローで未使用の import（numpy / pandas / requests / BeautifulSoup / PIL / tqdm 等）と
   proxies 定数を省略
-- アプリ用に ``ResearcherSession`` を追加（下記）
 
-``ResearcherSession`` — リサーチツールの選択を人に任せられる、章を続けて調べるセッション:
-  原文の絶対 XPath（「エージェント一覧の 1 番目」）は UI の並びが変わると別のエージェントを
-  開いてしまう。そこで「リサーチツールを選ぶ」1 ステップだけを人に確認/代行してもらい、
-  残り（送信→長さ選択→go ahead→完了待ち→コピー）は自動で行う。同じチャットで章を続けて
-  調べるので、人の操作は 1 回の実行につき最初の 1 回だけ。
+アプリが章を続けて調べるセッション（``ResearcherSession``）は ``m365_edge`` にある
+（copilot-bridge が実機で踏んだ不具合への対処を取り込んだもの）。互換のため、ここからも
+``m365_user_script.ResearcherSession`` で参照できる。
 """
 
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
 
 ##################################################################
 #####################modules and constants########################
 ##################################################################
 from selenium import webdriver
-from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+from selenium.common.exceptions import StaleElementReferenceException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -117,7 +114,12 @@ def wait_until_generation_done(driver, poll_sec=1, refresh_every_sec=600, total_
 
 
 def _read_clipboard(driver) -> str:
-    """クリップボード本文を取得（pyperclip → JS → tkinter の順に試す）。※アプリ用の追加"""
+    """クリップボード本文を取得する。※アプリ用の追加
+
+    pyperclip → （メインスレッドのときだけ）tkinter。JS の navigator.clipboard.readText は、
+    自動操作中は権限待ちで戻らず固まるため使わない。tkinter もスレッドから呼ぶと固まる
+    （どちらも copilot-bridge が実機で確認した不具合）。
+    """
     try:
         import pyperclip
         v = pyperclip.paste()
@@ -125,27 +127,20 @@ def _read_clipboard(driver) -> str:
             return v
     except Exception:  # noqa: BLE001
         pass
-    try:
-        v = driver.execute_async_script(
-            "var cb=arguments[arguments.length-1];"
-            "navigator.clipboard.readText().then(function(t){cb(t);})"
-            ".catch(function(){cb('');});")
-        if v:
-            return v
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        import tkinter
-        r = tkinter.Tk()
-        r.withdraw()
+    import threading
+    if threading.current_thread() is threading.main_thread():
         try:
-            v = r.clipboard_get()
-        finally:
-            r.destroy()
-        if v:
-            return v
-    except Exception:  # noqa: BLE001
-        pass
+            import tkinter
+            r = tkinter.Tk()
+            r.withdraw()
+            try:
+                v = r.clipboard_get()
+            finally:
+                r.destroy()
+            if v:
+                return v
+        except Exception:  # noqa: BLE001
+            pass
     return ""
 
 
@@ -231,173 +226,9 @@ def run_research(research_prompt, driver_path=None, total_timeout_sec=None):
 #####################アプリ用セッション####################
 #########################################################
 
-AskHumanFn = Callable[[str], bool]   # 案内文を見せ「準備完了」なら True、中止なら False
-LogFn = Callable[[str], None]
-
-_SELECT_MESSAGE = (
-    "Edge でリサーチツールを開いてください。\n"
-    "① サインインを求められたら完了する\n"
-    "② エージェント一覧から「リサーチツール」を選ぶ"
-    "（自動で開いていれば、リサーチツールになっているか確認するだけで OK）\n"
-    "③ チャットの入力欄が表示されたら「準備完了」を押す"
-)
-_RETRY_MESSAGE = (
-    "リサーチツールの入力欄が見つかりませんでした。\n"
-    "Edge の画面がリサーチツールのチャット（入力欄がある画面）になっているか確認して、"
-    "もう一度「準備完了」を押してください。"
-)
-
-
-class ResearcherSession:
-    """同じ Edge・同じリサーチツールのチャットで、章を続けて調べるセッション。
-
-    agent_select（リサーチツールの選び方）:
-      "assist" : 原文どおり自動クリックを試した後、人に確認してもらう（既定）。
-                 自動で正しく開けていれば「準備完了」を押すだけ。違えば人が選び直す。
-      "manual" : 自動クリックはせず、人がリサーチツールを選ぶ。
-      "auto"   : 原文どおり自動クリックのみ（人に聞かない）。
-    researcher_url を指定すると、メニューを辿らずにその URL を直接開く（リサーチツールを
-    開いた状態のアドレスバーの URL をコピーして使う）。
-
-    人への確認は 1 セッション（＝1 回の実行）につき最初の 1 回だけ。2 章目以降は同じ
-    チャットに続けて送信するので、リサーチツールが前の章の文脈を引き継ぐ。
-    """
-
-    def __init__(self, driver_path: str | None = None, total_timeout_sec: float | None = None,
-                 agent_select: str = "assist", researcher_url: str = "",
-                 ask_human: AskHumanFn | None = None, log: LogFn | None = None,
-                 length_timeout_sec: float = 50):
-        self.driver_path = driver_path
-        self.total_timeout_sec = total_timeout_sec
-        self.agent_select = (agent_select or "assist").lower()
-        self.researcher_url = (researcher_url or "").strip()
-        self.ask_human = ask_human
-        self.log = log or (lambda msg: None)
-        self.length_timeout_sec = float(length_timeout_sec)
-        self.editor_timeout_sec = 15.0   # 「準備完了」後に入力欄を探す秒数
-        self.driver = None
-
-    # ---- 開く（ログイン → リサーチツール） ---------------------------------------------
-
-    def open(self) -> None:
-        global DRIVER_PATH
-        if self.driver_path:
-            DRIVER_PATH = self.driver_path
-        self.log("Edge を起動して office.com を開きます")
-        self.driver = _login()
-        if self.researcher_url:
-            self.log("指定の URL でリサーチツールを開きます")
-            self.driver.get(self.researcher_url)
-            time.sleep(5)
-        elif self.agent_select in ("assist", "auto"):
-            try:
-                self.log("リサーチツールを自動で開きます（原文の手順）")
-                _open_researcher_auto(self.driver)
-            except Exception as e:  # noqa: BLE001
-                if self.agent_select == "auto":
-                    raise
-                self.log(f"自動で開けませんでした（{type(e).__name__}）。手動で選んでください")
-        if self.agent_select in ("assist", "manual"):
-            self._confirm_by_human()
-        elif not self._find_editor(30):
-            raise RuntimeError("リサーチツールの入力欄が見つかりません"
-                               "（agent_select を 'assist' にすると人が選び直せます）")
-
-    def _confirm_by_human(self) -> None:
-        if self.ask_human is None:
-            raise RuntimeError("リサーチツールの選択を人に確認する手段がありません"
-                               "（アプリの画面から実行するか、agent_select='auto' にしてください）")
-        message = _SELECT_MESSAGE
-        for _ in range(3):
-            self.log("リサーチツールの選択を待っています（アプリ画面の「準備完了」を押してください）")
-            if not self.ask_human(message):
-                raise RuntimeError("リサーチツールの選択が中止されました")
-            if self._find_editor(self.editor_timeout_sec):
-                self.log("リサーチツールの入力欄を確認しました")
-                return
-            message = _RETRY_MESSAGE
-        raise RuntimeError("リサーチツールの入力欄が見つかりませんでした（3 回確認しました）")
-
-    def _find_editor(self, timeout: float) -> bool:
-        """入力欄があるか確認する。人が別タブで開いた場合はそのタブへ切り替える。"""
-        driver = self.driver
-        deadline = time.monotonic() + timeout
-        while True:
-            if driver.find_elements(By.ID, EDITOR_ID):
-                return True
-            current = driver.current_window_handle
-            for handle in driver.window_handles:
-                if handle == current:
-                    continue
-                driver.switch_to.window(handle)
-                if driver.find_elements(By.ID, EDITOR_ID):
-                    return True
-            driver.switch_to.window(current)
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(1)
-
-    # ---- 1 章分（原文の手順。同じチャットで続けられるよう「新しく出たボタン」を押す） ----
-
-    def research(self, prompt: str) -> str:
-        if self.driver is None:
-            self.open()
-        driver = self.driver
-        # 同じチャットでは前の章のボタンも残っているので、送信前の個数を控えておく
-        n_copy_before = len(driver.find_elements(*COPY_BUTTON))
-        n_length_before = len(driver.find_elements(*LENGTH_LOCATOR))
-
-        self.log("プロンプトを送信します")
-        driver.find_element(By.ID, EDITOR_ID).send_keys(prompt, Keys.ENTER)
-
-        #レポートの長い方を選ぶ。下へ移動してクリック。（新しく出たボタンだけを対象にする）
-        clicked_length = False
-        try:
-            WebDriverWait(driver, self.length_timeout_sec).until(
-                lambda d: len(d.find_elements(*LENGTH_LOCATOR)) > n_length_before)
-            elem = driver.find_elements(*LENGTH_LOCATOR)[-1]
-            driver.execute_script("arguments[0].scrollIntoView();", elem)
-            time.sleep(5)
-            # よくわからないけど、ここで再定義必要みたい。
-            elem = driver.find_elements(*LENGTH_LOCATOR)[-1]
-            WebDriverWait(driver, 50).until(EC.element_to_be_clickable(elem)).click()
-            clicked_length = True
-            self.log("レポートの長さ「長い」を選びました")
-        except TimeoutException:
-            self.log("長さの選択肢は出ませんでした")
-
-        # 長さを選んだ、または（選択肢が出ず）生成も始まっていない＝確認待ち → おまかせで続行
-        if clicked_length or not _is_generating(driver):
-            elem = driver.find_element(By.ID, EDITOR_ID)
-            elem.click()
-            # 全選択 → 削除
-            elem.send_keys(Keys.CONTROL, "a")
-            elem.send_keys(Keys.BACKSPACE)
-            elem.send_keys("go ahead", Keys.ENTER)##これだとおまかせ
-
-        # 生成完了まで待つ
-        self.log("リサーチの完了を待っています（■ が消えるまで）")
-        wait_until_generation_done(driver, total_timeout_sec=self.total_timeout_sec)
-
-        # ① 今回の応答のコピーボタンが出るまで待つ ② いちばん新しいものをクリック
-        WebDriverWait(driver, 60).until(
-            lambda d: len(d.find_elements(*COPY_BUTTON)) > n_copy_before)
-        driver.find_elements(*COPY_BUTTON)[-1].click()
-        time.sleep(1)                       # コピー反映待ち
-        self.log("応答をコピーしました")
-        return _read_clipboard(driver)
-
-    def close(self) -> None:
-        if self.driver is not None:
-            try:
-                self.driver.quit()
-            except Exception:  # noqa: BLE001
-                pass
-            self.driver = None
-
-
-def _is_generating(driver) -> bool:
-    try:
-        return any(e.is_displayed() for e in driver.find_elements(*STOP_BUTTON))
-    except StaleElementReferenceException:
-        return True
+def __getattr__(name):
+    # 互換: 以前はここにあった ResearcherSession を m365_edge から渡す（循環 import を避けて遅延）
+    if name in ("ResearcherSession", "CopilotStepError", "Cancelled"):
+        from . import m365_edge
+        return getattr(m365_edge, name)
+    raise AttributeError(name)

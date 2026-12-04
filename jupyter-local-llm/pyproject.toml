@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llmlab"
-version = "0.9.3"
+version = "0.10.0"
 description = "JupyterLab で OpenAI 互換エンドポイント（ローカルLLM）を使う AI コーディング支援ツールキット（チャット / 補完 / RAG）"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -30,6 +30,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["ruff>=0.5", "pytest>=8.0"]
+# Copilot Research の Selenium コネクタ（Edge 操作）。pyperclip は回答を書式つきで読むため
+selenium = ["selenium>=4.10", "pyperclip>=1.8"]
 # サーバに /v1/embeddings が無い場合のローカル埋め込み（configure(embed_provider="local")）
 local-embeddings = ["llama-index-embeddings-huggingface>=0.2"]
 # MultiPaperRAG の表抽出（compare_table, PDF）
