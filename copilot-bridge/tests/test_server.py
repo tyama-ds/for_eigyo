@@ -21,12 +21,15 @@ TOOLS = [{"type": "function", "function": {
 
 class ServerTestCase(unittest.TestCase):
     windows = 2
+    max_windows = 0   # 0 = 増やさない（ウインドウの取り上げを確かめるテストのため）。増やすテストだけ指定する
+    instruction_updates = "changes"
 
     log_dir = ""
 
     @classmethod
     def setUpClass(cls):
-        cls.cfg = Config(backend="fake", windows=cls.windows, port=0, log_dir=cls.log_dir)
+        cls.cfg = Config(backend="fake", windows=cls.windows, max_windows=cls.max_windows, port=0,
+                         log_dir=cls.log_dir, instruction_updates=cls.instruction_updates)
         cls.bridge = srv.Bridge(cls.cfg)
         cls.bridge.start()
         cls.httpd = srv.ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(cls.bridge))
@@ -154,6 +157,162 @@ class RestartTests(ServerTestCase):
         self.assertIn("優先です。\nR\n", seen[1])   # 会話を作り直して送り直している
         w = self.get("/status")["windows"][0]
         self.assertEqual(w["chats"], 2)
+
+
+LONG_RULES = "\n".join(f"規則 {i}: この行は変わらない長い指示の一部です。" for i in range(120))
+
+
+def instructions(children, tools=("read_file", "spawn_worker")):
+    """agent-workbench の指示をまねたもの: 長い決まり + 状態の 1 行（JSON）+ 操作の一覧の 1 行（JSON）。"""
+    state = json.dumps({"id": "a-1", "role": "pm", "direct_children": children, "budget": {"limit": 200}},
+                       ensure_ascii=False, separators=(",", ":"))
+    listed = json.dumps([{"name": name, "description": f"{name} の説明", "parameters": {"type": "object"}}
+                         for name in tools], ensure_ascii=False, separators=(",", ":"))
+    return LONG_RULES + "\n" + state + "\n" + listed
+
+
+class InstructionChangeTests(ServerTestCase):
+    """実機での様子: 約 2 万 5 千字の指示が 1 行変わるたびに、全文を送り直していた。"""
+
+    windows = 1
+
+    def talk(self, key, systems):
+        seen = []
+
+        def responder(text, worker):
+            seen.append(text)
+            return f"回答 {len(seen)}"
+
+        FakeWorker.responder = staticmethod(responder)
+        messages = [{"role": "user", "content": "始めて"}]
+        for index, system in enumerate(systems, 1):
+            req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(
+                {"messages": [{"role": "system", "content": system}] + messages}).encode(),
+                headers={"Content-Type": "application/json", "X-Conversation-Id": key})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                answer = json.loads(r.read().decode())["choices"][0]["message"]["content"]
+            messages += [{"role": "assistant", "content": answer}, {"role": "user", "content": f"次 {index}"}]
+        return seen
+
+    def test_only_the_changed_item_is_sent(self):
+        before = self.get("/status")["windows"][0]["chats"]
+        seen = self.talk("run-1/pm", [instructions([]), instructions(["a-2"]), instructions(["a-2"]),
+                                      instructions(["a-2", "a-3"], tools=("read_file",))])
+        self.assertEqual(len(seen), 4)
+        self.assertIn("規則 5", seen[0])                       # 最初は全文
+        second = seen[1]
+        self.assertIn("【指示の一部が変わりました】", second)
+        self.assertIn('direct_children: 今 ["a-2"]（前: []）', second)
+        self.assertNotIn("規則 5", second)                     # 変わっていない決まりは送り直さない
+        self.assertNotIn("spawn_worker の説明", second)         # 変わっていない操作の説明も送り直さない
+        self.assertLess(len(second), 800)
+        self.assertGreater(len(instructions(["a-2"])), 3000)
+        self.assertIn("次 1", second)                          # 増えた会話は、これまでどおり送る
+        self.assertNotIn("指示", seen[2])                       # 指示が同じなら、指示のことは何も送らない
+        fourth = seen[3]
+        self.assertIn('direct_children: 今 ["a-2","a-3"]', fourth)
+        self.assertIn("一覧から外れたもの: spawn_worker", fourth)
+        self.assertNotIn('"parameters":{"type":"object"}}', fourth)   # 残った操作の定義は送り直さない（行の書き出しだけ）
+        self.assertLess(len(fourth), 900)
+        self.assertEqual(self.get("/status")["windows"][0]["chats"], before + 1)   # ずっと同じ Copilot 会話
+
+    def test_a_large_change_sends_the_whole_instructions(self):
+        other = "\n".join(f"別の規則 {i}: まったく違う内容です。" for i in range(120))
+        seen = self.talk("run-2/pm", [instructions([]), other])
+        self.assertIn("【指示の更新】", seen[1])
+        self.assertIn("別の規則 5", seen[1])
+        self.assertNotIn("【指示の一部が変わりました】", seen[1])
+
+
+class FullInstructionUpdateTests(InstructionChangeTests):
+    instruction_updates = "full"
+
+    def test_only_the_changed_item_is_sent(self):
+        seen = self.talk("run-3/pm", [instructions([]), instructions(["a-2"])])
+        self.assertIn("【指示の更新】", seen[1])
+        self.assertIn("規則 5", seen[1])                        # 設定で、いつも全文にできる
+
+
+class GrowingWindowTests(ServerTestCase):
+    """実機での様子: ウインドウ（2 つ）より担当が多く、会話のたびにウインドウを取り上げ合って作り直していた。"""
+
+    windows = 1
+    max_windows = 3
+
+    def ask(self, key, messages):
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps({"messages": messages}).encode(),
+                                     headers={"Content-Type": "application/json", "X-Conversation-Id": key})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode())["choices"][0]["message"]["content"]
+
+    def test_each_conversation_gets_its_own_window_up_to_the_limit(self):
+        histories = {key: [{"role": "system", "content": "S"}, {"role": "user", "content": f"{key} 1"}]
+                     for key in ("run-9/pm", "run-9/w1", "run-9/w2")}
+        for round_number in range(1, 4):
+            for key, messages in histories.items():
+                answer = self.ask(key, messages)
+                messages += [{"role": "assistant", "content": answer},
+                             {"role": "user", "content": f"{key} {round_number + 1}"}]
+        status = self.get("/status")
+        self.assertEqual(len(status["windows"]), 3)                        # 1 つで始まり、3 つまで増えた
+        self.assertEqual([w["chats"] for w in status["windows"]], [1, 1, 1])   # どの会話も、作り直していない
+        self.assertEqual(sorted(s["turns"] for s in status["sessions"] if (s["key"] or "").startswith("run-9/")),
+                         [3, 3, 3])
+        # 上限を超えた 4 つ目の会話は、これまでどおり、使っていない会話からウインドウを取り上げる
+        self.ask("run-9/w3", [{"role": "user", "content": "4 人目"}])
+        status = self.get("/status")
+        self.assertEqual(len(status["windows"]), 3)
+        self.assertEqual(sum(w["chats"] for w in status["windows"]), 4)
+
+
+class FailureReasonTests(ServerTestCase):
+    windows = 1
+
+    def failure(self, error):
+        def responder(text, worker):
+            raise error
+
+        FakeWorker.responder = staticmethod(responder)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post({"messages": [{"role": "user", "content": "x"}]})
+        self.assertEqual(caught.exception.code, 503)
+        return json.loads(caught.exception.read().decode())["error"]
+
+    def test_the_reason_word_reaches_the_caller(self):
+        """呼び出し元（agent-workbench）は失敗の文を画面に出さない。理由は、短い語（code）で伝える。"""
+        from bridge.pool import BridgeError
+
+        error = self.failure(BridgeError("w0: 入力欄が見つかりません。いまの画面はサインイン画面です",
+                                         code="sign_in_required"))
+        self.assertEqual(error["code"], "sign_in_required")
+        self.assertEqual(error["type"], "server_error")
+        self.assertIn("サインイン画面", error["message"])
+
+    def test_a_failure_without_a_reason_word_keeps_the_status(self):
+        from bridge.pool import BridgeError
+
+        self.assertEqual(self.failure(BridgeError("w0: 操作に失敗"))["code"], 503)
+
+    def test_a_lost_editor_is_retried_once_in_a_fresh_chat(self):
+        from bridge.pool import ChatLost
+
+        seen = []
+
+        def responder(text, worker):
+            seen.append(text)
+            if len(seen) == 1:
+                raise ChatLost("w0: 送ろうとしたら入力欄がありませんでした", code="editor_missing")
+            return "開き直した後の回答"
+
+        FakeWorker.responder = staticmethod(responder)
+        r = self.post({"messages": [{"role": "user", "content": "q"}]})
+        self.assertEqual(r["choices"][0]["message"]["content"], "開き直した後の回答")
+        self.assertEqual(len(seen), 2)
+
+    def test_status_says_whether_the_program_is_as_distributed(self):
+        program = self.get("/status")["program"]
+        self.assertTrue(program["as_distributed"], program)
+        self.assertEqual(program["changed"], [])
 
 
 class NudgeTests(ServerTestCase):

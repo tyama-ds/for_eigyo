@@ -9,6 +9,13 @@ from pathlib import Path
 
 ENV_PREFIX = "COPILOT_BRIDGE_"
 
+# 入力欄の代わりの候補。チャット画面と同じホストの画面でだけ使う（サインイン画面などでは探さない）
+DEFAULT_EDITOR_FALLBACKS = [
+    "[role='textbox'][contenteditable='true']",
+    "[contenteditable='true'][aria-multiline='true']",
+    "textarea:not([readonly]):not([disabled])",
+]
+
 # Copilot 画面の操作に使うセレクタ。UI 改定で変わったら config.json の "selectors" で上書きする。
 DEFAULT_SELECTORS = {
     # 入力欄（実運用で確認済み）
@@ -21,15 +28,17 @@ DEFAULT_SELECTORS = {
     "response": "[data-testid='chat-message-content'], [data-tid='chat-message-content']",
     # 会話の削除（先頭が // なら XPath、それ以外は CSS）。実機の DOM: 会話一覧の 1 行は Fluent の
     # SplitNavItem（class に SplitNavItem を含む div）、削除は role="menuitem" の div（class に MenuItem）
-    # 今開いている会話の行（選択状態が付いたもの。無ければ先頭 = 最新）
-    "chat_item": "//*[contains(@class,'SplitNavItem')][.//*[@aria-current] or @aria-current or @aria-selected='true' or contains(@class,'selected')] | (//*[contains(@class,'SplitNavItem')])[1]",
+    # 今開いている会話の行（選択状態が付いたものだけ）。一覧には同じアカウントの会話が全部並ぶので、
+    # 「無ければ先頭の行」にはしない。選択中だと確かめられない行は、プログラム側でも削除しない
+    "chat_item": "//*[contains(@class,'SplitNavItem')][.//*[@aria-current] or @aria-current or @aria-selected='true' or contains(@class,'selected')]",
     # 行の中の「…」ボタン（行に対する相対 XPath。ホバーしてから押す）
     "chat_menu_button": ".//button[last()]",
     "delete_menu_item": "//*[@role='menuitem'][contains(., '削除') or contains(., 'Delete')]",
     # 確認ダイアログのボタン（出なければ省略）
     "confirm_delete": "//*[@role='dialog' or @role='alertdialog']//button[contains(., '削除') or contains(., 'Delete')]",
     # 会話一覧が畳まれているときに開くボタン（任意）
-    "history_button": "//button[contains(@aria-label,'ナビゲーション') or contains(@aria-label,'履歴') or contains(@aria-label,'チャット')]",
+    # （「チャット」を含むボタンは「新しいチャット」にも合ってしまうので、対象にしない）
+    "history_button": "//button[contains(@aria-label,'ナビゲーション') or contains(@aria-label,'履歴')]",
     # モデル切り替え（実機で確認済み）: ボタンの aria-label は「<今のモデル>、モデル セレクター」、選択肢は div[role=menuitem]。
     # 項目はまず名前の完全一致で探し（Sonnet5 と Sonnet5.5 の取り違え防止）、無ければ部分一致
     "model_button": "//button[contains(@aria-label,'モデル セレクター') or contains(@aria-label,'model selector')]",
@@ -59,6 +68,9 @@ class Config:
     backend: str = "edge"
     # 同時に開くウインドウ数（＝同時に進められる会話数）
     windows: int = 2
+    # ウインドウより会話（担当）が多くなったら、この数までウインドウを増やす。増やせないときだけ、使っていない
+    # 会話からウインドウを取り上げる（取り上げられた会話は、戻るたびに作り直しになる）。windows より小さければ増やさない
+    max_windows: int = 6
     driver_path: str = r"C:\Driver\edgedriver_win32\msedgedriver.exe"
     # ウインドウごとの Edge プロファイル置き場（空なら %LOCALAPPDATA%\copilot-bridge\profiles）
     profile_dir: str = ""
@@ -126,6 +138,9 @@ class Config:
     # ウインドウを別の会話に使われた後で戻ってきた会話は、Copilot 側に残っている元の会話を開き直して続きを送る
     # （開けなければ、新しい会話を作って履歴を送り直す）。会話を削除する設定（delete_chat_on_close）のときは使わない
     restore_chats: bool = True
+    # 続きの会話で、呼び出し元の指示が少しだけ変わったとき:
+    # changes = 変わった行・項目だけを伝える（違いが多いときは全文）/ full = いつも指示の全文を送り直す
+    instruction_updates: str = "changes"
     # 呼び出し元が「この作業の会話を閉じて」と頼んだとき（POST /v1/conversations/close）、Copilot 側の会話を
     # 画面操作で削除する。agent-workbench は、作業が終わった・止めたときに頼む（エラーで終わった作業は頼まない）。
     # false にすると、頼まれても削除せず、この中継の中の記録だけを片づける
@@ -134,6 +149,13 @@ class Config:
     # 削除メニューのセレクタ（selectors.chat_menu_button / delete_menu_item / confirm_delete）は要確認なので既定は無効
     delete_chat_on_close: bool = False
     selectors: dict = field(default_factory=lambda: dict(DEFAULT_SELECTORS))
+    # 設定の入力欄（selectors.editor）が Copilot のチャット画面に無いときに、代わりに探す入力欄（CSS。上から順）。
+    # Copilot の画面の作りが変わっても、selectors.editor を直すまで動かせるようにする。空にすると代わりを探さない
+    editor_fallbacks: list = field(default_factory=lambda: list(DEFAULT_EDITOR_FALLBACKS))
+    # それでも無いとき、画面の中から「入力欄らしい要素」を探して使う（文字を打てる要素のうち、検索欄・メニュー・
+    # 案内の中のものを除き、幅が広く、画面の下の方にあり、名前に「メッセージ」などを含むものを選ぶ。部品の内側
+    # （shadow DOM）も探す）。チャット画面と同じホストの画面でだけ使う。false で無効
+    editor_guess: bool = True
     error_phrases: list = field(default_factory=lambda: list(DEFAULT_ERROR_PHRASES))
 
     def resolved_profile_dir(self) -> Path:

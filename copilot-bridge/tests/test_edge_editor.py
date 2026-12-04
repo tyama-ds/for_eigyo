@@ -1,0 +1,481 @@
+"""Edge 担当の「入力欄を探す」「入力欄が無いときの知らせ」「会話の削除」を、ブラウザの代わりの部品で確かめる。
+
+実機での様子: 「入力欄 #m365-chat-editor-target-element が見つかりません」とだけ出て原因が分からず、
+中継ごと使えなくなった。ここでは、サインイン画面・画面の作りが変わった・別の画面のそれぞれで、何が起きて
+何と知らせるかを確かめる。Selenium は入っていなくてよい（必要な名前だけを置き換える）。
+"""
+
+import sys
+import types
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from bridge import edge, pagecheck  # noqa: E402
+from bridge.config import Config  # noqa: E402
+from bridge.pool import BridgeError, ChatLost, Worker, WorkerPool, WorkerRestarted  # noqa: E402
+
+CHAT = "https://m365.cloud.microsoft/chat/?auth=2"
+SIGN_IN = ("https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+           "?client_id=abc&login_hint=someone%40example.com")
+EDITOR = "#m365-chat-editor-target-element"
+TEXTBOX = "[role='textbox'][contenteditable='true']"
+
+
+class Clock:
+    """待ち時間を進めるだけの時計（テストを実時間で待たせない）。"""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += float(seconds)
+
+
+class Element:
+    def __init__(self, name="", displayed=True, enabled=True, children=None):
+        self.name, self.displayed, self.enabled = name, displayed, enabled
+        self.children = children or {}
+        self.clicks = 0
+        self.keys = []
+
+    def is_displayed(self):
+        return self.displayed
+
+    def is_enabled(self):
+        return self.enabled
+
+    def click(self):
+        self.clicks += 1
+
+    def send_keys(self, *keys):
+        self.keys.append(keys)
+
+    def find_elements(self, by, selector):
+        return list(self.children.get(selector, []))
+
+
+class Driver:
+    def __init__(self, url=CHAT, elements=None, facts=None, current_row=""):
+        self.current_url = url
+        self.elements = elements or {}
+        self.facts = facts or {"title": "Microsoft 365 Copilot", "candidates": [], "dialogs": [], "frames": 0}
+        self.current_row = current_row
+        self.guess = None   # 「入力欄らしい要素」を探す処理の結果（画面の代わり）
+        self.window_handles = ["only"]
+        self.opened = []
+        self.switch_to = types.SimpleNamespace(default_content=lambda: None, frame=lambda fr: None,
+                                               window=lambda handle: None)
+        self.after_get = {}
+
+    def find_elements(self, by, selector):
+        return list(self.elements.get(selector, []))
+
+    def execute_script(self, script, *args):
+        if script is edge._PAGE_FACTS_JS:
+            return self.facts
+        if script is edge._IS_CURRENT_ROW_JS:
+            return self.current_row
+        if script is edge._GUESS_EDITOR_JS:
+            return self.guess
+        return None
+
+    def get(self, url):
+        self.opened.append(url)
+        self.current_url = self.after_get.get(url, url)
+
+
+class Chain:
+    """ActionChains の代わり。何もしないが、呼ばれた回数は数える。"""
+
+    performed = 0
+
+    def __init__(self, driver):
+        pass
+
+    def move_to_element(self, element):
+        return self
+
+    def pause(self, seconds):
+        return self
+
+    def send_keys(self, *keys):
+        return self
+
+    def perform(self):
+        type(self).performed += 1
+
+
+class EdgeCase(unittest.TestCase):
+    def setUp(self):
+        self.saved = {name: sys.modules.get(name) for name in (
+            "selenium", "selenium.webdriver", "selenium.webdriver.common", "selenium.webdriver.common.by",
+            "selenium.webdriver.common.keys", "selenium.webdriver.common.action_chains")}
+        for name in self.saved:
+            sys.modules[name] = types.ModuleType(name)
+        sys.modules["selenium.webdriver.common.by"].By = types.SimpleNamespace(CSS_SELECTOR="css", XPATH="xpath")
+        sys.modules["selenium.webdriver.common.keys"].Keys = types.SimpleNamespace(
+            ENTER="<enter>", ESCAPE="<esc>", CONTROL="<ctrl>", BACKSPACE="<bs>", SHIFT="<shift>")
+        sys.modules["selenium.webdriver.common.action_chains"].ActionChains = Chain
+        Chain.performed = 0
+        self.clock = Clock()
+        self.real_time = edge.time
+        edge.time = self.clock
+        self.cfg = Config(backend="edge", chat_url=CHAT)
+        self.logs = []
+
+    def tearDown(self):
+        edge.time = self.real_time
+        for name, module in self.saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+    def worker(self, driver, **settings):
+        for key, value in settings.items():
+            setattr(self.cfg, key, value)
+        w = edge.EdgeWorker(1, self.cfg)
+        w.driver = driver
+        w._log = self.logs.append
+        return w
+
+
+class EditorTests(EdgeCase):
+    def test_the_configured_editor_is_used_at_once(self):
+        box = Element("editor")
+        w = self.worker(Driver(elements={EDITOR: [box], TEXTBOX: [Element("other")]}))
+        self.assertIs(w._editor(30.0), box)
+        self.assertEqual(w.editor_selector, EDITOR)
+        self.assertEqual(self.logs, [])
+        self.assertEqual(self.clock.now, 1000.0)   # 待っていない
+
+    def test_a_changed_page_falls_back_to_another_textbox_and_says_so(self):
+        box = Element("new editor")
+        w = self.worker(Driver(elements={TEXTBOX: [box]}))
+        self.assertIs(w._editor(30.0), box)
+        self.assertGreaterEqual(self.clock.now - 1000.0, edge.FALLBACK_AFTER_SEC)   # すぐには代わりを使わない
+        self.assertEqual(w.editor_selector, TEXTBOX)
+        self.assertEqual(len(self.logs), 1)
+        self.assertIn("selectors.editor", self.logs[0])
+        self.assertIn(TEXTBOX, self.logs[0])
+        # 2 回目は同じ知らせを繰り返さない。送信の直前の取り直しでも、同じ代わりの入力欄を使う
+        w._editor(30.0)
+        self.assertEqual(len(self.logs), 1)
+        self.assertIs(w._find_editor_here(w._fallback_used), box)
+
+    def test_the_configured_editor_wins_again_once_it_is_back(self):
+        box, other = Element("editor"), Element("other")
+        driver = Driver(elements={TEXTBOX: [other]})
+        w = self.worker(driver)
+        self.assertIs(w._editor(30.0), other)
+        driver.elements[EDITOR] = [box]
+        self.assertIs(w._editor(30.0), box)
+        self.assertEqual(w.editor_selector, EDITOR)
+        self.assertFalse(w._fallback_used)
+
+    def test_no_fallback_outside_the_chat_page(self):
+        """サインイン画面などにある入力欄を、Copilot の入力欄の代わりに使わない。"""
+        w = self.worker(Driver(url=SIGN_IN, elements={TEXTBOX: [Element("account name")]},
+                               facts={"title": "アカウントにサインイン", "candidates": [], "dialogs": [], "frames": 0}))
+        with self.assertRaises(edge.EditorMissing) as caught:
+            w._editor(30.0)
+        text = str(caught.exception)
+        self.assertIn("サインイン画面", text)
+        self.assertIn("login.microsoftonline.com/common/oauth2/v2.0/authorize", text)
+        self.assertIn("w1", text)
+        self.assertNotIn("login_hint", text)       # ? 以降（アカウント名など）は出さない
+        self.assertNotIn("example.com", text)
+
+    def test_fallbacks_can_be_switched_off(self):
+        w = self.worker(Driver(elements={TEXTBOX: [Element("new editor")]}, facts={
+            "title": "Microsoft 365 Copilot", "frames": 0, "dialogs": [],
+            "candidates": [{"tag": "div", "id": "new-chat-input", "role": "textbox", "label": "Copilot へのメッセージ"}]}),
+            editor_fallbacks=[])
+        with self.assertRaises(edge.EditorMissing) as caught:
+            w._editor(30.0)
+        text = str(caught.exception)
+        self.assertIn(EDITOR, text)
+        self.assertIn("div#new-chat-input[role=textbox]", text)   # 設定に書く手がかり
+        self.assertIn("selectors.editor", text)
+        self.assertIn("30 秒", text)
+
+    def test_a_hidden_or_disabled_editor_does_not_count(self):
+        w = self.worker(Driver(elements={EDITOR: [Element(displayed=False), Element(enabled=False)]},
+                               facts={"title": "Microsoft 365 Copilot", "candidates": [], "frames": 2,
+                                      "dialogs": ["利用できません"]}), editor_fallbacks=[])
+        with self.assertRaises(edge.EditorMissing) as caught:
+            w._editor(10.0)
+        self.assertIn("入力できる要素が 1 つも見当たりません", str(caught.exception))
+        self.assertIn("「利用できません」", str(caught.exception))
+
+    def test_waiting_says_what_the_page_is(self):
+        """起動時は、サインインを最大 5 分待つ。その間、何を待っているのかをコンソールに出す。"""
+        w = self.worker(Driver(url=SIGN_IN))
+        with self.assertRaises(edge.EditorMissing):
+            w._editor(65.0)
+        waits = [line for line in self.logs if "入力欄を待っています" in line]
+        self.assertEqual(len(waits), 3)
+        self.assertIn("サインイン画面", waits[0])
+
+    def test_with_no_selector_matching_an_input_like_element_is_found(self):
+        """セレクタがどれも合わなくても、画面の中から入力欄らしい要素を探して使う（部品の内側にあっても）。"""
+        box = Element("composer inside a component")
+        driver = Driver()
+        driver.guess = {"element": box, "tag": "span", "id": "composer-1", "role": "textbox", "label": "メッセージを入力"}
+        w = self.worker(driver)
+        self.assertIs(w._editor(30.0), box)
+        self.assertGreaterEqual(self.clock.now - 1000.0, edge.FALLBACK_AFTER_SEC)
+        self.assertEqual(w.editor_selector, "[id='composer-1']")
+        self.assertEqual(len(self.logs), 1)
+        self.assertIn("入力欄らしい要素 span#composer-1[role=textbox]（メッセージを入力）", self.logs[0])
+        self.assertIn("selectors.editor", self.logs[0])
+        self.assertIs(w._find_editor_here(w._fallback_used), box)   # 送信の直前の取り直しでも同じ要素
+
+    def test_the_search_for_an_input_like_element_can_be_switched_off(self):
+        driver = Driver()
+        driver.guess = {"element": Element("composer"), "tag": "div", "id": "x", "role": "", "label": ""}
+        w = self.worker(driver, editor_guess=False)
+        with self.assertRaises(edge.EditorMissing):
+            w._editor(20.0)
+
+    def test_an_input_like_element_is_not_looked_for_on_a_sign_in_page(self):
+        driver = Driver(url=SIGN_IN)
+        driver.guess = {"element": Element("account name"), "tag": "div", "id": "i0116", "role": "textbox", "label": ""}
+        w = self.worker(driver)
+        with self.assertRaises(edge.EditorMissing) as caught:
+            w._editor(20.0)
+        self.assertEqual(caught.exception.kind, "sign_in_required")
+
+    def test_a_hidden_guess_does_not_count(self):
+        driver = Driver()
+        driver.guess = {"element": Element("hidden", displayed=False), "tag": "div", "id": "", "role": "", "label": ""}
+        w = self.worker(driver)
+        with self.assertRaises(edge.EditorMissing):
+            w._editor(20.0)
+
+    def test_a_broken_fallback_selector_is_skipped(self):
+        box = Element("area")
+        driver = Driver(elements={"textarea": [box]})
+        real = driver.find_elements
+
+        def find(by, selector):
+            if selector == "bad[[":
+                raise ValueError("invalid selector")
+            return real(by, selector)
+
+        driver.find_elements = find
+        w = self.worker(driver, editor_fallbacks=["bad[[", "textarea"])
+        self.assertIs(w._editor(30.0), box)
+
+
+class SendTests(EdgeCase):
+    def test_sending_without_an_editor_asks_for_a_fresh_chat(self):
+        w = self.worker(Driver(url="https://m365.cloud.microsoft/chat/conversation/gone"), editor_fallbacks=[])
+        with self.assertRaises(ChatLost) as caught:
+            w.send("続き")
+        self.assertIsInstance(caught.exception, WorkerRestarted)   # 中継は、会話を作り直して 1 回だけやり直す
+        self.assertIn("入力欄がありませんでした", str(caught.exception))
+        self.assertEqual(caught.exception.code, "editor_missing")
+        self.assertIsNotNone(w.driver)                             # ブラウザは起動し直さない
+
+    def test_a_new_chat_without_an_editor_reports_the_page(self):
+        driver = Driver(url=CHAT)
+        driver.after_get[CHAT] = SIGN_IN
+        w = self.worker(driver)
+        with self.assertRaises(BridgeError) as caught:
+            w.new_chat()
+        text = str(caught.exception)
+        self.assertEqual(driver.opened, [CHAT])
+        self.assertIn("w1: 入力欄が見つかりません", text)
+        self.assertIn("サインイン画面", text)
+        self.assertNotIn("login_hint", text)
+        self.assertEqual(caught.exception.code, "sign_in_required")   # 呼び出し元には、この語で理由が伝わる
+
+    def test_the_reason_word_tells_the_three_cases_apart(self):
+        cases = [(SIGN_IN, "アカウントにサインイン", [], "sign_in_required"),
+                 ("https://www.office.com/?auth=2", "ホーム", [], "not_chat_page"),
+                 (CHAT, "Microsoft 365 Copilot", [{"tag": "div", "id": "x", "role": "textbox", "label": ""}],
+                  "editor_missing"),
+                 (CHAT, "Microsoft 365 Copilot", [], "editor_missing")]
+        for url, title, candidates, expected in cases:
+            driver = Driver(url=CHAT, facts={"title": title, "candidates": candidates, "dialogs": [], "frames": 0})
+            driver.after_get[CHAT] = url
+            w = self.worker(driver, editor_fallbacks=[])
+            with self.assertRaises(BridgeError) as caught:
+                w.new_chat()
+            self.assertEqual(caught.exception.code, expected, url)
+
+
+class DeleteTests(EdgeCase):
+    def rows(self, **extra):
+        menu, delete, confirm = Element("…"), Element("削除"), Element("削除する")
+        row = Element("row", children={self.cfg.selectors["chat_menu_button"]: [menu]})
+        elements = {self.cfg.selectors["chat_item"]: [row], self.cfg.selectors["delete_menu_item"]: [delete],
+                    self.cfg.selectors["confirm_delete"]: [confirm]}
+        elements.update(extra)
+        return row, menu, delete, confirm, elements
+
+    def test_the_row_of_the_open_chat_is_deleted(self):
+        row, menu, delete, confirm, elements = self.rows()
+        w = self.worker(Driver(url="https://m365.cloud.microsoft/chat/conversation/1", elements=elements,
+                               current_row="marked"))
+        w.chat_turns = 2
+        self.assertEqual(w.delete_current_chat(), (True, ""))
+        self.assertEqual((menu.clicks, delete.clicks, confirm.clicks), (1, 1, 1))
+        self.assertEqual(w.chat_turns, 0)
+
+    def test_a_row_that_is_not_the_open_chat_is_never_deleted(self):
+        """会話一覧には、人が自分で使っている会話も並ぶ。選択中だと確かめられない行は消さない。"""
+        row, menu, delete, confirm, elements = self.rows()
+        w = self.worker(Driver(url="https://m365.cloud.microsoft/chat/conversation/1", elements=elements,
+                               current_row=""))
+        w.chat_turns = 2
+        done, why = w.delete_current_chat()
+        self.assertFalse(done)
+        self.assertIn("確かめられない", why)
+        self.assertEqual((row.clicks, menu.clicks, delete.clicks, confirm.clicks), (0, 0, 0, 0))
+        self.assertEqual(Chain.performed, 0)   # 行にホバーもしていない
+        self.assertEqual(w.chat_turns, 2)
+
+    def test_among_several_rows_only_the_open_chat_is_used(self):
+        row, menu, delete, confirm, elements = self.rows()
+        other_menu = Element("…")
+        other = Element("someone's own chat", children={self.cfg.selectors["chat_menu_button"]: [other_menu]})
+        elements[self.cfg.selectors["chat_item"]] = [other, row]
+        driver = Driver(url="https://m365.cloud.microsoft/chat/conversation/1", elements=elements)
+        driver.execute_script = lambda script, *args: "marked" if args and args[0] is row else ""
+        w = self.worker(driver)
+        w.chat_turns = 1
+        self.assertEqual(w.delete_current_chat(), (True, ""))
+        self.assertEqual((other_menu.clicks, menu.clicks), (0, 1))
+
+    def test_the_default_selector_no_longer_falls_back_to_the_first_row(self):
+        self.assertNotIn(")[1]", Config().selectors["chat_item"])
+        self.assertNotIn("チャット", Config().selectors["history_button"])
+
+    def test_a_history_button_that_leaves_the_chat_stops_the_deletion(self):
+        row, menu, delete, confirm, elements = self.rows()
+        elements.pop(self.cfg.selectors["chat_item"])
+        driver = Driver(url="https://m365.cloud.microsoft/chat/conversation/1", elements=elements, current_row="marked")
+        button = Element("新しいチャット")
+        button.click = lambda: setattr(driver, "current_url", CHAT)
+        elements[self.cfg.selectors["history_button"]] = [button]
+        w = self.worker(driver)
+        w.chat_turns = 1
+        done, why = w.delete_current_chat()
+        self.assertFalse(done)
+        self.assertIn("別の画面", why)
+        self.assertEqual((menu.clicks, delete.clicks), (0, 0))
+
+    def test_a_half_open_menu_is_closed(self):
+        row, menu, delete, confirm, elements = self.rows()
+        elements.pop(self.cfg.selectors["delete_menu_item"])
+        w = self.worker(Driver(url="https://m365.cloud.microsoft/chat/conversation/1", elements=elements,
+                               current_row="address"))
+        w.chat_turns = 1
+        done, why = w.delete_current_chat()
+        self.assertFalse(done)
+        self.assertIn("delete_menu_item", why)
+        self.assertEqual(menu.clicks, 1)
+        self.assertEqual(Chain.performed, 2)   # ホバー 1 回と、Esc で閉じる 1 回
+
+
+class PageCheckTests(unittest.TestCase):
+    def test_place_drops_the_query(self):
+        self.assertEqual(pagecheck.place(SIGN_IN), "login.microsoftonline.com/common/oauth2/v2.0/authorize")
+        self.assertEqual(pagecheck.place(CHAT), "m365.cloud.microsoft/chat/")
+        self.assertEqual(pagecheck.place(""), "-")
+        self.assertEqual(pagecheck.place("?"), "-")
+
+    def test_sign_in_pages(self):
+        self.assertTrue(pagecheck.is_sign_in(SIGN_IN))
+        self.assertTrue(pagecheck.is_sign_in("https://sts.example.co.jp/adfs/ls/?wa=wsignin1.0"))
+        self.assertTrue(pagecheck.is_sign_in("https://portal.example.com/start", "アカウントにサインイン"))
+        self.assertFalse(pagecheck.is_sign_in(CHAT, "Microsoft 365 Copilot"))
+
+    def test_another_page(self):
+        text = pagecheck.describe(url="https://www.office.com/?auth=2", title="ホーム | Microsoft 365", chat_url=CHAT,
+                                  selector=EDITOR, worker="w0")
+        self.assertIn("Copilot のチャット画面ではありません", text)
+        self.assertIn("chat_url", text)
+        self.assertIn("www.office.com/", text)
+
+    def test_a_chat_page_that_still_shows_an_editor_is_not_called_a_sign_in_page(self):
+        text = pagecheck.describe(url=CHAT, title="サインイン - Copilot", chat_url=CHAT, selector=EDITOR,
+                                  candidates=[{"tag": "textarea", "id": "", "role": "", "label": ""}])
+        self.assertNotIn("サインイン画面です", text)
+        self.assertIn("入力できそうな要素: textarea", text)
+
+
+class StartTests(unittest.TestCase):
+    def test_a_window_that_cannot_start_does_not_stop_the_others(self):
+        class Good(Worker):
+            started = False
+
+            def start(self):
+                self.started = True
+
+        class Bad(Worker):
+            def start(self):
+                raise BridgeError("w1: 入力欄が見つかりません。いまの画面はサインイン画面です")
+
+        cfg = Config(backend="fake")
+        good, bad, last = Good(0, cfg), Bad(1, cfg), Good(2, cfg)
+        failed = WorkerPool([good, bad, last]).start_all()
+        self.assertTrue(good.started and last.started)
+        self.assertEqual(len(failed), 1)
+        self.assertIn("サインイン画面", failed[0])
+        self.assertIn("サインイン画面", bad.describe()["error"])
+
+    def test_a_window_that_cannot_be_added_falls_back_to_the_windows_there_are(self):
+        class Good(Worker):
+            pass
+
+        made = []
+
+        def factory(index):
+            class Bad(Worker):
+                closed = False
+
+                def start(self):
+                    raise BridgeError(f"{self.id}: Edge を起動できません", code="edge_start_failed")
+
+                def close(self):
+                    self.closed = True
+
+            made.append(Bad(index, cfg))
+            return made[-1]
+
+        cfg = Config(backend="fake")
+        pool = WorkerPool([Good(0, cfg)], factory=factory, max_workers=3)
+        first = pool.acquire("s1", 5)
+        pool.release(first)
+        second = pool.acquire("s2", 5)          # 増やせないので、s1 が使っていないウインドウを取り上げる
+        self.assertIs(second, first)
+        self.assertFalse(second.resumed)
+        self.assertEqual(len(pool.workers), 1)
+        self.assertEqual(len(made), 1)
+        self.assertTrue(made[0].closed)
+        pool.release(second)
+        pool.acquire("s3", 5)                   # しばらくは、増やすのを試さない
+        self.assertEqual(len(made), 1)
+
+    def test_a_missing_library_still_stops_the_start(self):
+        class Broken(Worker):
+            def start(self):
+                raise ModuleNotFoundError("No module named 'selenium'")
+
+        with self.assertRaises(ModuleNotFoundError):
+            WorkerPool([Broken(0, Config(backend="fake"))]).start_all()
+
+
+if __name__ == "__main__":
+    unittest.main()

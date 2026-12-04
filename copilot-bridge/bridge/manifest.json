@@ -1,0 +1,23 @@
+{
+  "version": "0.1.2",
+  "files": {
+    "bridge/__init__.py": "536d1d837062154960f349b0121957a9329e6056858ae9bc356fd8a1e9043097",
+    "bridge/config.py": "8c747a09d1aab913df2da26b79bf57ab76f3471b4fdc79563838b42b870c4dde",
+    "bridge/edge.py": "b27701d126e635b91dedd73b9d85a81ee3909199b758cc847d439859969e50f6",
+    "bridge/fake.py": "3e506f1f1803391e972fff6173ba49eac2303a292e27e0d51aae1c56c6be015d",
+    "bridge/instdiff.py": "23eab9f5d27d668367855c5654e077e7f2c131fbf1cfb30da90a118c83d6b5fa",
+    "bridge/integrity.py": "2e99e2c6a082ee80e43198dc9b77a20417373bfda92196c9b508afe7230e9137",
+    "bridge/pagecheck.py": "3c919adce8cc7275b99d293c07456f2ab1495ca4555d1f01fb5d306cba2817e1",
+    "bridge/pool.py": "ffc6ce6ffad11fe823f942a69160cd5f3f3b8088a3d22ad1e3a0d57a5f7e20a2",
+    "bridge/protocol.py": "a0329997051d6bbabdf4be39dd3adf6f6379ab14186121973ff9c8385368c57a",
+    "bridge/session.py": "c9ad61ed74473b4cf4cb539bc33c9692afcdbac9a60fdf679b94ea342f38db77",
+    "config.example.json": "cfa2d660970c277fc38af97997434e1b9f13da9c2e1c35ed590c763485eeda3d",
+    "requirements.txt": "89ee389660e7fc8fa22bc0817a0f4899c9667c3f36ca27edf114d9ba320208c8",
+    "server.py": "0431d3d7a3f5339bbe3e6a8e09205934ee1676a9cc79c344fe5f1732b38306fb",
+    "start.bat": "e347df263a046e853c245526f11d21bb8827a95b75ae2392ae30dd97094f4943",
+    "tools/ask.py": "80dad9b1911440b66f503d140956a48f8889a91d5c25a24ca75e2215de745501",
+    "tools/probe.py": "d104c069006ba4d9bcbcec7ea7adcc3961b467344a0bddbb03ed0d1d8b413793",
+    "tools/summarize.py": "097435973153415b7ff6c49d72e4c05b683d0b1e1f8675cc632d53ee1aaad38e",
+    "tools/verify.py": "5a63f2f6b1f76e0763541335644df11031ddbad21e94b8fcd788714e6920cdb6"
+  }
+}

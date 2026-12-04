@@ -504,7 +504,10 @@ def render_delta(messages: list[dict], *, max_tool_result_chars: int = 0, first:
     for m in messages:
         if m["role"] in ("system", "developer"):
             # 続きの途中で届いた指示: 呼び出し元の指示が新しくなった（同じ会話のまま、今の指示を伝える）
-            if m.get("text"):
+            if m.get("partial"):
+                # 変わった部分だけを伝える文（bridge/instdiff.py が、前置きと締めを付けて作ったもの）
+                parts.append(m["text"])
+            elif m.get("text"):
                 parts.append((UPDATED_EN if lang == "en" else UPDATED) + "\n" + m["text"] + "\n"
                              + (UPDATED_END_EN if lang == "en" else UPDATED_END))
             continue
