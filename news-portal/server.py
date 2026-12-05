@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import codecs
 import gzip
 import hashlib
@@ -1375,6 +1376,12 @@ def _archive_init_locked() -> None:
             id TEXT PRIMARY KEY, created_at REAL, title TEXT, question TEXT, template TEXT,
             filters_json TEXT, article_ids_json TEXT, markdown TEXT, sources_json TEXT,
             model TEXT, stats_json TEXT)""")   # リサーチのレポート（生成結果の保存）
+        conn.execute("""CREATE TABLE IF NOT EXISTS report_versions(
+            report_id TEXT, ver INTEGER, saved_at REAL, note TEXT, title TEXT, markdown TEXT,
+            sources_json TEXT, article_ids_json TEXT, PRIMARY KEY(report_id, ver))""")   # レポートの版（書き直し・編集の前後。Phase 10）
+        conn.execute("""CREATE TABLE IF NOT EXISTS report_templates(
+            id TEXT PRIMARY KEY, name TEXT, sections_json TEXT, audience TEXT, length TEXT, instructions TEXT,
+            created_at REAL, updated_at REAL)""")   # 自分のレポートテンプレート（見出しと書き方。Phase 10）
         conn.execute("""CREATE TABLE IF NOT EXISTS themes(
             id TEXT PRIMARY KEY, name TEXT, filters_json TEXT, created_at REAL, updated_at REAL,
             last_seen_at REAL, last_brief_at REAL, last_brief_id TEXT)""")   # 保存した検索条件（テーマ）
@@ -4653,6 +4660,27 @@ REPORT_TEMPLATES = {
         "数値・計画の変化（あれば。無ければ「目立った数値の変化はありません」と書く）",
         "今後の注目点（2〜3項目）",
     ]),
+    # Phase 10 で足した形式
+    "digest": ("週次ダイジェスト", [
+        "今週の要点（3項目以内。各項目1〜2文）",
+        "会社・組織ごとの動き（会社名を小見出しにして1〜3文ずつ）",
+        "数値・計画（記事にある金額・数量・時期を箇条書き。無ければ「目立った数値はありません」と書く）",
+        "来週以降の注目点（2〜3項目）",
+    ]),
+    "issues": ("課題と機会の整理", [
+        "背景（2〜3文）",
+        "課題（3〜5項目。各項目に理由）",
+        "機会（3〜5項目。各項目に理由）",
+        "営業での使いどころ（記事から言える範囲で2〜3項目）",
+        "確認したいこと（記事から判断できない点を質問の形で2〜4項目）",
+    ]),
+    "tech": ("技術動向レポート", [
+        "技術の概況（3〜4文）",
+        "主な技術・方式（項目ごとに小見出し＋2〜3文）",
+        "各社の取り組み（会社ごとに1〜2文）",
+        "実用化の時期と課題（時期は記事にあるものだけ）",
+        "今後の注目点（2〜3項目）",
+    ]),
 }
 _jobs: dict[str, dict] = {}       # レポート生成ジョブ（メモリ上。完了結果は SQLite の reports に保存）
 _jobs_lock = threading.Lock()
@@ -4834,7 +4862,44 @@ def _section_prompt(question: str, tname: str, sections: list[str], idx: int, no
 
 
 _H1_RE = re.compile(r"^\s*#\s+\S")
-_H2_RE = re.compile(r"^\s*##\s+(.*?)\s*#*\s*$")
+
+
+def _h2_head(ln: str) -> str | None:
+    """「## 見出し」の行ならその見出し（前後の空白と、空白の後ろに付く閉じの # を除く）。それ以外は None。
+    行頭の字下げは半角空白・タブだけを認める。以前は正規表現（^\\s*##\\s+(.*?)\\s*#*\\s*$）で判定していたが、空白が長く続く行で
+    照合の手間が行の長さの3乗になり、そのレポートを読むたびにサーバー全体が止まった（手で編集した本文はそのまま保存する）。
+    index.html の mdH2Head と同じ規則（見出しの番号がずれると、別の見出しを書き直してしまう。tests/h2_cases.json で両方を確かめる）。
+    「C#」のように空白なしで # が続く見出しは、# も見出しの一部。"""
+    t = ln.lstrip(" \t")
+    if not t.startswith("##") or len(t) < 3 or t[2] not in " \t":
+        return None
+    h = t[2:].strip(" \t")
+    k = h.rstrip("#")
+    if k != h and (not k or k[-1] in " \t"):
+        h = k.rstrip(" \t")
+    return h
+
+
+class _H2Match:
+    """_h2_head の結果を、正規表現の照合結果と同じ形（group(1) が見出し）で返す。"""
+    __slots__ = ("head",)
+
+    def __init__(self, head: str):
+        self.head = head
+
+    def group(self, _i: int = 1) -> str:
+        return self.head
+
+
+class _H2Line:
+    """以前の _H2_RE（正規表現）の代わり。match(行) → 見出しなら group(1) が見出し、違えば None。"""
+    @staticmethod
+    def match(ln: str) -> _H2Match | None:
+        h = _h2_head(ln)
+        return _H2Match(h) if h is not None else None
+
+
+_H2_RE = _H2Line()
 _HEAD_NUM_RE = re.compile(r"^(?:\d+|[０-９]+|[一二三四五六七八九十]+)\s*[.．、)）:：]\s*|^[①-⑳]\s*|^第\d+章\s*")
 
 
@@ -4984,22 +5049,42 @@ def list_reports(limit: int = 100) -> list[dict]:
         _archive_init_locked()
         conn = _db()
         try:
-            rows = conn.execute("SELECT id, created_at, title, template, article_ids_json FROM reports "
+            rows = conn.execute("SELECT id, created_at, title, template, article_ids_json, stats_json FROM reports "
                                 "ORDER BY created_at DESC LIMIT ?", (max(1, min(int(limit), 500)),))
-            return [{"id": r["id"], "created_at": r["created_at"], "title": r["title"],
-                     "template": r["template"], "kind_name": REPORT_KIND_NAMES.get(r["template"], r["template"]),
-                     "articles": len(json.loads(r["article_ids_json"] or "[]"))} for r in rows]
+            out = []
+            for r in rows:
+                try:
+                    st = json.loads(r["stats_json"] or "{}")
+                except ValueError:
+                    st = {}
+                st = st if isinstance(st, dict) else {}
+                out.append({"id": r["id"], "created_at": r["created_at"], "title": r["title"], "template": r["template"],
+                            "kind_name": str(st.get("template_name") or "") or REPORT_KIND_NAMES.get(r["template"], r["template"]),
+                            "articles": len(json.loads(r["article_ids_json"] or "[]")),
+                            "ver": _int_or(st.get("ver"), 1), "edited_at": st.get("edited_at") or 0})
+            return out
         finally:
             conn.close()
 
 
-def get_report(rid: str) -> dict | None:
+def get_report(rid: str, ver: int | None = None) -> dict | None:
+    """保存済みレポート1件。ver を指定すると、その版の題名・本文・出典に差し替えて返す（"viewing_ver" つき。無い版は None）。"""
     with _archive_lock:
         _archive_init_locked()
         conn = _db()
         try:
             r = conn.execute("SELECT * FROM reports WHERE id = ?", (rid,)).fetchone()
-            return _row_to_report(r) if r else None
+            if not r:
+                return None
+            rep = _row_to_report(r)
+            if ver is not None and ver != _report_ver(rep):
+                v = conn.execute("SELECT * FROM report_versions WHERE report_id = ? AND ver = ?", (rid, ver)).fetchone()
+                if not v:
+                    return None
+                rep.update({"title": v["title"], "markdown": _normalize_headings(v["markdown"], _all_template_sections()),
+                            "sources": json.loads(v["sources_json"] or "[]"),
+                            "article_ids": json.loads(v["article_ids_json"] or "[]"), "viewing_ver": ver})
+            return rep
         finally:
             conn.close()
 
@@ -5010,6 +5095,7 @@ def delete_report(rid: str) -> bool:
         conn = _db()
         try:
             cur = conn.execute("DELETE FROM reports WHERE id = ?", (rid,))
+            conn.execute("DELETE FROM report_versions WHERE report_id = ?", (rid,))   # 版も一緒に消す
             conn.commit()
             return cur.rowcount > 0
         finally:
@@ -5192,7 +5278,8 @@ def _llm_retry(cfg: dict, system: str, prompt: str, max_tokens: int | None, upd=
 def _build_report(cfg: dict, question: str, template: str, ids: list, filters: dict, fulltext: bool = False,
                   groups: list[dict] | None = None, progress=None, title: str | None = None,
                   docs=None, doc_k: int = 0, reuse: bool = False, *, extra_stats: dict | None = None,
-                  pin_docs: list[str] | None = None, preface: str = "", extra_note: str = "") -> dict:
+                  pin_docs: list[str] | None = None, preface: str = "", extra_note: str = "",
+                  custom: dict | None = None, style: dict | None = None) -> dict:
     """レポートを生成して dict で返す（保存はしない）。
     (本文一括取得) → (外部資料から関連抜粋を検索) → 部分要約(map) → 文脈長に収まるまで多段統合 → 最終統合(reduce)。
     - 失敗したチャンクは再試行→半分に分割して再試行→それでも駄目なら記録して先へ進む（ジョブ全体は止めない）
@@ -5204,7 +5291,11 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
     - pin_docs: 資料 id の配列。その資料の抜粋（各 6 件まで・資料内の順）を検索結果より先に必ず出典に入れる（訪問メモ）。
       番号は記事の後（他の資料の抜粋と同じ [N+1] 以降）
     - extra_stats: stats に足す項目（既存の項目は上書きしない）。extra_note: 指示文の注記に足す文（Python で数えた集計など）
-    - preface: 本文の先頭に置く Markdown（出典番号の確認・見出しの整えの後に置く。出典番号を含めないこと）"""
+    - preface: 本文の先頭に置く Markdown（出典番号の確認・見出しの整えの後に置く。出典番号を含めないこと）
+    Phase 10（start_report_job が検証して渡す）:
+    - custom: 自分のテンプレート {"id", "name", "sections"}。あれば template の代わりにその見出しで書く（template は "custom" で保存）
+    - style: 読み手・長さ・追加の指示 {"audience", "length", "instructions"}。最終段（文章にする段）の指示にだけ添える
+      （部分要約は事実の抽出なので変えない。途中結果を読み手を変えた作り直しでも再利用できる）"""
     def upd(**kw):
         if progress:
             progress(**kw)
@@ -5412,8 +5503,15 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
         truncated = True
         return text[:max(200, int(len(text) * cap / n) - 40)] + "\n（以降のメモは文脈長の都合で省略）"
 
-    notes_text = fit(notes_text, int(reduce_cap))
-    tname, sections = REPORT_TEMPLATES.get(template) or REPORT_TEMPLATES["overview"]
+    style = _clean_style(style)
+    style_note = _style_note(style)
+    sn = _est_tokens(style_note) if (local and style_note) else 0   # 最終段の指示に足す分をメモの予算から引く
+    notes_text = fit(notes_text, max(500, int(reduce_cap) - sn))
+    if custom:
+        tname, sections = str(custom["name"]), list(custom["sections"])
+    else:
+        tname, sections = REPORT_TEMPLATES.get(template) or REPORT_TEMPLATES["overview"]
+    note_final = note + style_note   # 最終段だけに添える（読み手・長さ・追加の指示）
     sections_failed: list[str] = []
     fallback = False
     continued = [0]
@@ -5433,7 +5531,7 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
             mode, reason = "sectioned", f"1回で書くと約{int(est)}秒かかる見込みのため（上限 {int(limit)}秒）"
     if mode == "single":
         upd(sub="統合レポートを作成中", mtotal=0, mdone=0, gen="")
-        prompt = _reduce_prompt(question, tname, sections, notes_text, len(arts), filters, note, len(passages))
+        prompt = _reduce_prompt(question, tname, sections, notes_text, len(arts), filters, note_final, len(passages))
         o = opts_for(prompt, OUT_FULL)
         # 1回で書く依頼は再試行しない（失敗・時間切れなら、同じ時間をかけ直すより見出しごとに分けて書く）
         body, err = _llm_retry(cfg, system, prompt, REPORT_MAX_TOKENS, upd, "統合レポートを", opts=o, cache=True, stats=cst,
@@ -5445,12 +5543,12 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
             mode, reason, body = "sectioned", "1回で書き切れなかったため", ""
     if mode == "sectioned":   # 見出しごとに書く（1回の回答を短くして、はみ出し・タイムアウトを防ぐ）
         if local:   # 1回で書く予定だった量のメモは、見出しごとの入力には大きすぎることがある
-            notes_text = fit(notes_text, max(500, B["ctx"] - TOK_OVERHEAD - OUT_SECTION - int(B.get("think") or 0) - xn))
+            notes_text = fit(notes_text, max(500, B["ctx"] - TOK_OVERHEAD - OUT_SECTION - int(B.get("think") or 0) - xn - sn))
         parts = []
         for si, sec in enumerate(sections, 1):
             head = _sec_title(sec)   # 本文の見出しは見出し部分だけ（書き方の補足は指示にだけ使う）
             upd(sub=f"統合レポートを作成中（見出し {si}/{len(sections)}: {head[:20]}）", mtotal=len(sections), mdone=si - 1, gen="")
-            prompt = _section_prompt(question, tname, sections, si - 1, notes_text, len(arts), filters, note, len(passages))
+            prompt = _section_prompt(question, tname, sections, si - 1, notes_text, len(arts), filters, note_final, len(passages))
             txt, err = write_long(prompt, OUT_SECTION, "統合レポートを")
             if txt:
                 txt = _section_body(txt, sec, sections)
@@ -5488,10 +5586,14 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
              "errors": [f["error"] for f in failed[:3]]}
     for k, v in (extra_stats or {}).items():   # 呼び出し側の項目（取引先・別表記など）。既存の項目は上書きしない
         stats.setdefault(str(k), v)
+    if custom:   # 自分のテンプレート: 名前と見出し（書き方の補足つき）を控える（後から見出しごとに書き直すときの指示に使う）
+        stats.update({"template_name": tname, "template_id": str(custom.get("id") or ""), "sections": sections})
+    if any(style.values()):
+        stats["style"] = style
     return {
         "id": secrets.token_hex(8), "created_at": time.time(),
         "title": (title or "").strip()[:80] or _report_title(question, filters, tname),
-        "question": question, "template": template if template in REPORT_TEMPLATES else "overview",
+        "question": question, "template": "custom" if custom else (template if template in REPORT_TEMPLATES else "overview"),
         "filters": filters, "article_ids": [a["id"] for a in arts],
         "markdown": body.strip(),
         "sources": sources,
@@ -5504,7 +5606,7 @@ def _run_report(job_id: str, question: str, template: str, ids: list, filters: d
                 fulltext: bool = False, theme_id: str | None = None, title: str | None = None,
                 groups: list[dict] | None = None, docs=None, doc_k: int = 0, reuse: bool = False, *,
                 extra_stats: dict | None = None, then_export: dict | None = None, pin_docs: list[str] | None = None,
-                preface: str = "", extra_note: str = "") -> None:
+                preface: str = "", extra_note: str = "", custom: dict | None = None, style: dict | None = None) -> None:
     """ワーカースレッド: _build_report → 保存（レポート id = ジョブ id）。進捗は _jobs に書く。
     reuse=True（「同じ条件で再実行」）なら、前回までに完了した段の結果を再利用する。
     then_export（{"kind": "docx"} など）があれば、保存の後に書き出しジョブを始め、その id（export_job）か開始できなかった
@@ -5517,7 +5619,8 @@ def _run_report(job_id: str, question: str, template: str, ids: list, filters: d
         if cfg["provider"] != "local" and not cfg["api_key"]:
             raise RuntimeError("生成AI APIが未設定です")
         rep = _build_report(cfg, question, template, ids, filters, fulltext, groups, upd, title, docs, doc_k, reuse,
-                            extra_stats=extra_stats, pin_docs=pin_docs, preface=preface, extra_note=extra_note)
+                            extra_stats=extra_stats, pin_docs=pin_docs, preface=preface, extra_note=extra_note,
+                            custom=custom, style=style)
         rep["id"] = job_id
         _save_report(rep)
         if theme_id:
@@ -5584,18 +5687,36 @@ def start_report_job(body: dict) -> dict:
     filters = body.get("filters") if isinstance(body.get("filters"), dict) else {}
     question = (str(body.get("question") or "")).strip()[:300] or _default_question(filters)
     template = _pick(body.get("template"), REPORT_TEMPLATES, "compare" if groups else "overview")
+    custom = None   # 自分のテンプレート（"custom:<id>"）。無い id は断る（黙って既定の形式で作らない）
+    tv = body.get("template")
+    if isinstance(tv, str) and tv.startswith("custom:"):
+        custom = get_template(tv[len("custom:"):])
+        if not custom:
+            return {"ok": False, "error": "テンプレートが見つかりません（削除された可能性があります）。形式を選び直してください"}
+    elif tv == "free":   # 自由レポート: その場で決めた構成（見出し）で作る。保存したテンプレートと同じ検証をする
+        fr = body.get("free") if isinstance(body.get("free"), dict) else {}
+        secs, err = _clean_sections(fr.get("sections"))
+        if err:
+            return {"ok": False, "error": "自由レポートの構成: " + err}
+        name = (_one_line(fr.get("name"), TEMPLATE_NAME_MAX) if isinstance(fr.get("name"), str) else "") or "自由レポート"
+        custom = {"id": "", "name": name, "sections": secs}
+    # 読み手・長さ・追加の指示: 本文に項目があればそれ、無ければテンプレートの既定。request は自由レポートの依頼文
+    base = custom or {}
+    style = _clean_style({**{k: (body[k] if k in body else base.get(k)) for k in ("audience", "length", "instructions")},
+                          "request": body.get("request")})
     fulltext = bool(body.get("fulltext"))
     theme_id = body.get("theme_id") if isinstance(body.get("theme_id"), str) and _ID_RE.fullmatch(body["theme_id"]) else None
     title = str(body.get("title") or "")[:80]
     reuse = body.get("reuse") is True   # 「同じ条件で再実行」: 完了した段を再利用（通常の生成は毎回作り直す）
     return _start_report(question, template, ids, filters, fulltext=fulltext, theme_id=theme_id, title=title,
-                         groups=groups or None, docs=docs, doc_k=doc_k, reuse=reuse)
+                         groups=groups or None, docs=docs, doc_k=doc_k, reuse=reuse, custom=custom, style=style)
 
 
 def _start_report(question: str, template: str, ids: list, filters: dict, *, fulltext: bool = False,
                   theme_id: str | None = None, title: str = "", groups: list[dict] | None = None, docs=None,
                   doc_k: int = 0, reuse: bool = False, extra_stats: dict | None = None, then_export: dict | None = None,
-                  pin_docs: list[str] | None = None, preface: str = "", extra_note: str = "") -> dict:
+                  pin_docs: list[str] | None = None, preface: str = "", extra_note: str = "",
+                  custom: dict | None = None, style: dict | None = None) -> dict:
     """レポート生成ジョブを登録してワーカースレッドで始める（検証済みの値で呼ぶ内部用）。
     POST /api/research/report（start_report_job）は HTTP の本文を検証してここを呼ぶ。extra_stats・then_export・
     pin_docs・preface・extra_note は内部用で、HTTP の本文からは指定できない（商談前ブリーフ・変化ブリーフが使う）。"""
@@ -5606,7 +5727,7 @@ def _start_report(question: str, template: str, ids: list, filters: dict, *, ful
     threading.Thread(target=_run_report, args=(job_id, question, template, ids, filters, fulltext, theme_id, title, groups or None,
                                                docs, doc_k, reuse),
                      kwargs={"extra_stats": extra_stats, "then_export": then_export, "pin_docs": pin_docs,
-                             "preface": preface, "extra_note": extra_note},
+                             "preface": preface, "extra_note": extra_note, "custom": custom, "style": style},
                      daemon=True).start()
     return {"ok": True, "job_id": job_id, "articles": len(ids)}
 
@@ -5617,6 +5738,1133 @@ def report_job_status(job_id: str) -> dict:
         if not j:
             return {"ok": False, "error": "unknown job"}
         return {"ok": True, **j, "elapsed": round(time.time() - float(j.get("created") or time.time()), 1)}
+
+
+# ------------------------------------------------------------------ リサーチ: レポートの強化（Phase 10）
+# R3 自分のテンプレート（見出しと書き方）・読み手と長さ／R1 作った後に直す（見出し単位の書き直し・手での編集・版）／
+# R2 根拠の確認（出典 [n] の根拠の文・数値や日付が出典の記事にあるか。生成AIは使わない）
+
+REPORT_AUDIENCES = {   # 読み手: (表示名, 最終段の指示に添える文)
+    "": ("指定なし", ""),
+    "boss": ("上長・役員向け", "読み手は上長・役員。結論と事業への影響を先に書き、専門用語は避けるか一言で補う"),
+    "customer": ("顧客向け", "読み手は社外の顧客。丁寧な言い回しで書き、社内の事情や憶測は書かない"),
+    "engineer": ("技術者向け", "読み手は技術者。数値・仕様・方式などの具体的な事実を優先し、省かない"),
+}
+REPORT_LENGTHS = {     # 長さ: (表示名, 最終段の指示に添える文)
+    "": ("標準", ""),
+    "short": ("短め", "全体を短めに書く（各見出しは示した分量の下限か、それより少なく）"),
+    "long": ("詳しめ", "全体を詳しめに書く（各見出しは示した分量の上限まで。記事にある数値・固有名詞を省かない）"),
+}
+STYLE_INST_MAX = 300           # 追加の指示（字）
+FREE_REQUEST_MAX = 500         # 自由レポートの依頼文（字）
+TEMPLATE_DRAFT_WALL_S = 180    # 生成AIに構成（見出し）を作らせる1回の時間の上限（秒。画面が応答を待つため）
+TEMPLATE_MAX = 50              # 保存できる自分のテンプレートの数
+TEMPLATE_NAME_MAX = 40
+TEMPLATE_SECTIONS_MAX = 12     # 1テンプレートの見出しの数
+TEMPLATE_SECTION_MAX = 160     # 見出し1行（見出し＋（書き方））の長さ
+TEMPLATE_HEAD_MAX = 40         # 見出し部分の長さ
+REPORT_VERSIONS_MAX = 20       # 1レポートで残す版の数（古いものから消す）
+REPORT_EDIT_MAX = 60000        # 手で編集した本文の長さの上限（字。POST の本文の上限 MAX_BODY に日本語でも収まる長さ）
+REVISE_ADD_MAX = 30            # 書き直しで足せる記事の数
+REVISE_INST_MAX = 300
+REVISE_MODES = {               # 見出し単位の書き直し: (表示名, 指示に入れるやり方, 版の控えに残す言い方)
+    "rewrite": ("書き直す", "内容と出典番号を保ったまま、読みやすく書き直す", "を書き直し"),
+    "shorter": ("短く", "要点を残して、いまのおよそ半分の長さにまとめる（残した文の出典番号は残す）", "を短く"),
+    "longer": ("詳しく", "下の記事にある事実・数値・固有名詞を足して、いまより詳しく書く", "を詳しく"),
+    "custom": ("指示どおりに", "", "を指示で書き直し"),
+}
+_EDIT_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f  ]")   # 本文に入れない制御文字（改行・タブは残す）
+_revising: set[str] = set()    # 書き直し中のレポート id（同じレポートを同時に書き直さない。_jobs_lock で守る）
+
+
+class ReportConflict(Exception):
+    """レポートが、画面が読み込んだ版より新しくなっている（別のタブ・別の操作で更新された）。"""
+
+
+def _int_or(v, default: int) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+# ---- R3: 読み手・長さ・自分のテンプレート
+
+def _clean_style(style) -> dict:
+    """読み手・長さ・追加の指示・自由レポートの依頼文を、決まった選択肢と長さに整える（知らない値は「指定なし」）。"""
+    st = style if isinstance(style, dict) else {}
+    inst, req = st.get("instructions"), st.get("request")
+    return {"audience": _pick(st.get("audience"), REPORT_AUDIENCES, ""),
+            "length": _pick(st.get("length"), REPORT_LENGTHS, ""),
+            "instructions": _one_line(inst, STYLE_INST_MAX) if isinstance(inst, str) else "",
+            "request": _one_line(req, FREE_REQUEST_MAX) if isinstance(req, str) else ""}
+
+
+def _style_note(style) -> str:
+    """最終段（文章にする段）の指示に添える「書き方の指定」。指定が無ければ空（従来と同じ指示文になる）。"""
+    st = _clean_style(style)
+    parts = [x for x in (REPORT_AUDIENCES[st["audience"]][1], REPORT_LENGTHS[st["length"]][1]) if x]
+    if st["request"]:
+        parts.append("利用者の依頼（こういうレポートにしたい）: " + st["request"])
+    if st["instructions"]:
+        parts.append("利用者からの追加の指示: " + st["instructions"])
+    if not parts:
+        return ""
+    return "【書き方の指定】" + "。".join(parts) + "（出典番号の付け方と「記事に無いことは書かない」は変えない）\n"
+
+
+def _clean_sections(v) -> tuple[list[str], str]:
+    """テンプレートの見出し（配列、または1行に1つの文字列）を整える。戻り値 (見出しの一覧, エラー文)。
+    1行は「見出し（書き方）」。行頭の # ・箇条書きの記号・番号と、出典番号の形（[3]）は除く。行末が ) で終わる半角の括弧は
+    全角にそろえる（書き方の補足として扱う）。見出し部分が似ていて区別できない組み合わせは断る（見出しごとに分けて
+    書くとき、どの見出しの本文かを見出し部分で見分けるため）。"""
+    if isinstance(v, str):
+        lines = v.split("\n")
+    elif isinstance(v, list):
+        lines = [x for x in v if isinstance(x, str)]
+    else:
+        return [], "見出しを1行に1つずつ入力してください"
+    out: list[str] = []
+    keys: list[tuple[str, str]] = []
+    for ln in lines[:200]:
+        t = _one_line(ln, TEMPLATE_SECTION_MAX * 2)
+        t = re.sub(r"^(?:#{1,6}\s*|[-*]\s+|・\s*)", "", t)
+        t = _HEAD_NUM_RE.sub("", t)
+        t = _CITE_RE.sub("", t).strip()
+        if t.endswith(")") and "(" in t and "（" not in t:
+            i = t.find("(")
+            t = t[:i].rstrip() + "（" + t[i + 1:-1] + "）"
+        head = _sec_title(t)
+        if not t:
+            continue
+        if not head or not _head_norm(head):
+            return [], f"「{t[:20]}」は見出しがありません（「見出し（書き方）」の形で書きます）"
+        if len(head) > TEMPLATE_HEAD_MAX:
+            return [], f"見出し「{head[:20]}…」が長すぎます（{TEMPLATE_HEAD_MAX}字まで。書き方は（ ）の中に書きます）"
+        if len(t) > TEMPLATE_SECTION_MAX:
+            return [], f"「{head[:20]}」の行が長すぎます（書き方を含めて{TEMPLATE_SECTION_MAX}字まで）"
+        k = _head_norm(head)
+        for k2, h2 in keys:
+            if k == k2:
+                return [], f"見出し「{head[:20]}」が重なっています"
+            if _head_is(head, k2) or _head_is(h2, k):
+                return [], f"見出し「{h2[:20]}」と「{head[:20]}」が似ていて区別できません（どちらかを変えてください）"
+        keys.append((k, head))
+        out.append(t)
+    if not out:
+        return [], "見出しを1つ以上入力してください"
+    if len(out) > TEMPLATE_SECTIONS_MAX:
+        return [], f"見出しは{TEMPLATE_SECTIONS_MAX}個までです"
+    return out, ""
+
+
+def _tpl_row(r) -> dict:
+    try:
+        secs = json.loads(r["sections_json"] or "[]")
+    except ValueError:
+        secs = []
+    secs = [s for s in secs if isinstance(s, str)] if isinstance(secs, list) else []
+    st = _clean_style({"audience": r["audience"], "length": r["length"], "instructions": r["instructions"]})
+    return {"id": r["id"], "name": r["name"] or "", "sections": secs,
+            "audience": st["audience"], "length": st["length"], "instructions": st["instructions"],
+            "created_at": r["created_at"], "updated_at": r["updated_at"]}
+
+
+def list_templates() -> list[dict]:
+    with _archive_lock:
+        _archive_init_locked()
+        conn = _db()
+        try:
+            return [_tpl_row(r) for r in conn.execute("SELECT * FROM report_templates ORDER BY created_at, id")]
+        finally:
+            conn.close()
+
+
+def get_template(tid) -> dict | None:
+    """自分のテンプレート1件（見出しが1つも無い壊れた行は None）。"""
+    if not (isinstance(tid, str) and _ID_RE.fullmatch(tid)):
+        return None
+    with _archive_lock:
+        _archive_init_locked()
+        conn = _db()
+        try:
+            r = conn.execute("SELECT * FROM report_templates WHERE id = ?", (tid,)).fetchone()
+        finally:
+            conn.close()
+    t = _tpl_row(r) if r else None
+    return t if t and t["sections"] else None
+
+
+def templates_payload() -> dict:
+    """テンプレートの一覧（標準の形式と自分のテンプレート）と、読み手・長さの選択肢。"""
+    return {"ok": True,
+            "builtin": [{"key": k, "name": v[0], "sections": list(v[1])} for k, v in REPORT_TEMPLATES.items()],
+            "templates": list_templates(),
+            "audiences": [{"key": k, "name": v[0]} for k, v in REPORT_AUDIENCES.items()],
+            "lengths": [{"key": k, "name": v[0]} for k, v in REPORT_LENGTHS.items()],
+            "limits": {"templates": TEMPLATE_MAX, "sections": TEMPLATE_SECTIONS_MAX, "name": TEMPLATE_NAME_MAX,
+                       "instructions": STYLE_INST_MAX, "request": FREE_REQUEST_MAX}}
+
+
+def save_template(body: dict) -> dict:
+    """自分のテンプレートを保存する（id があれば上書き）。名前は標準の形式・ほかのテンプレートと重ならないこと。"""
+    name = _one_line(body.get("name"), TEMPLATE_NAME_MAX * 2) if isinstance(body.get("name"), str) else ""
+    if not name:
+        return {"ok": False, "error": "テンプレートの名前を入力してください"}
+    if len(name) > TEMPLATE_NAME_MAX:
+        return {"ok": False, "error": f"名前は{TEMPLATE_NAME_MAX}字までです"}
+    secs, err = _clean_sections(body.get("sections"))
+    if err:
+        return {"ok": False, "error": err}
+    st = _clean_style(body)
+    tid = body.get("id")
+    if tid is not None and not (isinstance(tid, str) and _ID_RE.fullmatch(tid)):
+        return {"ok": False, "error": "テンプレートが見つかりません"}
+    if _norm(name) in {_norm(n) for n in REPORT_KIND_NAMES.values()}:
+        return {"ok": False, "error": f"「{name}」は標準の形式の名前です。別の名前にしてください"}
+    now = time.time()
+    with _archive_lock:
+        _archive_init_locked()
+        conn = _db()
+        try:
+            rows = conn.execute("SELECT id, name, created_at FROM report_templates").fetchall()
+            mine = next((r for r in rows if r["id"] == tid), None) if tid else None
+            if tid and not mine:
+                return {"ok": False, "error": "テンプレートが見つかりません（削除された可能性があります）"}
+            if any(_norm(r["name"]) == _norm(name) and r["id"] != tid for r in rows):
+                return {"ok": False, "error": f"「{name}」という名前のテンプレートが既にあります"}
+            if not tid and len(rows) >= TEMPLATE_MAX:
+                return {"ok": False, "error": f"テンプレートは{TEMPLATE_MAX}個までです。使わないものを削除してください"}
+            tid = tid or secrets.token_hex(8)
+            conn.execute("INSERT OR REPLACE INTO report_templates VALUES (?,?,?,?,?,?,?,?)",
+                         (tid, name, json.dumps(secs, ensure_ascii=False), st["audience"], st["length"], st["instructions"],
+                          mine["created_at"] if mine else now, now))
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": True, "template": get_template(tid)}
+
+
+def delete_template(tid) -> bool:
+    if not (isinstance(tid, str) and _ID_RE.fullmatch(tid)):
+        return False
+    with _archive_lock:
+        _archive_init_locked()
+        conn = _db()
+        try:
+            cur = conn.execute("DELETE FROM report_templates WHERE id = ?", (tid,))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+def draft_template(body: dict) -> tuple[dict, int]:
+    """自由レポート: 依頼文（こういうレポートにしたい）から、生成AIに構成（名前と見出し）を作らせる。戻り値 (応答, HTTP の状態)。
+    見出しは保存するテンプレートと同じ規則で整え、使えないもの（長すぎる・ほかと似ている）は1つずつ落とす。
+    作るのは構成だけで、画面で確かめて直してからレポートを作る（ここでは何も保存しない）。"""
+    req = _one_line(body.get("request"), FREE_REQUEST_MAX) if isinstance(body.get("request"), str) else ""
+    if len(req) < 4:
+        return {"ok": False, "error": "どんなレポートにしたいかを書いてください"}, 400
+    cfg = ai_config()
+    if cfg["provider"] != "local" and not cfg["api_key"]:
+        return {"ok": False, "need_setup": True,
+                "error": "生成AIが未設定です。見出しを自分で書けば、そのまま作れます（1行に1つ）"}, 400
+    raw_ids = body.get("ids") if isinstance(body.get("ids"), list) else []
+    ids = [i for i in raw_ids if isinstance(i, str) and _ID_RE.fullmatch(i)][:200]
+    titles = [_one_line(a.get("title"), 60) for a in _report_fetch(ids)[:12]] if ids else []
+    local = cfg["provider"] == "local"
+    c2 = dict(cfg)
+    c2["timeout_s"] = min(float(cfg.get("timeout_s") or AI_TIMEOUT_LOCAL), float(TEMPLATE_DRAFT_WALL_S))
+    prompt = (f"【依頼】{req}\n"
+              + ("【材料になる記事の見出し（一部）】\n" + "\n".join("- " + t for t in titles if t) + "\n" if titles else "")
+              + "【指示】この依頼に合うレポートの構成を考え、次の JSON オブジェクトだけを出力してください: "
+              '{"name": "レポートの種類の名前（20字以内）", "sections": ["見出し（書き方）", "見出し（書き方）"]}\n'
+              "- sections は 3〜7 個。各要素は「見出し（書き方）」の形にする。見出しは20字以内、書き方には分量や形"
+              "（「3〜5項目。各1〜2文」「会社ごとに小見出し」「日付順の箇条書き」など）を書く\n"
+              "- 依頼にある観点・順番・分量を優先し、依頼に無い観点を足しすぎない\n"
+              "- 見出し同士は内容が重ならないようにし、似た言葉で始めない\n"
+              "- ニュース記事からは書けない内容（社内の数字・断定的な予測など）を求める見出しは作らない")
+    opts = {**_quick_opts(cfg), "ans_cap": 1500, "wall_s": TEMPLATE_DRAFT_WALL_S}
+    txt, err = _llm_retry(c2, _json_system(local), prompt, 600, opts=opts, tries=1)
+    if err:
+        return {"ok": False, "error": f"構成を作れませんでした（{err[:120]}）。見出しを自分で書けば、そのまま作れます"}, 502
+    obj = _parse_json_object(txt)
+    raw = obj.get("sections") if isinstance(obj.get("sections"), list) else []
+    secs: list[str] = []
+    for s in raw[:TEMPLATE_SECTIONS_MAX + 6]:
+        if isinstance(s, str) and len(secs) < TEMPLATE_SECTIONS_MAX:
+            trial, e2 = _clean_sections(secs + [s])
+            if not e2:
+                secs = trial
+    if len(secs) < 2:
+        return {"ok": False, "error": "構成を作れませんでした（生成AIの応答を読み取れません）。もう一度試すか、見出しを自分で書いてください"}, 502
+    name = (_one_line(obj.get("name"), TEMPLATE_NAME_MAX) if isinstance(obj.get("name"), str) else "") or "自由レポート"
+    return {"ok": True, "name": name, "sections": secs, "request": req}, 200
+
+
+# ---- R1: 見出しで分ける・版
+
+def _split_sections(md: str) -> tuple[str, list[dict]]:
+    """本文を「## 見出し」の行で分ける。戻り値 (最初の見出しより前の部分, [{"head": 見出し, "body": 本文}])。
+    画面（index.html の mdLite）も同じ規則で見出しを数える（番号がずれると別の見出しを書き直してしまう）。"""
+    pre: list[str] = []
+    secs: list[dict] = []
+    cur: dict | None = None
+    for ln in (md or "").split("\n"):
+        m = _H2_RE.match(ln)
+        if m and m.group(1).strip():
+            cur = {"head": m.group(1).strip(), "line": ln.rstrip(), "lines": []}
+            secs.append(cur)
+        elif cur is None:
+            pre.append(ln)
+        else:
+            cur["lines"].append(ln)
+    return "\n".join(pre).strip(), [{"head": s["head"], "line": s["line"], "body": "\n".join(s["lines"]).strip()} for s in secs]
+
+
+def _join_sections(pre: str, secs: list[dict]) -> str:
+    """_split_sections の逆。見出しの行は元の書き方のまま戻す（ほかの見出しを書き直したときに、見出しの字面を変えない）。"""
+    parts = ([pre.strip()] if pre.strip() else []) + [f"{s.get('line') or '## ' + s['head']}\n{s['body']}".rstrip() for s in secs]
+    return "\n\n".join(parts).strip()
+
+
+def _report_ver(rep: dict) -> int:
+    """レポートの今の版（直したことが無ければ 1）。"""
+    return max(1, _int_or((rep.get("stats") or {}).get("ver"), 1))
+
+
+def _report_tname(rep: dict) -> str:
+    st = rep.get("stats") or {}
+    return str(st.get("template_name") or "") or REPORT_KIND_NAMES.get(rep.get("template"), "レポート")
+
+
+def _report_sections(rep: dict) -> list[str]:
+    """このレポートのテンプレートの見出し（書き方の補足つき）。自分のテンプレートは作成時の控え、Q&A などは空。"""
+    st = rep.get("stats") or {}
+    if rep.get("template") == "custom" and isinstance(st.get("sections"), list):
+        return [s for s in st["sections"] if isinstance(s, str)]
+    return list((REPORT_TEMPLATES.get(rep.get("template")) or ("", []))[1])
+
+
+def _version_insert(conn, rep: dict, ver: int, saved_at: float, note: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO report_versions VALUES (?,?,?,?,?,?,?,?)",
+                 (rep["id"], ver, saved_at, note[:120], rep["title"], rep["markdown"],
+                  json.dumps(rep["sources"], ensure_ascii=False), json.dumps(rep["article_ids"], ensure_ascii=False)))
+
+
+def _report_update(rid: str, base_ver: int | None, note: str, mutate) -> dict | None:
+    """レポートを直して新しい版として保存する。mutate(rep) が title・markdown・sources・article_ids を書き換える
+    （False を返すと何も保存しない）。base_ver（画面が読み込んだ版）が今の版と違えば ReportConflict。無いレポートは None。
+    直す前の版がまだ控えに無ければ先に控える（初めて直すときの「作成時」）。版は REPORT_VERSIONS_MAX 個まで。"""
+    with _archive_lock:
+        _archive_init_locked()
+        conn = _db()
+        try:
+            r = conn.execute("SELECT * FROM reports WHERE id = ?", (rid,)).fetchone()
+            if not r:
+                return None
+            rep = _row_to_report(r)
+            cur = _report_ver(rep)
+            if base_ver is not None and base_ver != cur:
+                raise ReportConflict(f"このレポートは別の操作で更新されています（いまは版 {cur}）。読み込み直してからやり直してください")
+            if not conn.execute("SELECT 1 FROM report_versions WHERE report_id = ? AND ver = ?", (rid, cur)).fetchone():
+                _version_insert(conn, rep, cur, rep["created_at"] if cur == 1 else time.time(), "作成時" if cur == 1 else "控え")
+            if mutate(rep) is False:
+                return rep   # 変更なし（控えも保存しない）
+            now = time.time()
+            rep["stats"] = {**rep["stats"], "ver": cur + 1, "edited_at": now, "last_edit": note[:120]}
+            conn.execute("UPDATE reports SET title = ?, markdown = ?, sources_json = ?, article_ids_json = ?, stats_json = ? WHERE id = ?",
+                         (rep["title"], rep["markdown"], json.dumps(rep["sources"], ensure_ascii=False),
+                          json.dumps(rep["article_ids"], ensure_ascii=False), json.dumps(rep["stats"], ensure_ascii=False), rid))
+            _version_insert(conn, rep, cur + 1, now, note)
+            conn.execute("DELETE FROM report_versions WHERE report_id = ? AND ver <= ?", (rid, cur + 1 - REPORT_VERSIONS_MAX))
+            conn.commit()
+            return rep
+        finally:
+            conn.close()
+
+
+def list_versions(rid: str) -> dict | None:
+    """レポートの版の一覧（新しい順）。直したことが無いレポートは今の内容だけ（版 1）。"""
+    with _archive_lock:
+        _archive_init_locked()
+        conn = _db()
+        try:
+            r = conn.execute("SELECT * FROM reports WHERE id = ?", (rid,)).fetchone()
+            if not r:
+                return None
+            rep = _row_to_report(r)
+            cur = _report_ver(rep)
+            rows = conn.execute("SELECT ver, saved_at, note, title, length(markdown) AS chars FROM report_versions "
+                                "WHERE report_id = ? ORDER BY ver DESC", (rid,)).fetchall()
+        finally:
+            conn.close()
+    vs = [{"ver": v["ver"], "saved_at": v["saved_at"], "note": v["note"] or "", "title": v["title"] or "",
+           "chars": v["chars"] or 0, "current": v["ver"] == cur} for v in rows]
+    if not any(v["current"] for v in vs):
+        vs.insert(0, {"ver": cur, "saved_at": rep["created_at"], "note": "作成時" if cur == 1 else "控え", "title": rep["title"],
+                      "chars": len(rep["markdown"]), "current": True})
+    return {"ok": True, "ver": cur, "versions": vs}
+
+
+def _body_ver(body: dict) -> tuple[int | None, bool]:
+    """本文の base_ver（画面が読み込んだ版）。戻り値 (版, 正しい形か)。無ければ (None, True) で版を確かめない。"""
+    v = body.get("base_ver")
+    if v is None:
+        return None, True
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        return None, False
+    return v, True
+
+
+def edit_report(body: dict) -> tuple[dict, int]:
+    """手で編集した本文（と題名）を新しい版として保存する。戻り値 (応答, HTTP の状態)。
+    出典番号 [n] は出典の件数の範囲だけ残す（範囲外は除いて件数を返す）。出典の一覧そのものは変えない。"""
+    rid = body.get("id")
+    md = body.get("markdown")
+    if not isinstance(rid, str) or not isinstance(md, str):
+        return {"ok": False, "error": "レポートと本文を指定してください"}, 400
+    base_ver, ok = _body_ver(body)
+    if not ok:
+        return {"ok": False, "error": "base_ver が不正です"}, 400
+    md = _SURROGATE_RE.sub("", _EDIT_CTRL_RE.sub("", md.replace("\r\n", "\n").replace("\r", "\n"))).strip()
+    if not md:
+        return {"ok": False, "error": "本文が空です（消したいときはレポートを削除してください）"}, 400
+    if len(md) > REPORT_EDIT_MAX:
+        return {"ok": False, "error": f"本文が長すぎます（{REPORT_EDIT_MAX:,}字まで）"}, 400
+    title = _one_line(body.get("title"), 80) if isinstance(body.get("title"), str) else ""
+    out = {"bad": 0, "changed": True}
+
+    def mutate(rep: dict):
+        new_md, out["bad"] = _strip_bad_cites(md, len(rep["sources"]))
+        new_md = new_md.strip()
+        if not new_md:
+            raise ValueError("本文が空です")
+        if new_md == rep["markdown"].strip() and (not title or title == rep["title"]):
+            out["changed"] = False
+            return False
+        rep["markdown"] = new_md
+        if title:
+            rep["title"] = title
+
+    try:
+        rep = _report_update(rid, base_ver, "手で編集", mutate)
+    except ReportConflict as e:
+        return {"ok": False, "error": str(e), "conflict": True}, 409
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}, 400
+    if rep is None:
+        return {"ok": False, "error": "unknown report"}, 404
+    return {"ok": True, "report": rep, "bad_cites": out["bad"], "changed": out["changed"]}, 200
+
+
+def restore_report(body: dict) -> tuple[dict, int]:
+    """前の版の内容（題名・本文・出典）に戻す。戻した結果も新しい版として残る（戻す前の版も一覧に残る）。"""
+    rid = body.get("id")
+    ver = body.get("ver")
+    if not isinstance(rid, str) or isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+        return {"ok": False, "error": "レポートと版を指定してください"}, 400
+    if ver > 999999:   # SQLite の整数に収まらない値で 500 にしない
+        return {"ok": False, "error": f"版 {str(ver)[:12]} は残っていません"}, 404
+    base_ver, ok = _body_ver(body)
+    if not ok:
+        return {"ok": False, "error": "base_ver が不正です"}, 400
+    old = get_report(rid, ver)
+    if old is None:
+        return ({"ok": False, "error": "unknown report"}, 404) if get_report(rid) is None else \
+            ({"ok": False, "error": f"版 {ver} は残っていません"}, 404)
+    if "viewing_ver" not in old:
+        return {"ok": False, "error": f"版 {ver} はいまの内容です"}, 400
+
+    def mutate(rep: dict):
+        rep.update({"title": old["title"], "markdown": old["markdown"], "sources": old["sources"], "article_ids": old["article_ids"]})
+
+    try:
+        rep = _report_update(rid, base_ver, f"版 {ver} に戻す", mutate)
+    except ReportConflict as e:
+        return {"ok": False, "error": str(e), "conflict": True}, 409
+    if rep is None:
+        return {"ok": False, "error": "unknown report"}, 404
+    return {"ok": True, "report": rep}, 200
+
+
+# ---- R1: 見出し単位の書き直し（生成AI）・R2 と共用する出典の本文
+
+def _source_texts(sources: list[dict]) -> dict[int, dict]:
+    """出典番号 → その出典の中身（過去ログの記事・取得済みの本文・外部資料の抜粋）。
+    kind: "article" / "doc" / "missing"（保存の設定で消えた記事・削除した資料。中身は確かめられない）。"""
+    srcs = [s for s in sources if isinstance(s, dict) and isinstance(s.get("n"), int) and not isinstance(s.get("n"), bool)]
+    art_ids = [str(s.get("id")) for s in srcs if s.get("id") and not str(s.get("id")).startswith("doc:")]
+    by_id: dict[str, dict] = {}
+    for i in range(0, len(art_ids), REPORT_MAX_ARTICLES):
+        by_id.update({a["id"]: a for a in _report_fetch(art_ids[i:i + REPORT_MAX_ARTICLES])})
+    pages = pages_cached(list(by_id))
+    chunk_ids = []
+    for s in srcs:
+        sid = str(s.get("id") or "")
+        if sid.startswith("doc:") and sid[4:].isdigit():
+            chunk_ids.append(int(sid[4:]))
+    chunks: dict[int, dict] = {}
+    if chunk_ids:
+        with _archive_lock:
+            _archive_init_locked()
+            conn = _db()
+            try:
+                for i in range(0, len(chunk_ids), 400):
+                    part = chunk_ids[i:i + 400]
+                    for r in conn.execute("SELECT c.id, c.heading, c.text, d.name FROM doc_chunks c JOIN docs d ON d.id = c.doc_id "
+                                          "WHERE c.id IN (%s)" % ",".join("?" * len(part)), part):
+                        chunks[r["id"]] = dict(r)
+            finally:
+                conn.close()
+    out: dict[int, dict] = {}
+    for s in srcs:
+        sid = str(s.get("id") or "")
+        base = {"n": s["n"], "title": str(s.get("title") or ""), "source": str(s.get("source") or ""),
+                "published": str(s.get("published") or "")[:10], "link": str(s.get("link") or "")}
+        if sid.startswith("doc:"):
+            c = chunks.get(int(sid[4:])) if sid[4:].isdigit() else None
+            out[s["n"]] = {**base, "kind": "doc" if c else "missing", "summary": "", "text": (c or {}).get("text") or ""}
+        else:
+            a = by_id.get(sid)
+            pg = pages.get(sid) or {}
+            out[s["n"]] = ({**base, "kind": "article", "a": a, "title": str(a.get("title") or base["title"]),
+                            "summary": str(a.get("summary") or ""), "text": str(pg.get("text") or "")}
+                           if a else {**base, "kind": "missing", "summary": "", "text": ""})
+    return out
+
+
+def _keep_cites(text: str, allowed: set[int]) -> tuple[str, int]:
+    """allowed に無い出典番号 [k] を取り除く。戻り値 (text, 除いた数)。"""
+    bad = 0
+
+    def _sub(m):
+        nonlocal bad
+        if int(m.group(1)) in allowed:
+            return m.group(0)
+        bad += 1
+        return ""
+    return _CITE_RE.sub(_sub, text), bad
+
+
+def _revise_prompt(question: str, tname: str, head: str, hint: str, current: str, lines_text: str, mode: str,
+                   instructions: str, style_note: str, new_ns: list[int], others: list[str]) -> str:
+    """見出し1つ分を書き直す指示。記事の行はレポートの出典番号のまま示す（番号を振り直さない）。"""
+    rules = []
+    if REVISE_MODES[mode][1]:
+        rules.append("- やり方: " + REVISE_MODES[mode][1])
+    if instructions:
+        rules.append("- 利用者の指示: " + instructions)
+    if new_ns:
+        rng = f"[{new_ns[0]}]" if len(new_ns) == 1 else f"[{new_ns[0]}]〜[{new_ns[-1]}]"
+        rules.append(f"- 新しく追加した記事 {rng} の内容を、この見出しに関係する範囲で反映する（関係が無ければ使わない）")
+    if hint:
+        rules.append("- この見出しの書き方: " + hint)
+    oth = " ／ ".join(o[:30] for o in others[:12])
+    return (f"【問い】{question}\n" + style_note
+            + f"【いまの本文（「{tname}」の見出し「{head}」）】\n{current or '（本文なし）'}\n\n"
+            + (f"【記事（[番号] 日付 媒体｜見出し／要約）】\n{lines_text}\n\n" if lines_text else "")
+            + f"【指示】見出し「{head}」の本文だけを Markdown で書き直してください。\n"
+            + "".join(r + "\n" for r in rules)
+            + "- 見出し行（## …）は書かない（小見出しが要るときは ### を使う）。"
+            + (f"他の見出し（{oth}）の内容は書かない\n" if oth else "\n")
+            + "- 各文・各箇条書きの末尾に根拠の出典番号 [n] を付ける（上の記事の番号か、いまの本文にある番号だけを使う）\n"
+            "- 記事にもいまの本文にも無い事実を加えない。日付は YYYY-MM-DD で書く。書き直した本文だけを出力する")
+
+
+def _revise_section(cfg: dict, rep: dict, idx: int, mode: str, instructions: str, add_ids: list[str], upd) -> tuple[str, list[dict], dict]:
+    """見出し idx の本文を書き直す。戻り値 (新しい本文, 足す出典, 結果の情報)。保存はしない。
+    渡す記事は 追加した記事 → いまの本文が引用している出典 → （短くする以外は）ほかの出典を見出し・指示に近い順、で
+    文脈長に収まる分だけ。回答の出典番号は、渡した番号といまの本文にある番号だけを残す。出典番号が1つも無い回答は
+    採用しない（元の本文のまま。元から出典番号の無い見出しは別）。追加した記事は、引用されたものだけを出典に足す（番号は末尾に詰める）。"""
+    pre, secs = _split_sections(rep["markdown"])
+    sec = secs[idx]
+    head, current = sec["head"], sec["body"]
+    local = cfg["provider"] == "local"
+    B = _budgets(cfg)
+    system = _report_system(local)
+    n0 = len(rep["sources"])
+    have = {str(s.get("id")) for s in rep["sources"] if isinstance(s, dict)}
+    new_arts = [a for a in _report_fetch(add_ids) if a["id"] not in have] if add_ids else []
+    new_srcs = [{"n": n0 + i + 1, "id": a["id"], "title": a.get("title"), "source": a.get("source"),
+                 "published": str(a.get("published") or "")[:10], "link": a.get("link")} for i, a in enumerate(new_arts)]
+    if add_ids and not new_srcs:
+        raise RuntimeError("追加する記事が見つかりません（既に出典にあるか、過去ログから消えています）")
+    texts = _source_texts(list(rep["sources"]) + new_srcs)
+    cur_cites = {int(x) for x in _CITE_RE.findall(current)}
+    cited = sorted(n for n in cur_cites if n in texts)
+    new_ns = [s["n"] for s in new_srcs]
+    st = rep.get("stats") or {}
+    terms = _report_terms(" ".join(x for x in (head, instructions, rep.get("question") or "") if x), rep.get("filters") or {}, [])
+    order: list[int] = list(new_ns) + [n for n in cited if n not in new_ns]
+    must = len(order)
+    if mode != "shorter":   # ほかの出典（記事）を、見出し・指示・問いの語に近い順に
+        rest = [texts[n]["a"] for n in sorted(texts) if n not in order and texts[n]["kind"] == "article"]
+        n_of = {texts[n]["a"]["id"]: n for n in texts if texts[n]["kind"] == "article"}
+        pages = {texts[n]["a"]["id"]: {"text": texts[n]["text"]} for n in texts if texts[n]["kind"] == "article" and texts[n]["text"]}
+        order += [n_of[a["id"]] for a in rank_for_question(rest, terms, pages)]
+    hint = next((_sec_hint(s) for s in _report_sections(rep) if _head_norm(_sec_title(s)) == _head_norm(head)), "")
+    style_note = _style_note(st.get("style"))
+    others = [s["head"] for i, s in enumerate(secs) if i != idx]
+    tname = _report_tname(rep)
+    question = str(rep.get("question") or "")
+    msr = _est_tokens if local else len
+
+    def mk(lines_text: str) -> str:
+        return _revise_prompt(question, tname, head, hint, current, lines_text, mode, instructions, style_note,
+                              new_ns if lines_text else [], others)
+
+    if local:
+        avail = B["ctx"] - _est_tokens(system) - _est_tokens(mk("")) - OUT_SECTION - int(B.get("think") or 0) - FIT_MARGIN
+        if avail < 0:
+            raise RuntimeError(f"この見出しは長く、設定の文脈長（{B['ctx']}）では書き直せません。設定の文脈長を大きくするか、手で編集してください")
+    else:
+        avail = REPORT_CHUNK_CHARS_CLOUD
+    per_doc = max(300, min(DOC_CHUNK_CHARS, avail // 2)) if avail > 0 else 300
+    lines: list[str] = []
+    shown: set[int] = set()
+    used = 0
+    for k, n in enumerate(order):
+        t = texts.get(n)
+        if not t or t["kind"] == "missing":
+            continue
+        if t["kind"] == "doc":
+            ln = f"[{n}] 資料｜{t['title']}: " + re.sub(r"\s+", " ", t["text"])[:per_doc]
+        else:
+            ln = _article_line(n, t["a"], t["text"] or None, B["per_article"], terms=terms)
+        c = msr(ln) + 1
+        if used + c > avail:
+            if k >= must:
+                break   # ほかの出典は入る分だけ
+            room = avail - used
+            if room < 120:
+                continue
+            ln = ln[:max(80, int(len(ln) * room / c) - 20)] + "…"   # 引用中・追加の記事は切り詰めてでも渡す
+            c = msr(ln) + 1
+            if used + c > avail:
+                continue
+        lines.append(ln)
+        shown.add(n)
+        used += c
+    if new_ns and not (set(new_ns) & shown):
+        raise RuntimeError("追加する記事が文脈長に収まりません。記事を減らすか、設定の文脈長を大きくしてください")
+    if mode == "longer" and not shown:
+        raise RuntimeError("詳しくするための記事を渡せません（出典の記事が過去ログに残っていないか、文脈長に収まりません）")
+    new_shown = [n for n in new_ns if n in shown]
+    prompt = _revise_prompt(question, tname, head, hint, current, "\n".join(lines), mode, instructions, style_note, new_shown, others)
+    gen_t = [0.0]
+
+    def live(think: int, ans: int) -> None:
+        if time.time() - gen_t[0] > 1.0:
+            gen_t[0] = time.time()
+            upd(gen=f"生成中 {ans}字" + (f"（思考 {think}字）" if think else ""))
+
+    def call(p: str) -> tuple[str, str, bool]:
+        o = _step_opts(B, system, p, OUT_SECTION, live)
+        o["_stats"] = {}
+        txt, err = _llm_retry(cfg, system, p, REPORT_MAX_TOKENS, upd, "書き直しを", opts=o)
+        return txt, err, bool(txt) and bool(o["_stats"].get("capped"))
+
+    txt, err, cut = call(prompt)
+    if not txt:
+        raise RuntimeError(f"書き直しに失敗しました（{err[:120] or '回答が空でした'}）。元の本文のままです")
+    if cut:   # 回答の上限で止まった: 続きを1回だけ書かせる（文脈長に収まるとき）。それでも切れていれば最後の行で切る
+        cprompt = _continue_prompt(prompt, txt)
+        if not local or _est_tokens(system) + _est_tokens(cprompt) + OUT_SECTION + int(B.get("think") or 0) <= B["ctx"]:
+            upd(sub="続きを書いています", gen="")
+            more, _, cut2 = call(cprompt)
+            if more:
+                txt, cut = txt.rstrip() + "\n" + more.strip(), cut2
+        if cut:
+            txt = _trim_to_line(txt) + "\n（文字数の上限のため、以降は省略しました）"
+    body = _section_body(txt, head, [s["head"] for s in secs])
+    body, bad = _keep_cites(body, shown | cur_cites)
+    body = body.strip()
+    if not body:
+        raise RuntimeError("書き直した本文が空でした。元の本文のままです")
+    # いまの本文に出典番号があるのに、書き直したら1つも無い → 採用しない（「確認したいこと」のように元から番号の無い見出しは通す）
+    if cur_cites and not _CITE_RE.search(body):
+        raise RuntimeError("書き直した本文に出典番号がありませんでした（元の本文のままです）。もう一度試すか、指示を変えてください")
+    used_new = sorted({int(x) for x in _CITE_RE.findall(body)} & set(new_ns))
+    remap = {old: n0 + i + 1 for i, old in enumerate(used_new)}   # 引用された追加記事だけを、末尾に詰めた番号で出典に足す
+    if remap:
+        body = _CITE_RE.sub(lambda m: f"[{remap.get(int(m.group(1)), int(m.group(1)))}]", body)
+    by_n = {s["n"]: s for s in new_srcs}
+    add = [{**by_n[old], "n": remap[old]} for old in used_new]
+    info = {"before_chars": len(current), "after_chars": len(body), "bad_cites": bad, "shown": len(shown),
+            "added": len(add), "add_asked": len(new_srcs)}
+    return body, add, info
+
+
+def start_revise_job(body: dict) -> tuple[dict, int]:
+    """見出し単位の書き直しのジョブを始める（進捗は report/status。完了で report_id・ver）。戻り値 (応答, HTTP の状態)。"""
+    rid = body.get("id")
+    idx = body.get("section")
+    if not isinstance(rid, str) or isinstance(idx, bool) or not isinstance(idx, int):
+        return {"ok": False, "error": "レポートと見出しを指定してください"}, 400
+    base_ver, ok = _body_ver(body)
+    if not ok:
+        return {"ok": False, "error": "base_ver が不正です"}, 400
+    rep = get_report(rid)
+    if not rep:
+        return {"ok": False, "error": "unknown report"}, 404
+    if base_ver is not None and base_ver != _report_ver(rep):
+        return {"ok": False, "conflict": True,
+                "error": f"このレポートは別の操作で更新されています（いまは版 {_report_ver(rep)}）。読み込み直してからやり直してください"}, 409
+    if (rep.get("stats") or {}).get("fallback"):
+        return {"ok": False, "error": "最終段の文章化が完了していないレポートは書き直せません（同じ条件で作り直してください）"}, 400
+    _, secs = _split_sections(rep["markdown"])
+    if not 0 <= idx < len(secs):
+        return {"ok": False, "error": "見出しが見つかりません（レポートを読み込み直してください）"}, 400
+    head = secs[idx]["head"]
+    if isinstance(body.get("head"), str) and body["head"].strip() != head:
+        return {"ok": False, "conflict": True, "error": "見出しが変わっています。レポートを読み込み直してからやり直してください"}, 409
+    mode = _pick(body.get("mode"), REVISE_MODES, "rewrite")
+    inst = _one_line(body.get("instructions"), REVISE_INST_MAX) if isinstance(body.get("instructions"), str) else ""
+    raw_ids = body.get("add_ids") if isinstance(body.get("add_ids"), list) else []
+    add_ids = list(dict.fromkeys(i for i in raw_ids if isinstance(i, str) and _ID_RE.fullmatch(i)))
+    if len(add_ids) > REVISE_ADD_MAX:
+        return {"ok": False, "error": f"足せる記事は{REVISE_ADD_MAX}件までです（{len(add_ids)}件が選ばれています）"}, 400
+    have = {str(s.get("id")) for s in rep["sources"] if isinstance(s, dict)}
+    add_ids = [i for i in add_ids if i not in have]
+    if mode == "custom" and not inst and not add_ids:
+        return {"ok": False, "error": "指示を入力するか、足す記事を選んでください"}, 400
+    n_art = sum(1 for s in rep["sources"] if isinstance(s, dict) and not str(s.get("id") or "").startswith("doc:"))
+    if add_ids and n_art + len(add_ids) > REPORT_MAX_ARTICLES:   # 書き出し・照合は記事を REPORT_MAX_ARTICLES 件まで引く
+        return {"ok": False, "error": f"記事の出典は{REPORT_MAX_ARTICLES}件までです（いま {n_art} 件）。これ以上は足せません"}, 400
+    cfg = ai_config()
+    if cfg["provider"] != "local" and not cfg["api_key"]:
+        return {"ok": False, "error": "生成AI APIが未設定です", "need_setup": True}, 400
+    with _jobs_lock:
+        if rid in _revising:
+            return {"ok": False, "error": "このレポートは書き直しの途中です。完了をお待ちください"}, 409
+        _revising.add(rid)
+    try:
+        job_id = _new_job("revise", report_id=rid, section=idx, head=head, mode=mode, mode_name=REVISE_MODES[mode][0],
+                          title=rep["title"], add=len(add_ids))
+        threading.Thread(target=_run_revise, args=(job_id, rid, idx, head, mode, inst, add_ids, _report_ver(rep)),
+                         daemon=True).start()
+    except Exception:
+        with _jobs_lock:
+            _revising.discard(rid)
+        raise
+    return {"ok": True, "job_id": job_id, "head": head, "mode": mode}, 200
+
+
+def _run_revise(job_id: str, rid: str, idx: int, head: str, mode: str, instructions: str, add_ids: list[str], ver0: int) -> None:
+    """ワーカースレッド: 見出しを書き直して新しい版として保存する。失敗・食い違いのときはレポートを変えない。"""
+    def upd(**kw):
+        with _jobs_lock:
+            _jobs[job_id].update(kw)
+    try:
+        cfg = ai_config()
+        if cfg["provider"] != "local" and not cfg["api_key"]:
+            raise RuntimeError("生成AI APIが未設定です")
+        rep = get_report(rid)
+        if not rep:
+            raise RuntimeError("レポートが見つかりません（削除された可能性があります）")
+        if _report_ver(rep) != ver0:
+            raise ReportConflict("書き直しの前にレポートが更新されました。読み込み直してからやり直してください")
+        upd(state="writing", sub="", gen="")
+        new_body, add, info = _revise_section(cfg, rep, idx, mode, instructions, add_ids, upd)
+
+        def mutate(r: dict):
+            pre, secs = _split_sections(r["markdown"])
+            if not (0 <= idx < len(secs)) or secs[idx]["head"] != head:
+                raise ReportConflict("書き直しの間に見出しが変わりました。元の本文のままです")
+            secs[idx]["body"] = new_body
+            r["markdown"] = _join_sections(pre, secs)
+            if add:
+                r["sources"] = list(r["sources"]) + add
+                r["article_ids"] = list(r["article_ids"]) + [s["id"] for s in add]
+
+        note = f"「{head[:30]}」{REVISE_MODES[mode][2]}" + (f"（記事 {len(add)} 件を追加）" if add else "")
+        rep2 = _report_update(rid, ver0, note, mutate)
+        if rep2 is None:
+            raise RuntimeError("レポートが見つかりません（削除された可能性があります）")
+        upd(state="done", report_id=rid, ver=_report_ver(rep2), note=note, **info)
+    except ReportConflict as e:
+        upd(state="error", error=str(e)[:200], conflict=True)
+    except Exception as e:
+        msg = str(e)[:200]
+        upd(state="error", error=msg if isinstance(e, RuntimeError) else f"{type(e).__name__}: {msg}")
+    finally:
+        with _jobs_lock:
+            _revising.discard(rid)
+
+
+# ---- R2: 根拠の確認（生成AIを使わない照合）
+# レポートの文ごとに、(1) 出典 [n] の記事の中でいちばん近い文（根拠の文）を探し、(2) 文の中の数値・日付が出典の記事に
+# あるか、片仮名・英字の語が出典のどこかにあるかを確かめる。見つからないものは「要確認」として理由つきで返す。
+# 表記の違い（1.2兆 と 1兆2000億、30% と 3割 など）は同じとみなす。言い換えは見分けられないので、印は「確かめてください」の
+# 意味で、誤りと決めつけない（画面の文言もそうする）。
+
+EV_MAX_SENTENCES = 1500        # 1レポートで確かめる文の数の上限
+EV_SRC_CHARS = 30000           # 出典1件で照合する本文の文字数
+EV_SRC_SENTS = 400             # 出典1件で照合する文の数
+EV_QUOTE_MAX = 220             # 根拠の文として返す長さ
+EV_WEAK = 0.1                  # 根拠の文との重なりがこれ未満なら「近い文が見つからない」
+_EV_UNIT_RE = re.compile(r"[^。！？!?]*[。！？!?]?(?:\s*\[\d{1,4}\])*")          # 1文（後ろに続く出典番号まで）
+_EV_LIST_RE = re.compile(r"^\s*(?:[-*・]\s+|\d+[.)]\s+)")
+_EV_SRC_SPLIT_RE = re.compile(r"(?<=[。．！？!?])|\n+")
+_EV_DATE_ISO_RE = re.compile(r"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)")        # 2026-10-05・2026/10/5
+_EV_YM_RE = re.compile(r"(?<!\d)(\d{4})[-/](\d{1,2})(?![\d/-])")                        # 2030-12（年月。年だけを確かめる）
+_EV_COMPOUND_RE = re.compile(r"(?<![\d.])(\d+)\s*(兆|億|万)\s*(\d{1,4})\s*(億|万)?(?!\d)")   # 1兆2000億・3億5000万・12万3000
+_EV_DATE_JP_RE = re.compile(r"(?:(?<!\d)(\d{4})年)?(?<!\d)(\d{1,2})月(\d{1,2})日")
+_EV_NUM_RE = re.compile(r"(?<![\d.A-Za-z])(\d+(?:\.\d+)?)\s*(兆|億|万|千|%|割)?")
+_EV_KATA_RE = re.compile(r"[ァ-ヴー]{4,}")
+_EV_LATIN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9&\-]{2,}")
+_EV_GENERIC = frozenset("レポート ニュース メーカー グループ プロジェクト サービス システム ビジネス コスト リスク シェア データ "
+                        "ポイント トピック テーマ イメージ メリット デメリット トレンド ニーズ スケジュール タイミング バランス "
+                        "ケース レベル ペース スピード プラス マイナス トップ パートナー ユーザー キーワード コメント".split())
+
+
+def _ev_norm(s) -> str:
+    """照合用: NFKC・小文字・空白の畳み込み（_norm）に加えて、数字の間の桁区切り（,）を除く。"""
+    return re.sub(r"(?<=\d),(?=\d)", "", _norm(s))
+
+
+def _ev_bigrams(s) -> set[str]:
+    t = re.sub(r"[\W_]+", "", _norm(s))
+    return {t[i:i + 2] for i in range(len(t) - 1)}
+
+
+def _ev_source(t: dict) -> dict:
+    """出典1件を照合しやすい形に: 正規化した全文（norm。数値・日付・語を探す）と公開日。文ごとの2文字組（sents）は、
+    根拠の文を探すときに初めて作る（_ev_sents。語の確認では全出典の norm だけを使うので、出典が多くても重くならない）。"""
+    body = (t.get("text") or "")[:EV_SRC_CHARS]
+    return {"norm": _ev_norm(" \n ".join([t.get("title") or "", t.get("summary") or "", body])), "sents": None,
+            "published": t.get("published") or "", "_t": t}
+
+
+def _ev_sents(src: dict) -> list[tuple[str, set, str]]:
+    """出典の文ごとの (文, 2文字組, どこの文か)。見出し → 要約 → 本文の順に EV_SRC_SENTS 文まで。"""
+    if src["sents"] is None:
+        t = src["_t"]
+        sents: list[tuple[str, set, str]] = []
+        for where, text in (("見出し", t.get("title") or ""), ("要約", t.get("summary") or ""), ("本文", (t.get("text") or "")[:EV_SRC_CHARS])):
+            parts = [text] if where == "見出し" else _EV_SRC_SPLIT_RE.split(text)
+            for p in parts:
+                p = _WS_RE.sub(" ", p or "").strip()
+                if len(p) >= 4 and len(sents) < EV_SRC_SENTS:
+                    sents.append((p[:400], _ev_bigrams(p[:400]), where))
+        src["sents"] = sents
+    return src["sents"]
+
+
+def _ev_quote(cb: set, src: dict) -> tuple[str, float, str]:
+    """主張の2文字組 cb にいちばん近い出典の文。戻り値 (文, 重なり 0〜1, どこの文か)。"""
+    best = ("", 0.0, "")
+    if not cb:
+        return best
+    for text, sb, where in _ev_sents(src):
+        sc = len(cb & sb) / len(cb)
+        if sc > best[1]:
+            best = (text, sc, where)
+    return best
+
+
+def _num_patterns(num: str, scale: str) -> list[tuple[str, str]]:
+    """数値（と単位の桁）を出典の本文から探す候補 [(先頭の数字, 正規表現)]。表記の違いを同じとみなす:
+    1.2兆 = 1兆2000億 = 12000億 ／ 3.5億 = 3億5000万 ／ 5万 = 50000 ／ 30% = 30パーセント = 3割 ／ 3割 = 30%。
+    先頭の数字は、長い本文から候補の位置を文字列検索で先に絞るため（正規表現はその位置で match する）。"""
+    def lit(n: str, tail: str = "") -> tuple[str, str]:
+        # 直前が数字・小数点・上の桁（兆・億・万）なら別の数の一部（「1兆2000億」の中の「2000億」、「3億5000万」の中の「5000万」）
+        return n, r"(?<![\d.兆億万])" + re.escape(n) + r"(?!\d|\.\d)" + tail
+
+    ip, _, fp = num.partition(".")
+    out = []
+    if scale in ("兆", "億", "万", "千"):
+        out.append(lit(num, r"\s*" + scale))
+        lower = {"兆": "億", "億": "万", "万": ""}.get(scale)
+        if lower is not None:
+            sub = int(round(float("0." + fp) * 10000)) if fp else 0
+            if fp and sub:
+                out.append(lit(ip, r"\s*" + scale + r"\s*" + str(sub) + (r"\s*" + lower if lower else r"(?!\d)")))   # 1兆2000億・12万3000
+            total = int(ip) * 10000 + sub
+            if lower:
+                out.append(lit(str(total), r"\s*" + lower))                                     # 12000億
+            elif fp:
+                out.append(lit(str(total)))                                                     # 12.3万 = 123000
+        if not fp:
+            n = int(ip)
+            if scale in ("億", "万") and n >= 10000:   # 12000億 = 1.2兆 = 1兆2000億
+                upper = {"億": "兆", "万": "億"}[scale]
+                hi, lo = divmod(n, 10000)
+                dec = (f"{hi}." + f"{lo:04d}".rstrip("0")) if lo else str(hi)
+                out.append(lit(dec, r"\s*" + upper))
+                if lo:
+                    out.append(lit(str(hi), r"\s*" + upper + r"\s*" + str(lo) + r"\s*" + scale))
+            if scale == "万":
+                out.append(lit(str(n * 10000)))
+            if scale == "千":
+                out.append(lit(str(n * 1000)))
+    elif scale == "%":
+        out.append(lit(num, r"\s*(?:%|パーセント|percent)"))
+        if not fp and int(ip) % 10 == 0 and 0 < int(ip) < 100:
+            out.append(lit(str(int(ip) // 10), r"\s*割"))
+    elif scale == "割":
+        out.append(lit(num, r"\s*割"))
+        if not fp:
+            out.append(lit(str(int(ip) * 10), r"\s*(?:%|パーセント)"))
+    else:
+        out.append(lit(num))
+        if not fp and len(ip) <= 12:
+            n = int(ip)
+            if n >= 10000 and n % 10000 == 0:
+                out.append(lit(str(n // 10000), r"\s*万"))
+            elif n >= 10000:   # 12000 = 1万2000 = 1.2万
+                hi, lo = divmod(n, 10000)
+                out.append(lit(str(hi), r"\s*万\s*" + str(lo) + r"(?!\d)"))
+                out.append(lit(f"{hi}." + f"{lo:04d}".rstrip("0"), r"\s*万"))
+            if n >= 1000 and n % 1000 == 0 and n < 10000:
+                out.append(lit(str(n // 1000), r"\s*千"))
+    return out
+
+
+def _ev_tokens(claim: str) -> tuple[list[dict], list[dict], list[str]]:
+    """主張の文から確かめる対象を取り出す。戻り値 (日付, 数値, 語)。
+    数値は 単位の桁（兆・億・万・千・%・割）つき、小数、2桁以上 のものだけ（「3社」「2つ」のような1桁は数えただけのことが多い）。
+    「10月」「15日」「14時」のような日付・時刻の一部は数値として扱わない（年月日の形は日付として確かめる）。"""
+    t = _ev_norm(unicodedata.normalize("NFKC", claim))
+    dates: list[dict] = []
+
+    def take(m, y, mo, d):
+        try:
+            mo_i, d_i = int(mo), int(d)
+        except ValueError:
+            return m.group(0)
+        if 1 <= mo_i <= 12 and 1 <= d_i <= 31:
+            dates.append({"token": m.group(0), "y": int(y) if y else 0, "m": mo_i, "d": d_i})
+            return " "
+        return m.group(0)
+
+    t = _EV_DATE_ISO_RE.sub(lambda m: take(m, m.group(1), m.group(2), m.group(3)), t)
+    t = _EV_DATE_JP_RE.sub(lambda m: take(m, m.group(1), m.group(2), m.group(3)), t)
+    t = _EV_YM_RE.sub(lambda m: f"{m.group(1)}年 " if 1 <= int(m.group(2)) <= 12 else m.group(0), t)   # 月は数値として扱わない
+
+    def compound(m) -> str:   # 「1兆2000億」→「1.2兆」（1つの数として確かめる。部分の「2000億」だけを探さない）
+        hi, sc, lo, sc2 = m.group(1), m.group(2), m.group(3), m.group(4) or ""
+        if sc2 != {"兆": "億", "億": "万", "万": ""}[sc] or len(hi) > 12:
+            return m.group(0)
+        frac = f"{int(lo):04d}".rstrip("0")
+        return f" {hi}" + (f".{frac}" if frac else "") + sc + " "
+
+    t = _EV_COMPOUND_RE.sub(compound, t)
+    nums: list[dict] = []
+    seen: set[str] = set()
+    for m in _EV_NUM_RE.finditer(t):
+        num, scale = m.group(1), m.group(2) or ""
+        after = t[m.end():m.end() + 2]
+        ip, _, fp = num.partition(".")
+        if len(ip) > 15:
+            continue
+        year = not scale and not fp and len(ip) == 4 and after[:1] == "年" and 1900 <= int(ip) <= 2100
+        if not scale and after[:1] in ("月", "日", "時", "分", "秒", "年") and not year:
+            continue   # 日付・時刻・期間の一部（「10月」「3年」）
+        if not (scale or fp or len(ip) >= 2):
+            continue
+        key = num + scale
+        if key in seen:
+            continue
+        seen.add(key)
+        nums.append({"token": key + ("年" if year else ""), "num": num, "scale": scale, "year": year})
+    raw = unicodedata.normalize("NFKC", claim)
+    names: list[str] = []
+    for m in _EV_KATA_RE.finditer(raw):
+        w = m.group(0).strip("ー")
+        if len(w) >= 4 and w not in _EV_GENERIC and w not in names:
+            names.append(w)
+    for m in _EV_LATIN_RE.finditer(raw):
+        w = m.group(0).strip("-&")
+        if len(w) >= 3 and any(c.isupper() for c in w) and w not in names:
+            names.append(w)
+    return dates, nums[:12], names[:12]
+
+
+def _ev_has_num(norm_text: str, n: dict, published: str = "") -> bool:
+    if n["year"]:
+        y = n["num"]
+        if published[:4] == y or re.search(r"(?<!\d)" + y + r"(?!\d)", norm_text):
+            return True
+        return bool(re.search(r"(?<!\d)" + y[2:] + r"年", norm_text))   # 「30年度」のような下2桁の書き方
+    return any(re.search(p, norm_text) for _, p in _num_patterns(n["num"], n["scale"]))
+
+
+def _ev_pub_is(published: str, d: dict) -> bool:
+    """出典の公開日が、その日付か（年の無い日付は月日だけを比べる）。"""
+    m, dd, y = d["m"], d["d"], d["y"]
+    if len(published) >= 10 and published[5:7].isdigit() and published[8:10].isdigit():
+        return int(published[5:7]) == m and int(published[8:10]) == dd and (not y or published[:4] == str(y))
+    return False
+
+
+def _ev_has_date(norm_text: str, d: dict, published: str = "") -> bool:
+    m, dd = d["m"], d["d"]
+    if _ev_pub_is(published, d):
+        return True
+    pats = [rf"(?<!\d){m}月\s*{dd}日", rf"(?<!\d)0?{m}[/／.]0?{dd}(?!\d)", rf"(?<!\d)0?{m}-0?{dd}(?!\d)"]
+    return any(re.search(p, norm_text) for p in pats)
+
+
+def report_evidence(rep: dict) -> dict:
+    """レポートの文ごとの根拠（出典の中でいちばん近い文）と、要確認の印。生成AIは使わない。
+    items: 出典番号のある文と、印の付いた文だけ（text は本文の行の中の文そのまま。画面はこの文字列で場所を探す）。"""
+    sources = rep.get("sources") or []
+    texts = _source_texts(sources)
+    cache: dict[int, dict] = {}
+
+    def src(n: int) -> dict:
+        if n not in cache:
+            cache[n] = _ev_source(texts[n])
+        return cache[n]
+
+    live = [n for n in texts if texts[n]["kind"] != "missing"]
+    own = _ev_norm(" ".join([str(rep.get("question") or ""), str(rep.get("title") or ""),
+                             json.dumps(rep.get("filters") or {}, ensure_ascii=False),
+                             json.dumps((rep.get("stats") or {}).get("aliases") or [], ensure_ascii=False)]))
+    # 全出典の本文を1つにつないだもの（語がどこかにあるか・数値や日付が別の出典にあるか、を速く調べる）。要るときに初めて作る
+    big: dict = {"text": None, "starts": [], "ns": []}
+    memo: dict = {}
+
+    def big_text() -> str:
+        if big["text"] is None:
+            parts, starts, pos = [], [], 0
+            for n in live:
+                t = src(n)["norm"]
+                starts.append(pos)
+                parts.append(t)
+                pos += len(t) + 3
+            big.update({"text": " \n ".join(parts), "starts": starts, "ns": list(live)})
+        return big["text"]
+
+    def scan(cands: list[tuple[str, str]]) -> list[int]:
+        """候補 [(先頭の文字列, 正規表現)] のどれかが本文にある出典（8 件まで）。先頭の文字列で位置を絞り、そこで match する。"""
+        text, found = big_text(), []
+        for lit, pat in cands:
+            rx, i, steps = re.compile(pat), text.find(lit), 0
+            while i >= 0 and len(found) < 8 and steps < 100000:
+                steps += 1
+                k = bisect.bisect_right(big["starts"], i) - 1
+                if rx.match(text, i):
+                    if big["ns"][k] not in found:
+                        found.append(big["ns"][k])
+                    nxt = big["starts"][k + 1] if k + 1 < len(big["starts"]) else len(text)   # この出典は見つかった: 次の出典へ
+                    i = text.find(lit, nxt)
+                else:
+                    i = text.find(lit, i + 1)
+        return found
+
+    def elsewhere(kind: str, x: dict, have: list[int]) -> list[int]:
+        """その数値・日付が、引用した出典（have）以外の出典にあるか（3 件まで。出典番号の付け違いの手がかり）。"""
+        key = (kind, x["token"])
+        if key not in memo:
+            if kind == "date":
+                pub = [n for n in live if _ev_pub_is(src(n)["published"], x)][:8]
+                memo[key] = pub + [n for n in scan([(f"{x['m']}月", rf"(?<!\d){x['m']}月\s*{x['d']}日")]) if n not in pub]
+            elif x["year"]:
+                memo[key] = scan([(x["num"], r"(?<!\d)" + x["num"] + r"(?!\d)")])
+            else:
+                memo[key] = scan(_num_patterns(x["num"], x["scale"]))
+        return [n for n in memo[key] if n not in have][:3]
+
+    def anywhere(word: str) -> bool:
+        w = _norm(word)
+        if w in own:
+            return True
+        key = ("w", w)
+        if key not in memo:
+            memo[key] = w in big_text() or any(w in _norm(texts[n]["source"]) for n in texts)
+        return memo[key]
+
+    items: list[dict] = []
+    n_sent = n_cited = n_flag = n_nocite = 0
+    md = str(rep.get("markdown") or "")
+    used: set[int] = {int(x) for x in _CITE_RE.findall(md)}   # 表・短い行も含めて、本文のどこかで引用された出典
+    is_qa = rep.get("template") == "qa"
+    # 変化ブリーフは、Prism が数えた件数（集計）に基づく文には出典番号を付けない決まり。数値があっても「出典番号が無い」とは言わない
+    counts_ok = rep.get("template") == "change"
+    sec = ""
+    for ln in md.split("\n"):
+        if n_sent >= EV_MAX_SENTENCES:
+            break
+        m = _H2_RE.match(ln)
+        if m:
+            sec = m.group(1).strip()
+            continue
+        if not ln.strip() or ln.lstrip(" \t")[:1] in ("#", "|"):
+            continue   # 見出し・表（表の中は確かめない。集計表は Python が作ったもの）
+        if is_qa and sec == "問い":
+            continue   # Q&A の「問い」は利用者の質問（根拠を求める文ではない）
+        content = _EV_LIST_RE.sub("", ln).strip()
+        if content.startswith("**") and content.endswith("**") and content.count("**") == 2 and not _CITE_RE.search(content):
+            continue   # 太字だけの行は小見出し（「**日本製鉄（2030年目標）**」）
+        line_cites = [int(x) for x in _CITE_RE.findall(content)]
+        for um in _EV_UNIT_RE.finditer(content):
+            raw = um.group(0).strip()
+            claim = _CITE_RE.sub("", raw).replace("**", "").strip()
+            if len(re.sub(r"\s", "", claim)) < 4:
+                continue
+            if (claim.startswith("（") and claim.endswith("）")) or claim.startswith("※"):
+                continue   # 生成の注記（「（この見出しは生成できませんでした…）」など）
+            n_sent += 1
+            own_cites = list(dict.fromkeys(int(x) for x in _CITE_RE.findall(raw)))
+            cites = own_cites or list(dict.fromkeys(line_cites))   # 文に番号が無ければ、同じ行（箇条書き）の番号を根拠とみなす
+            valid = [n for n in cites if n in texts]
+            have = [n for n in valid if texts[n]["kind"] != "missing"]
+            gone = [n for n in valid if texts[n]["kind"] == "missing"]
+            dates, nums, names = _ev_tokens(claim)
+            flags: list[dict] = []
+            quotes: list[dict] = []
+            if own_cites:
+                n_cited += 1
+            if not cites:
+                n_nocite += 1
+                if (dates or nums) and not counts_ok:
+                    flags.append({"kind": "uncited", "token": (dates + nums)[0]["token"],
+                                  "msg": "数値・日付のある文ですが、出典番号がありません"})
+            else:
+                cb = _ev_bigrams(claim)
+                for n in have[:6]:
+                    q, sc, where = _ev_quote(cb, src(n))
+                    quotes.append({"n": n, "quote": q[:EV_QUOTE_MAX] + ("…" if len(q) > EV_QUOTE_MAX else ""),
+                                   "score": round(sc, 2), "where": where})
+                if valid and not have:
+                    flags.append({"kind": "missing", "token": "", "msg": "出典の記事が過去ログに残っていないため、確かめられません"})
+                elif have and not gone:   # 消えた出典が混ざる文は、そこに書いてあったかもしれないので数値・日付を判定しない
+                    for d in dates:
+                        if not any(_ev_has_date(src(n)["norm"], d, src(n)["published"]) for n in have):
+                            el = elsewhere("date", d, have)
+                            flags.append({"kind": "date", "token": d["token"], "elsewhere": el,
+                                          "msg": f"日付「{d['token']}」が出典 {''.join(f'[{n}]' for n in have)} の記事に見つかりません"})
+                    for x in nums:
+                        if not any(_ev_has_num(src(n)["norm"], x, src(n)["published"]) for n in have):
+                            el = elsewhere("number", x, have)
+                            flags.append({"kind": "number", "token": x["token"], "elsewhere": el,
+                                          "msg": f"数値「{x['token']}」が出典 {''.join(f'[{n}]' for n in have)} の記事に見つかりません"})
+                    if len(cb) >= 12 and quotes and max(q["score"] for q in quotes) < EV_WEAK:
+                        flags.append({"kind": "weak", "token": "", "msg": "出典の記事に、この文に近い文が見つかりません"})
+            if live:
+                for w in names:
+                    if not anywhere(w):
+                        flags.append({"kind": "name", "token": w, "msg": f"「{w}」という語が、出典のどの記事にもありません"})
+            for f in flags:
+                if f.get("elsewhere"):
+                    f["msg"] += "（" + "".join(f"[{n}]" for n in f["elsewhere"]) + " にはあります。出典番号の付け違いかもしれません）"
+                elif f["kind"] in ("date", "number"):
+                    f["msg"] += "（言い換え・計算した値のこともあります）"
+            if flags:
+                n_flag += 1
+            if cites or flags:
+                items.append({"sec": sec, "text": raw, "cites": cites, "quotes": quotes, "flags": flags})
+    all_ns = [s["n"] for s in sources if isinstance(s, dict) and isinstance(s.get("n"), int)]
+    return {"ok": True, "id": rep.get("id"), "ver": _report_ver(rep),
+            "summary": {"sentences": n_sent, "cited": n_cited, "flagged": n_flag, "uncited": n_nocite,
+                        "sources": len(all_ns), "missing_sources": sum(1 for n in texts if texts[n]["kind"] == "missing"),
+                        "unused_sources": [n for n in all_ns if n not in used][:200],
+                        "truncated": n_sent >= EV_MAX_SENTENCES},
+            "items": items}
 
 
 # ------------------------------------------------------------------ リサーチ: 根拠つき会話（出典 [n]・文脈長の予算・関連度順・非同期・保存）
@@ -5633,7 +6881,7 @@ CHAT_HISTORY_CHARS = 400       # 会話履歴の1発言あたりの文字数の�
 ASK_KEEP_S = 6 * 3600          # 完了した会話ジョブをメモリに残す時間（この間は「保存」できる）
 ASK_KEEP_MAX = 200             # 残しておく完了した会話ジョブの数の上限（古いものから捨てる）
 CHAT_FALLBACK_N = 5            # 生成AIに接続できないときに示す記事の数
-REPORT_KIND_NAMES = {"qa": "Q&A", **{k: v[0] for k, v in REPORT_TEMPLATES.items()}}   # 保存済みレポートの種類の表示名
+REPORT_KIND_NAMES = {"qa": "Q&A", "custom": "自分のテンプレート", **{k: v[0] for k, v in REPORT_TEMPLATES.items()}}   # 保存済みレポートの種類の表示名
 QA_GONE_MSG = "回答が見つかりません（時間が経ったかサーバーが再起動しました）。もう一度質問してください"
 _HIST_CITE_RE = re.compile(r"\[\d+\]")   # 会話履歴から消す出典番号（前の回答の番号は今回の出典一覧と合わないため）
 
@@ -8054,7 +9302,8 @@ def _mail_topic(rep: dict) -> str:
     """あいさつ文に入れる題: レポートの題名から種類の名前（「概況レポート: 」「Q&A: 」など）を外したもの。"""
     t = _mail_subject(rep.get("title"), soft=False)
     kind, sep, rest = t.partition(": ")
-    return rest.strip() if sep and rest.strip() and kind in set(REPORT_KIND_NAMES.values()) else t
+    kinds = set(REPORT_KIND_NAMES.values()) | {_mail_subject((rep.get("stats") or {}).get("template_name"), soft=False)}
+    return rest.strip() if sep and rest.strip() and kind in kinds else t
 
 
 def build_mail_text(rep: dict, parts: dict) -> tuple[str, list[int]]:
@@ -8940,10 +10189,27 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "themes": list_themes()})
             return
 
-        if u.path == "/api/research/report":    # レポート1件
-            rep = get_report((parse_qs(u.query).get("id") or [""])[0])
+        if u.path == "/api/research/report":    # レポート1件（ver を付けると前の版の内容）
+            q = parse_qs(u.query)
+            vs = (q.get("ver") or [""])[0]
+            ver = int(vs) if vs.isascii() and vs.isdigit() and len(vs) <= 6 else None
+            rep = None if (vs and ver is None) else get_report((q.get("id") or [""])[0], ver)
             self._json({"ok": True, "report": rep} if rep else {"ok": False, "error": "unknown report"},
                        200 if rep else 404)
+            return
+
+        if u.path == "/api/research/report/versions":   # レポートの版の一覧（書き直し・編集の履歴）
+            r = list_versions((parse_qs(u.query).get("id") or [""])[0])
+            self._json(r if r else {"ok": False, "error": "unknown report"}, 200 if r else 404)
+            return
+
+        if u.path == "/api/research/report/evidence":   # 根拠の確認（出典の中の近い文・数値や日付の照合。生成AIは使わない）
+            rep = get_report((parse_qs(u.query).get("id") or [""])[0])
+            self._json(report_evidence(rep) if rep else {"ok": False, "error": "unknown report"}, 200 if rep else 404)
+            return
+
+        if u.path == "/api/research/templates":   # レポートのテンプレート（標準の形式・自分のテンプレート・読み手と長さの選択肢）
+            self._json(templates_payload())
             return
 
         if u.path == "/api/research/report/status":   # 生成ジョブの進捗
@@ -9207,6 +10473,31 @@ class Handler(BaseHTTPRequestHandler):
             self._json(r, 200 if r.get("ok") else 400)
             return
 
+        if u.path == "/api/research/report/revise":  # 見出し単位の書き直し（非同期。進捗は report/status、完了で新しい版）
+            r, code = start_revise_job(self._read_body())
+            self._json(r, code)
+            return
+
+        if u.path == "/api/research/report/edit":  # 手で編集した本文を新しい版として保存
+            r, code = edit_report(self._read_body())
+            self._json(r, code)
+            return
+
+        if u.path == "/api/research/report/restore":  # 前の版に戻す
+            r, code = restore_report(self._read_body())
+            self._json(r, code)
+            return
+
+        if u.path == "/api/research/templates/draft":  # 自由レポート: 依頼文から構成（見出し）を生成AIに作らせる（保存しない）
+            r, code = draft_template(self._read_body())
+            self._json(r, code)
+            return
+
+        if u.path == "/api/research/templates":  # 自分のテンプレートの保存（id があれば上書き）
+            r = save_template(self._read_body())
+            self._json(r, 200 if r.get("ok") else 400)
+            return
+
         if u.path == "/api/research/ask":  # 根拠つき会話（出典 [n]）のジョブ開始（非同期・進捗と回答は report/status で）
             r = start_ask_job(self._read_body())
             self._json(r, 200 if r.get("ok") else 400)
@@ -9316,6 +10607,11 @@ class Handler(BaseHTTPRequestHandler):
             rid = (parse_qs(u.query).get("id") or [""])[0]
             ok = delete_report(rid)
             self._json({"ok": ok} if ok else {"ok": False, "error": "unknown report"}, 200 if ok else 404)
+            return
+
+        if u.path == "/api/research/templates":   # 自分のテンプレートの削除
+            ok = delete_template((parse_qs(u.query).get("id") or [""])[0])
+            self._json({"ok": ok} if ok else {"ok": False, "error": "unknown template"}, 200 if ok else 404)
             return
 
         if u.path == "/api/research/themes":   # テーマの削除

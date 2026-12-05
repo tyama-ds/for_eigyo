@@ -274,7 +274,7 @@ App Portal（`launcher/`）にも `Prism ニュースポータル` として登�
   - ブラウザでタブを開いている間だけ記事を集めるため、件数の差には「集めていなかった」差も含まれる（カードと表の「収集の空白日」で確かめる）。
 - **調査レポート生成（map-reduce・出典番号つき）** — 「レポート生成」で、**選択した
   記事すべて**（最大1000件）を対象に、部分要約（記事をチャンク分割して並列に要点抽出）→
-  多段統合 → 構成テンプレート（概況レポート／時系列レポート／要点ブリーフ／取引先ブリーフ。変化ブリーフは「変化ブリーフ」から）に沿った
+  多段統合 → 構成テンプレート（概況レポート／時系列レポート／要点ブリーフ／取引先ブリーフ／週次ダイジェスト／課題と機会の整理／技術動向レポート／自分のテンプレート／自由レポート。変化ブリーフは「変化ブリーフ」から）に沿った
   Markdown レポートを作る。各文に **[n] 形式の出典番号**が付き、クリックで元記事へ。
   範囲外の番号は自動除去（出典番号は4桁 `[1000]` 以降もリンクになる）。生成は非同期ジョブで進捗バー表示
   （ローカルLLMでも画面を閉じて待てる）。結果は SQLite に**保存**され、「保存済みレポート」から再表示・削除、
@@ -285,6 +285,33 @@ App Portal（`launcher/`）にも `Prism ニュースポータル` として登�
     そのまま書き写した行だけを直す（「## 主要トピック（独自の補足）」のような独自の見出しはそのまま。保存済みのデータは書き換えない）。
   - 更新時の注意（Phase 9）: レポートの最終段（統合・見出しごと）の指示文が変わったため、更新前に保存された途中結果
     （14日間のキャッシュ）は最終段では使われず、「同じ条件で再実行」でも最終段は作り直す（部分要約・統合の段は従来どおり再利用）。
+- **自由レポート・自分のテンプレート・読み手と長さ（Phase 10）** — 「レポート生成」の形式で **「自由レポート（内容を指定して作る）」** を選び、
+  どんなレポートにしたいかを書いて（例:「競合3社の設備投資を会社ごとに整理し、最後に商談で使える論点を3つ」）
+  **「構成を作る（AI）」** を押すと、生成AIが見出しの構成を提案する。構成は「見出し（書き方）」を1行に1つ並べたもので、
+  その場で直せる（生成AIを使わずに自分で書いてもよい）。「開始」でその構成のレポートを作る。構成が空のまま「開始」を押したときは、
+  構成を作って止まり、確かめてからもう一度押す（確かめずに作り始めない）。
+  - 気に入った構成は名前を付けて **「テンプレートとして保存」**。次回から形式の一覧の「自分のテンプレート」で選べ、「編集」で
+    見出しを直す・削除する（50個まで。見出しは12個まで。似ていて区別できない見出しの組み合わせは保存できない）。
+  - どの形式でも **読み手**（上長・役員向け／顧客向け／技術者向け）・**長さ**（短め／標準／詳しめ）・**追加の指示**（例: 数値を中心に）を
+    選べる。これらは文章にする最終段の指示にだけ添える（事実を抜き出す部分要約は変えないので、読み手を変えた作り直しでは
+    途中結果を再利用できる）。出典番号の付け方と「記事に無いことは書かない」は変わらない。
+  - 標準の形式に **週次ダイジェスト／課題と機会の整理／技術動向レポート** を追加。
+- **レポートを作った後に直す（Phase 10）** — レポートの各見出しの横の **「書き直す」** で、その見出しだけを生成AIに書き直させる
+  （指示どおりに／読みやすく／短く／詳しく。左で選択中の記事のうち出典に無いものを足して書かせることもできる。ほかの見出しと
+  出典番号は変わらない）。**「編集」** で本文と題名を手で直す（Markdown。出典に無い番号 [n] は保存のときに除く）。
+  直すたびに **版** が残り、「版」から前の内容を見る・戻す（20個まで。戻した結果も版になる）。書き出し（Word・PDF など）は
+  いまの版で作る。
+  - 書き直しの回答に出典番号が1つも無い・生成に失敗した・書き直しの間に別の画面で更新された、ときは元の本文のまま。
+  - 足した記事は、書き直した本文で引用されたものだけが出典の末尾に入る（記事の出典は1000件まで）。
+  - 元から出典番号の無い見出し（「確認したいこと」など）は、出典番号が無くても書き直せる。
+  - 編集中は、版を「見る」「戻す」を押せない（編集中の内容を消さないため）。
+- **根拠を確認（Phase 10・生成AIは使わない）** — レポートの **「根拠を確認」** を押すと、文ごとに出典 [n] の記事と照らし合わせる。
+  出典番号を押すと **その文にいちばん近い出典の文**（見出し・要約・取得済みの本文から）が小窓に出る。次の文には **「要確認」** の印が付き、
+  押すと理由が出る: 数値・日付が出典の記事に見つからない（別の出典にあれば「出典番号の付け違いかも」と知らせる）／片仮名・英字の語が
+  出典のどの記事にも無い／数値のある文に出典番号が無い／出典の記事に近い文が無い／出典の記事が過去ログに残っていない。
+  「1.2兆」と「1兆2000億」、「12.3万」と「12万3000」、「30%」と「3割」のような表記の違いは同じとみなす。言い換えや計算した値にも
+  印が付くことがあるので、印は「確かめてください」の意味（誤りと決めつけない）。表の中・Q&A の「問い」・太字だけの行（小見出し）は
+  確かめない。変化ブリーフでは、件数の集計に基づく文（出典番号を付けない決まり）に「出典番号が無い」の印を付けない。
 - **テーマ（保存した検索条件）・新着差分・週次ブリーフ** — リサーチの「テーマ ▾」で
   現在の条件（キーワード×情報源×期間×カテゴリ）に名前を付けて保存。期間が「今月」「先週」などの暦の期間なら、
   日付ではなくその期間として保存し、件数・新着は使うときの期間で数える（翌月も「今月」の新着が入る）。テーマを開くと条件が
@@ -653,7 +680,7 @@ AI 設定や同義語辞書を既定値で上書きし、200 を返していた�
 | POST | `/api/research/entities/ai` | ローカルLLM で見出しから固有名詞を抽出（JSON: `ids[]`、最大80件）。`aliases` と OR 条件 `q` つき |
 | GET | `/api/research/watch/trends?weeks=` | ウォッチ（`kind=watch` のテーマ）ごとの週別件数（既定8週・月曜始まり） |
 | GET | `/api/archive/stats` | 過去ログの件数・期間・情報源別/カテゴリ別件数・保存の設定 `retention`・削除を止めている理由 `retention_paused`（`/api/archive/search` の `stats` にも同じ項目） |
-| POST | `/api/research/report` | レポート生成ジョブの開始（JSON: `ids[]`, `question?`, `template?`=overview/timeline/brief/compare/account/change, `filters?`, `fulltext?`=本文も取得, `groups?`=[{label, ids[]}]（比較レポート: 記事行に〔A〕〔B〕タグ）, `title?`）→ `job_id` |
+| POST | `/api/research/report` | レポート生成ジョブの開始（JSON: `ids[]`, `question?`, `template?`=overview/timeline/brief/compare/account/change/digest/issues/tech・`custom:<自分のテンプレートの id>`・`free`（自由レポート: `free`={name?, sections} と `request?`=依頼文）, `audience?`=boss/customer/engineer, `length?`=short/long, `instructions?`=追加の指示, `filters?`, `fulltext?`=本文も取得, `groups?`=[{label, ids[]}]（比較レポート: 記事行に〔A〕〔B〕タグ）, `title?`）→ `job_id` |
 | POST | `/api/research/compare` | 比較ビュー（JSON: `a`={q,sources[],category,days,from,to,period?,archived?,label?}, `b`={theme_id} / {prev:true} / 条件。`a.period`=this_week/last_week/this_month/last_month/this_quarter/last_quarter なら `b.prev` は前の同じ種類の期間まるごと（`a` に日付が無ければ `a` の範囲も period から））→ 両側の件数・条件文・情報源・固有名詞・期間内ヒストグラム・記事id、共通／片方だけの固有名詞。各側の `total` は条件に合う全件数・`sources`（上位6）も全件で集計、`sampled` は固有名詞・`ids`・`newest`/`oldest` を集計した新しい順の件数（最大300） |
 | GET | `/api/research/report/status?id=` | ジョブの進捗（state=queued/fetching/mapping/reducing/done/error, done/total, sub。本文取得ジョブも同じ）。商談ブリーフで Word も作るジョブは `export_after`（"docx"）を持ち、done と同時に続きの書き出しジョブの `export_job`（始められなかったときは理由の `export_error`）が付く |
 | POST | `/api/research/fulltext` | 選択記事の本文一括取得ジョブ（JSON: `ids[]`、最大80件、`force?`=キャッシュを使わず取り直す）→ `job_id`。完了時に `summary{ok,partial,failed,cached,selenium,multi,pages_extra,ai_judged,paywall}` と記事ごとの可否（`pages`・`note`） |
@@ -663,7 +690,16 @@ AI 設定や同義語辞書を既定値で上書きし、200 を返していた�
 | POST | `/api/research/themes/brief` | ブリーフ生成ジョブ（JSON: `id`, `days?`=7, `since?`="last"=前回ブリーフ以降, `template?`=brief, `fulltext?`）→ `job_id` |
 | DELETE | `/api/research/themes?id=` | テーマ削除 |
 | GET | `/api/research/reports` | 保存済みレポート一覧（`template`・種類の表示名 `kind_name`。会話から保存したものは `qa`／「Q&A」） |
-| GET | `/api/research/report?id=` | レポート1件（Markdown・出典・統計） |
+| GET | `/api/research/report?id=` | レポート1件（Markdown・出典・統計。`&ver=` で前の版の題名・本文・出典。`stats.ver` がいまの版） |
+| GET | `/api/research/report/versions?id=` | レポートの版の一覧（新しい順。`ver`・`saved_at`・`note`・`chars`・`current`） |
+| GET | `/api/research/report/evidence?id=` | 根拠の確認（生成AIを使わない照合）。`items[]`（`text`=本文の中の文・`cites`・`quotes[{n, quote, score, where}]`・`flags[{kind, token, msg, elsewhere?}]`。kind は number / date / name / uncited / weak / missing）と `summary` |
+| POST | `/api/research/report/revise` | 見出し単位の書き直しのジョブ開始（JSON: `id`, `section`=「## 見出し」の0始まりの番号, `mode?`=rewrite/shorter/longer/custom, `instructions?`, `add_ids[]?`=足す記事（30件まで）, `head?`, `base_ver?`）。進捗は `report/status`（kind=revise。完了で `ver`・`before_chars`・`after_chars`・`added`）。版が食い違えば 409 |
+| POST | `/api/research/report/edit` | 手で編集した本文を新しい版として保存（JSON: `id`, `markdown`（60,000字まで）, `title?`, `base_ver?`）。出典に無い番号は除き `bad_cites` で返す |
+| POST | `/api/research/report/restore` | 前の版に戻す（JSON: `id`, `ver`, `base_ver?`） |
+| GET | `/api/research/templates` | レポートの形式: 標準の形式 `builtin[]`・自分のテンプレート `templates[]`・読み手 `audiences[]`・長さ `lengths[]` |
+| POST | `/api/research/templates` | 自分のテンプレートの保存（JSON: `name`, `sections`=配列または1行に1つの文字列, `audience?`, `length?`, `instructions?`, `id?`=上書き） |
+| POST | `/api/research/templates/draft` | 自由レポート: 依頼文から構成を生成AIに作らせる（JSON: `request`, `ids[]?`。保存はしない。応答 `name`・`sections[]`） |
+| DELETE | `/api/research/templates?id=` | 自分のテンプレートの削除（作成済みのレポートは残る） |
 | GET | `/api/research/report/export?id=&fmt=md\|docx` | Markdown / Word で書き出し（ダウンロード） |
 | POST | `/api/research/export` | 文書生成ジョブ（JSON: `kind`=docx/xlsx/pptx/pdf/mail, 対象 `report_id` / `ids[]` / `theme_id`, `instructions?`, `slides?`, `fulltext?`, `question?`）→ `job_id`（進捗は report/status。state=preparing/composing/building, `label`）。`kind`=mail（メール下書き）は `report_id` が必須（無ければ 400「メール下書きは保存済みレポート（会話の回答を保存したものを含む）から作成します」）で、`tone?`=boss（上長への報告・既定）/team（チーム共有）、`length?`=short（短め・既定）/normal（標準）。生成AIが未設定でもレポートの本文から作る |
 | GET | `/api/research/exports` | 生成した文書の一覧（種類・タイトル・サイズ・元レポート・meta。meta の `missing` は元レポートの出典のうち過去ログから消えていた記事の件数。メール下書き（`kind`=mail・`kind_name`=メール下書き）の meta は `subject`・`text`（本文）・`cited`（引用した出典番号）・`fallback`（生成AIを使わずに作った）・`note`・`articles`・`tone`・`length`） |
@@ -710,5 +746,19 @@ news-portal/
 ├── icons/       # アプリのアイコン（.ico / .svg / .png）と「アプリとしてインストール」用のマニフェスト
 ├── feeds.json   # フィード登録（初回起動時に自動生成 / UIからも編集される）
 ├── settings.json# AI API 設定・過去ログの保存の設定（"archive"）など（初回保存時に生成・.gitignore 対象・APIキーを含む）
+├── tests/       # 自動テスト（標準ライブラリの unittest・模擬の生成AI。tests/browser/ は Playwright の画面のテスト）
 └── README.md
 ```
+
+## テスト
+
+実際の生成AIもネットワークも使わない（アプリを一時フォルダに写し、模擬の生成AIと過去ログの記事 8 件で動かす。手元のデータには触れない）。
+
+```
+cd news-portal
+python -m unittest discover -s tests -v        # API・単体（標準ライブラリのみ）
+node tests/browser/report_ui.js                # 画面（Playwright が要る: npm i playwright && npx playwright install chromium）
+python tests/serve.py                          # テスト用のサーバーを立てて手で触る（Enter で終了）
+```
+
+GitHub Actions（`.github/workflows/news-portal.yml`）で、Ubuntu と Windows の API・単体テストと、Ubuntu の画面のテストを実行する。
