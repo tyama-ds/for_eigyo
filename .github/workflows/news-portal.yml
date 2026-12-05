@@ -1,0 +1,55 @@
+# news-portal（Prism ニュースポータル）のテスト。実際の生成AIもネットワークも使わない（模擬の生成AI・一時フォルダ）。
+name: news-portal tests
+
+on:
+  push:
+    paths: ["news-portal/**", ".github/workflows/news-portal.yml"]
+  pull_request:
+    paths: ["news-portal/**", ".github/workflows/news-portal.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: news-portal
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compileall
+        run: python -m compileall -q server.py docgen.py tests
+      - name: Unit + API tests（標準ライブラリのみ）
+        run: python -m unittest discover -s tests -v
+        env:
+          PYTHONUTF8: "1"
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: news-portal
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Playwright（Chromium）
+        run: |
+          npm install --no-save --no-package-lock playwright@1.63.0
+          npx playwright install --with-deps chromium
+      - name: 画面のテスト（Playwright）
+        run: node tests/browser/report_ui.js

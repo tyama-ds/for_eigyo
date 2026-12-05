@@ -497,6 +497,48 @@ kbd{font-family:var(--font-sans); font-size:11.5px; background:var(--surface-2);
 .rs__bar .rs__count{flex:1; min-width:0}
 .rs__formrow{display:flex; align-items:center; gap:8px; flex-wrap:wrap}
 .rs__formrow select{padding:5px 8px; border-radius:8px; background:var(--surface); border:1px solid var(--line); color:var(--text); font:inherit; font-size:12px}
+.rs__free{display:flex; flex-direction:column; gap:7px}
+.rs__free[hidden]{display:none}
+.rs__form textarea, .rpt__edit textarea{padding:7px 10px; border-radius:8px; border:1px solid var(--line); background:var(--surface); color:var(--text);
+  font:inherit; font-size:12.5px; line-height:1.6; outline:none; resize:vertical; width:100%; min-height:3.2em}
+.rs__form textarea:focus, .rpt__edit textarea:focus{border-color:var(--accent)}
+.rs__lbl{display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--text-2)}
+.rs__style input{flex:1 1 180px; min-width:0}
+#rsFreeName{flex:1 1 180px; min-width:0}
+/* レポートを直す・根拠を確かめる（Phase 10） */
+.rpt{position:relative}
+.rpt__secbtn{margin-left:8px; padding:1px 8px; font-size:11px; font-weight:600; border-radius:999px; border:1px solid var(--line-2); background:transparent;
+  color:var(--text-3); cursor:pointer; vertical-align:middle; font-family:inherit}
+.rpt__secbtn:hover, .rpt__secbtn[aria-expanded="true"]{color:var(--accent); border-color:var(--accent)}
+.rpt__secbtn:disabled{opacity:.45; cursor:default}
+.rpt__rev, .rpt__edit, .rpt__vers, .rpt__ev{display:flex; flex-direction:column; gap:7px; margin:6px 0 10px; padding:9px 11px; border:1px solid var(--line);
+  border-radius:10px; background:var(--surface-2)}
+.rpt__rev input, .rpt__edit input{padding:6px 9px; border-radius:8px; border:1px solid var(--line); background:var(--surface); color:var(--text);
+  font:inherit; font-size:12.5px; outline:none; min-width:0; width:100%}
+.rpt__rev input:focus, .rpt__edit input:focus{border-color:var(--accent)}
+.rpt__row{display:flex; align-items:center; gap:6px; flex-wrap:wrap}
+.rpt__row .hint, .rpt__ev .hint, .rpt__vers .hint, .rpt__edit .hint{font-size:11.5px; color:var(--text-3)}
+.rpt__vers ul{list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:4px}
+.rpt__vers li{display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; padding:3px 0; border-bottom:1px dashed var(--line)}
+.rpt__vers li:last-child{border-bottom:none}
+.rpt__vers .v{font-weight:700; white-space:nowrap} .rpt__vers .t{flex:1 1 160px; min-width:0; color:var(--text-2); overflow-wrap:anywhere}
+.rpt__banner{display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:6px 0; padding:6px 10px; border-radius:8px; font-size:12px; font-weight:600;
+  background:color-mix(in srgb, var(--accent) 14%, transparent); color:var(--text)}
+.rpt__ev b{font-weight:700}
+.ev--warn{background:color-mix(in srgb, #f5b83b 24%, transparent); border-radius:3px; box-decoration-break:clone; -webkit-box-decoration-break:clone}
+.ev__chip{margin-left:4px; padding:0 6px; font-size:10.5px; font-weight:700; line-height:1.6; border-radius:999px; border:1px solid #b97a00; background:#fff4d6;
+  color:#7a4f00; cursor:pointer; font-family:inherit; vertical-align:baseline; white-space:nowrap}
+:root[data-theme="dark"] .ev__chip{background:#3a2c08; color:#ffd77a; border-color:#a67c1a}
+.evpop{position:absolute; z-index:5; left:8px; right:8px; max-width:440px; padding:10px 12px; border-radius:10px; border:1px solid var(--line-2);
+  background:var(--surface); color:var(--text); box-shadow:0 10px 30px rgba(0,0,0,.28); font-size:12.5px; line-height:1.6}
+.evpop__h{font-weight:700; margin-bottom:4px; overflow-wrap:anywhere; padding-right:26px}
+.evpop__q{margin:6px 0; padding:6px 9px; border-left:3px solid var(--accent); background:var(--surface-2); border-radius:0 6px 6px 0; overflow-wrap:anywhere}
+.evpop ul{margin:4px 0 4px 16px; padding:0} .evpop li{margin:3px 0}
+.evpop__x{position:absolute; top:6px; right:6px; width:24px; height:24px; border-radius:6px; border:none; background:transparent; color:var(--text-3);
+  cursor:pointer; font-size:15px; line-height:1}
+.evpop__x:hover{color:var(--text); background:var(--surface-2)}
+.evpop .hint{font-size:11.5px; color:var(--text-3)}
+.cite.cite--ev{cursor:pointer; border-bottom:1px dotted currentColor}
 .rs__form select{max-width:100%; min-width:0}   /* 長い題名（比較レポートなど）の選択肢があっても行からはみ出さない（矢印が隠れていた） */
 .rs__savedpanel{min-width:320px; max-width:440px}
 .rs__srcpanel.right{left:auto; right:0}   /* 右端のボタンから開くパネルは右寄せ（モーダルからはみ出さない） */
@@ -1934,8 +1976,36 @@ body.arc-on .topbar .search{visibility:hidden}
             <option value="timeline">時系列レポート</option>
             <option value="brief">要点ブリーフ</option>
             <option value="account">取引先ブリーフ</option>
+            <option value="digest">週次ダイジェスト</option>
+            <option value="issues">課題と機会の整理</option>
+            <option value="tech">技術動向レポート</option>
+            <optgroup label="自分のテンプレート" id="rsRTMine" hidden></optgroup>
+            <option value="free">自由レポート（内容を指定して作る）…</option>
           </select>
+          <button class="btn ghost sm" type="button" id="rsTplEditBtn" hidden title="選んだ自分のテンプレートの見出しを直す・削除する">編集</button>
           <span class="hint">対象: 選択中 <b id="rsRCount">0</b> 件</span>
+        </div>
+        <div class="rs__free" id="rsFree" hidden>
+          <textarea id="rsFreeReq" rows="2" maxlength="500" aria-label="どんなレポートにしたいか" placeholder="どんなレポートにしたいか（例: 競合3社の設備投資を会社ごとに整理し、最後に商談で使える論点を3つ）"></textarea>
+          <div class="rs__formrow">
+            <button class="btn ghost sm" type="button" id="rsFreeDraft" title="上の内容から、生成AIが見出しの構成を提案します。提案は下の欄で直せます">構成を作る（AI）</button>
+            <span class="hint" id="rsFreeMsg" role="status" aria-live="polite"></span>
+          </div>
+          <textarea id="rsFreeSecs" rows="5" aria-label="構成（見出しを1行に1つ）" placeholder="構成（見出しを1行に1つ。書き方は（ ）の中に）&#10;例:&#10;各社の設備投資（会社ごとに1〜2文）&#10;投資の狙いの違い（3項目以内）&#10;商談で使える論点（3項目）"></textarea>
+          <div class="rs__formrow">
+            <input id="rsFreeName" type="text" maxlength="40" aria-label="この構成の名前" placeholder="この構成の名前（保存するとき。例: 競合の設備投資）">
+            <button class="btn ghost sm" type="button" id="rsFreeSave" title="この構成を「自分のテンプレート」として保存します（次回から形式の一覧で選べます）">テンプレートとして保存</button>
+            <button class="btn ghost sm" type="button" id="rsFreeDel" hidden>このテンプレートを削除</button>
+          </div>
+        </div>
+        <div class="rs__formrow rs__style">
+          <label class="rs__lbl">読み手 <select id="rsRAud" aria-label="読み手">
+            <option value="">指定なし</option><option value="boss">上長・役員向け</option><option value="customer">顧客向け</option><option value="engineer">技術者向け</option></select></label>
+          <label class="rs__lbl">長さ <select id="rsRLen" aria-label="長さ">
+            <option value="">標準</option><option value="short">短め</option><option value="long">詳しめ</option></select></label>
+          <input id="rsRInst" type="text" maxlength="300" aria-label="追加の指示" placeholder="追加の指示（任意。例: 数値を中心に）" autocomplete="off">
+        </div>
+        <div class="rs__formrow">
           <span style="flex:1"></span>
           <button class="btn ghost sm" type="button" id="rsRCancel">閉じる</button>
           <button class="btn sm" type="button" id="rsRStart">開始</button>
@@ -3944,7 +4014,7 @@ function rsMount(){   // リサーチの中身を準備（モーダルを開い�
   // 会話を変える処理は閉じている間も自分で描き直す（閉じたモーダルは見えないだけで配置は残る）。開き直すたびに作り直すと、
   // 開いた「出典」が閉じ、読んでいた位置が末尾へ飛ぶので、戻したとき・まだ描いていないときだけ描く
   if(restored || !$("#rsLog").childElementCount) renderRsLog();
-  renderRsQuick(); loadReports(); loadThemes(); loadSynonyms(); loadExports(); loadDocs();
+  renderRsQuick(); loadReports(); loadThemes(); loadSynonyms(); loadExports(); loadDocs(); loadTemplates();
 }
 function openResearch(){
   if(document.title.startsWith(DONE_MARK)) document.title=document.title.slice(DONE_MARK.length);   // 「(✓) 」は画面を開いたら消す
@@ -4106,6 +4176,10 @@ function renderRsLog(){
   const log=$("#rsLog"); if(!log) return;
   const prev={top:log.scrollTop, near:log.scrollHeight-log.scrollTop-log.clientHeight<=120, len:log.childElementCount};   // 描き直す前の読んでいる位置
   if(RS_STANDALONE) prev.pageNear=rsappPageNear();   // 別タブのスマホ幅はページ全体がスクロールする（描き直す前に測る）
+  // 欄の中で入力中（レポートの編集・書き直しの指示）なら、描き直した後に同じ欄へフォーカスと入力位置を戻す
+  const ae=document.activeElement;
+  const keep = ae && ae.id && log.contains(ae) && /^(INPUT|TEXTAREA)$/.test(ae.tagName) ? {id:ae.id, a:ae.selectionStart, b:ae.selectionEnd, top:ae.scrollTop} : null;
+  rptPopClose(false);
   log.innerHTML="";
   if(!RS.msgs.length && RS_STANDALONE) log.append(rsappHello());   // 別タブ: 「作る」5種類のカード
   else if(!RS.msgs.length){
@@ -4123,6 +4197,8 @@ function renderRsLog(){
   const sb=$("#rsSend"); if(sb) sb.disabled=RS.busy||!!RS.ask;   // 回答の生成中は次の質問を待ってもらう（書き出しの指示は受け付ける）
   if(RS_STANDALONE) rsappScrollLog(log, prev);   // 別タブ: 上の方を読んでいる間は位置を動かさず「↓ 新しい出力」を出す
   else rsModalScrollLog(log, prev);
+  if(keep){ const n=document.getElementById(keep.id);
+    if(n){ try{ n.focus({preventScroll:true}); if(keep.a!=null) n.setSelectionRange(keep.a, keep.b); n.scrollTop=keep.top; }catch(e){} log.scrollTop=prev.top; } }
   rsPersistSoon();
 }
 const RS_WHOLE_ROLES=["report","compare","change"];   // まとめて届く出力（回答は流れてくるので末尾を追う）
@@ -4304,9 +4380,10 @@ function rsRestore(){
   const hex=v=>typeof v==="string" && /^[0-9a-f]{16}$/.test(v);
   if(st.job && hex(st.job.id)){   // 途中だったレポート生成・書き出しの進捗を追い直す
     const p=st.job.payload && typeof st.job.payload==="object" && Array.isArray(st.job.payload.ids) ? st.job.payload : null;
-    RS.job={id:st.job.id, kind:st.job.kind==="export"?"export":"report", export_kind:String(st.job.export_kind||""), state:"queued", total:0, done:0,
+    RS.job={id:st.job.id, kind:["export","revise"].includes(st.job.kind)?st.job.kind:"report", export_kind:String(st.job.export_kind||""), state:"queued", total:0, done:0,
             articles:p?p.ids.length:0, fulltext:!!(p&&p.fulltext), payload:p};
-    RS.msgs.push({role:"progress"}); pollReport();
+    if(RS.job.kind!=="revise") RS.msgs.push({role:"progress"});   // 書き直しの進捗はレポートの中に出す
+    pollReport();
   }
   if(st.ask && hex(st.ask.id)){   // 途中だった会話の回答を追い直す
     RS.ask={id:st.ask.id, question:String(st.ask.question||"")};
@@ -4335,7 +4412,7 @@ function rsNotifyDone(kind){   // 画面を閉じている・別のタブを見�
   if(RS_STANDALONE) rsappDone(kind);   // 別タブ: ヘッダーのジョブ表示を「…ができました — 開く」に
   let closed=true; try{ closed=document.hidden || (!RS_STANDALONE && !$("#researchModal").classList.contains("show")); }catch(e){}
   if(!closed) return;
-  toast(kind==="ask" ? "回答ができました" : kind==="export" ? "ファイルができました" : "レポートができました");
+  toast(kind==="ask" ? "回答ができました" : kind==="export" ? "ファイルができました" : kind==="revise" ? "書き直しができました" : "レポートができました");
   if(!document.title.startsWith(DONE_MARK)) document.title=DONE_MARK+document.title;
 }
 
@@ -4351,7 +4428,8 @@ function toggleReportForm(show){
   const f=$("#rsReportForm"); f.hidden=!show;
   if(show){ toggleAcctForm(false); toggleChgForm(false); toggleCmpForm(false); toggleExportForm(false); syncRThin();   // 開くフォームは常に1つ
             const q=$("#rsRQ"); if(!q.value.trim()) q.value=defaultQuestion(); $("#rsRCount").textContent=String(RS.sel.size); q.focus(); q.select();
-            $("#rsRDocsN").textContent=String(RS.docs.length); $("#rsRDocs").disabled=!RS.docs.length; if(!RS.docs.length) $("#rsRDocs").checked=false; }
+            $("#rsRDocsN").textContent=String(RS.docs.length); $("#rsRDocs").disabled=!RS.docs.length; if(!RS.docs.length) $("#rsRDocs").checked=false;
+            syncTplForm(); }
 }
 function retryEl(m){   // 失敗したレポート生成: 同じ条件で再実行（完了した部分要約・統合は再利用される）
   const w=el("div",{}); w.append(bubbleEl(m));
@@ -4365,12 +4443,95 @@ async function startReport(){
   if(!aiReady()){ RS.msgs.push({role:"error",text:"⚠ 生成AIが未設定です。"+RS_SETTINGS_HINT+"から登録してください。"}); renderRsLog(); return; }
   const ids=RS.results.filter(a=>RS.sel.has(a.id)).map(a=>a.id);
   if(!ids.length){ toast("記事を1件以上選択してください","err"); return; }
-  const question=($("#rsRQ").value||"").trim(), template=$("#rsRT").value, fulltext=$("#rsRFull").checked;
+  let question=($("#rsRQ").value||"").trim(); const template=$("#rsRT").value, fulltext=$("#rsRFull").checked;
+  const style={audience:$("#rsRAud").value, length:$("#rsRLen").value, instructions:$("#rsRInst").value.trim()};
+  if(template==="free"){   // 自由レポート: 構成（見出し）が空なら、依頼文から生成AIに作らせて確かめてもらう（確かめずに作り始めない）
+    const secs=$("#rsFreeSecs").value.trim(), req=$("#rsFreeReq").value.trim();
+    if(!secs){
+      if(!req){ toast("どんなレポートにしたいかを書いて「構成を作る（AI）」を押すか、構成を自分で書いてください","err"); $("#rsFreeReq").focus(); return; }
+      if(await draftFree()) toast("構成を作りました。確かめて、よければもう一度「開始」を押してください");
+      return;
+    }
+    style.free={name:$("#rsFreeName").value.trim(), sections:secs}; style.request=req;
+    if(req && (!question || question===defaultQuestion())) question=req.slice(0,300);   // 問いを変えていなければ、依頼文を問いにする（事実の抽出もそれに沿う）
+  }
   const useDocs=$("#rsRDocs").checked && RS.docs.length>0;
   const docs = useDocs ? (RS.docSel.size>=RS.docs.length ? "all" : [...RS.docSel]) : undefined;
   if(useDocs && Array.isArray(docs) && !docs.length){ toast("「資料」で使う資料にチェックを入れてください","err"); return; }
   const doc_k=parseInt($("#rsRDocK").value,10)||20;
-  runReport({ids, question, template, filters:rsFiltersPayload(), fulltext, docs, doc_k});
+  runReport(Object.assign({ids, question, template, filters:rsFiltersPayload(), fulltext, docs, doc_k}, style));
+}
+// ---- レポートの形式: 自分のテンプレート・自由レポート（依頼文 → 構成の提案 → 確かめて作る）・読み手と長さ（Phase 10） ----
+const TPL={list:[], editId:"", busy:false, want:null};   // want: 別タブへ引き継いだ形式（一覧が届いてから選ぶ）
+async function loadTemplates(){
+  try{ const d=await api("/api/research/templates"); TPL.list=d.templates||[]; }catch(e){}
+  renderTplOptions();
+}
+function renderTplOptions(){
+  const g=$("#rsRTMine"), sel=$("#rsRT"); if(!g) return;
+  const cur=TPL.want||sel.value; TPL.want=null;
+  g.innerHTML=""; TPL.list.forEach(t=>g.append(el("option",{value:"custom:"+t.id, text:t.name})));
+  g.hidden=!TPL.list.length;
+  sel.value=[...sel.options].some(o=>o.value===cur) ? cur : "overview";
+  syncTplForm();
+}
+function tplCurrent(){ const v=$("#rsRT").value; return v.startsWith("custom:") ? (TPL.list.find(t=>"custom:"+t.id===v)||null) : null; }
+function syncTplForm(){   // 形式の選択に合わせて、自由レポートの欄と「編集」を出し入れする
+  const v=$("#rsRT").value, free=v==="free";
+  if(!free) TPL.editId="";
+  $("#rsFree").hidden=!free; $("#rsTplEditBtn").hidden=!tplCurrent();
+  $("#rsFreeDel").hidden=!(free && TPL.editId);
+  $("#rsFreeSave").textContent = TPL.editId ? "テンプレートを上書き保存" : "テンプレートとして保存";
+}
+function tplPicked(){   // 形式を選び直した: 自分のテンプレートなら、保存してある読み手・長さ・追加の指示を欄に入れる
+  const t=tplCurrent();
+  if(t){ $("#rsRAud").value=t.audience||""; $("#rsRLen").value=t.length||""; $("#rsRInst").value=t.instructions||""; }
+  syncTplForm();
+  if($("#rsRT").value==="free" && !$("#rsFreeSecs").value.trim()) $("#rsFreeReq").focus();
+}
+function tplEdit(){   // 選んだ自分のテンプレートを、自由レポートの欄に開いて直す
+  const t=tplCurrent(); if(!t) return;
+  $("#rsRT").value="free"; TPL.editId=t.id;
+  $("#rsFreeName").value=t.name; $("#rsFreeSecs").value=(t.sections||[]).join("\n"); $("#rsFreeMsg").textContent="「"+t.name+"」を編集しています";
+  syncTplForm(); $("#rsFreeSecs").focus();
+}
+async function draftFree(){   // 依頼文から、生成AIに構成（見出し）を作らせる。戻り値: 作れたか
+  if(TPL.busy) return false;
+  const req=$("#rsFreeReq").value.trim(), msg=$("#rsFreeMsg"), btn=$("#rsFreeDraft");
+  if(req.length<4){ toast("どんなレポートにしたいかを書いてください","err"); $("#rsFreeReq").focus(); return false; }
+  if(!aiReady()){ toast("生成AIが未設定です。構成を自分で書けば、そのまま作れます（見出しを1行に1つ）","err"); return false; }
+  if($("#rsFreeSecs").value.trim() && !confirm("いまの構成を、生成AIの提案で置き換えますか？")) return false;
+  TPL.busy=true; btn.disabled=true; msg.textContent="構成を考えています…（ローカルLLMでは1分ほどかかることがあります）";
+  try{
+    const ids=RS.results.filter(a=>RS.sel.has(a.id)).map(a=>a.id).slice(0,200);
+    const d=await api("/api/research/templates/draft",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({request:req, ids})});
+    $("#rsFreeSecs").value=(d.sections||[]).join("\n");
+    if(!TPL.editId) $("#rsFreeName").value=d.name||"";
+    msg.textContent="構成を作りました（見出し "+(d.sections||[]).length+" 個）。下の欄で直せます";
+    return true;
+  }catch(e){ msg.textContent=""; toast(e.server?e.message:"構成を作れませんでした（サーバーから応答がありません）","err"); return false; }
+  finally{ TPL.busy=false; btn.disabled=false; }
+}
+async function saveFree(){   // 自由レポートの構成を「自分のテンプレート」として保存（編集中なら上書き）
+  const name=$("#rsFreeName").value.trim(), secs=$("#rsFreeSecs").value.trim();
+  if(!secs){ toast("構成（見出し）を入力してください","err"); $("#rsFreeSecs").focus(); return; }
+  if(!name){ toast("保存する名前を入力してください","err"); $("#rsFreeName").focus(); return; }
+  const body={name, sections:secs, audience:$("#rsRAud").value, length:$("#rsRLen").value, instructions:$("#rsRInst").value.trim()};
+  if(TPL.editId) body.id=TPL.editId;
+  try{
+    const d=await api("/api/research/templates",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    TPL.want="custom:"+d.template.id; TPL.editId="";
+    await loadTemplates();
+    toast("テンプレート「"+d.template.name+"」を保存しました（形式の一覧から選べます）");
+  }catch(e){ toast(e.server?e.message:"保存に失敗しました","err"); }
+}
+async function delFree(){
+  const t=TPL.list.find(x=>x.id===TPL.editId); if(!t) return;
+  if(!confirm("テンプレート「"+t.name+"」を削除しますか？（作成済みのレポートは残ります）")) return;
+  try{ await api("/api/research/templates?id="+encodeURIComponent(t.id),{method:"DELETE"});
+       TPL.editId=""; TPL.want="overview"; $("#rsFreeName").value=""; $("#rsFreeSecs").value=""; $("#rsFreeMsg").textContent="";
+       await loadTemplates(); toast("テンプレートを削除しました"); }
+  catch(e){ toast(e.server?e.message:"削除に失敗しました","err"); }
 }
 async function runReport(payload){
   if(RS.job && !["done","error"].includes(RS.job.state)){ toast("生成中のレポートがあります。完了をお待ちください","err"); return; }
@@ -4389,10 +4550,27 @@ async function pollReport(){
   try{
     const s=await api("/api/research/report/status?id="+encodeURIComponent(RS.job.id));
     if(RS.job!==job) return;
+    if(s && s.ok===false && RS.job.kind==="revise"){ RS.job.state="error"; renderRsLog(); return; }   // 書き直しのジョブが消えていた（レポートは元のまま）
     if(s && s.ok===false){   // サーバーがジョブを知らない（再起動した・再読み込みの後で追い直したジョブが消えていた）
       RS.job.state="error"; replaceProgress({role:"error", text:"⚠ サーバーが再起動したため進捗を追えません。保存済みレポートを確認してください"}); return;
     }
     RS.job=Object.assign(RS.job, s);
+    if(RS.job.kind==="revise"){   // 見出し単位の書き直し: 進捗はレポートの中（その見出しの下）に出す
+      if(s.state==="done"){
+        const u=rptUi(s.report_id); u.note={text:"「"+(s.head||"")+"」を書き直しました（"+(s.before_chars||0)+"字 → "+(s.after_chars||0)+"字）"
+          +(s.add_asked ? "。足した記事 "+s.add_asked+" 件のうち "+(s.added||0)+" 件を引用しました" : "")+(s.bad_cites ? "。範囲外の出典番号 "+s.bad_cites+" 個を除きました" : "")};
+        await rptReload(s.report_id); if(RS.job!==job) return;
+        rptShow(s.report_id, 'h3[data-sec="'+(parseInt(s.section,10)||0)+'"]');
+        loadReports(); rsNotifyDone("revise"); return;
+      }
+      if(s.state==="error"){
+        rptUi(RS.job.report_id).note={err:true, text:"書き直しに失敗しました: "+(s.error||"")};
+        toast("書き直しに失敗しました: "+(s.error||""),"err");
+        if(s.conflict) await rptReload(RS.job.report_id); else renderRsLog();
+        return;
+      }
+      rptRevProgress(); RS.jobTimer=setTimeout(pollReport, 1200); return;
+    }
     if(s.state==="done" && s.kind==="export"){   // 文書生成ジョブ
       replaceProgress({role:"export", data:s.export}); loadExports(); if(s.report_id) loadReports(); rsNotifyDone("export"); return;
     }
@@ -4417,7 +4595,9 @@ async function pollReport(){
     if(s.state==="error"){ replaceProgress({role:"error", text:"⚠ "+(s.kind==="export"?"文書の作成":"レポート生成")+"に失敗しました: "+(s.error||""),
                                              retry: s.kind==="export" ? null : RS.job.payload}); return; }
     rsRenderProgress();   // 進捗の表示だけを差し替える（開いている「出典」や読んでいる位置を 1.5 秒ごとに戻さない）
-  }catch(e){ if(RS.job!==job) return; replaceProgress({role:"error", text:"⚠ 進捗の取得に失敗しました（サーバーが再起動した可能性）。保存済みレポートを確認し、無ければ同じ条件で再実行してください",
+  }catch(e){ if(RS.job!==job) return;
+             if(RS.job.kind==="revise"){ RS.job.state="error"; toast("書き直しの進捗を取得できませんでした（サーバーが再起動した可能性）。レポートを開き直して確かめてください","err"); renderRsLog(); return; }
+             replaceProgress({role:"error", text:"⚠ 進捗の取得に失敗しました（サーバーが再起動した可能性）。保存済みレポートを確認し、無ければ同じ条件で再実行してください",
                               retry: RS.job && RS.job.kind!=="export" ? RS.job.payload : null}); if(RS.job) RS.job.state="error"; return; }
   RS.jobTimer=setTimeout(pollReport, 1500);
 }
@@ -4465,7 +4645,29 @@ function progressEl(){
   return w;
 }
 function fmtDur(s){ s=Math.max(0,Math.round(s)); return s<90 ? s+"秒" : s<5400 ? Math.round(s/60)+"分" : (Math.round(s/360)/10)+"時間"; }
-function mdInline(text, sources){   // 太字と出典番号 [n] だけを安全に DOM 化（textContent 描画）
+function mdInline(text, sources, evc){   // evc（根拠の確認の結果）があれば、文ごとに「要確認」の印と、出典番号から根拠の文を出す
+  if(!evc || !evc.items.length) return mdInlineRaw(text, sources, null);
+  const frag=document.createDocumentFragment(); let pos=0;
+  const cand=evc.items.filter(it=>it.text && text.includes(it.text));
+  while(pos<text.length && cand.length){
+    let best=null, bi=-1;
+    for(const it of cand){ const i=text.indexOf(it.text, pos); if(i>=0 && (bi<0 || i<bi || (i===bi && it.text.length>best.text.length))){ best=it; bi=i; } }
+    if(!best) break;
+    if(bi>pos) frag.append(mdInlineRaw(text.slice(pos,bi), sources, null));
+    const flags=best.flags||[], span=el("span",{class:"ev"+(flags.length?" ev--warn":"")});
+    span.append(mdInlineRaw(best.text, sources, (a,sn,src)=>evc.cite(a,sn,src,best)));
+    if(flags.length){
+      const chip=el("button",{type:"button",class:"ev__chip",text:"要確認"+(flags.length>1?" "+flags.length:""), title:"この文について確かめたい点があります（押すと理由）"});
+      chip.setAttribute("aria-haspopup","dialog");
+      chip.onclick=()=>evc.flag(chip, best);
+      span.append(chip);
+    }
+    frag.append(span); pos=bi+best.text.length;
+  }
+  if(pos<text.length) frag.append(mdInlineRaw(text.slice(pos), sources, null));
+  return frag;
+}
+function mdInlineRaw(text, sources, onCite){   // 太字と出典番号 [n] だけを安全に DOM 化（textContent 描画）
   const byN=new Map((sources||[]).map(s=>[s.n,s]));
   const frag=document.createDocumentFragment(); const re=/(\*\*[^*]+\*\*|\[\d{1,4}\])/g; let last=0, m;   // 出典番号は4桁まで（[1000] 以降も）
   while((m=re.exec(text))){
@@ -4476,6 +4678,7 @@ function mdInline(text, sources){   // 太字と出典番号 [n] だけを安全
       const s=byN.get(parseInt(tok.slice(1,-1),10));
       if(s){ const a=el("a",{class:"cite",href:s.link||"#",title:(s.published||"")+" "+(s.source||"")+"｜"+(s.title||""),text:tok});
              if(s.link){ a.target="_blank"; a.rel="noopener noreferrer"; } else a.onclick=(e)=>e.preventDefault();
+             if(onCite) onCite(a, s.n, s);
              frag.append(a); }
       else frag.append(document.createTextNode(tok));
     }
@@ -4510,9 +4713,14 @@ function mdTable(rows, inline){   // 「|」で始まる行の連なり → 横�
     (th?thead:tbody).append(tr); });
   if(head) tb.append(thead); tb.append(tbody); wrap.append(tb); return wrap;
 }
-function mdLite(md, sources){   // Markdown の見出し/箇条書き/表/太字/出典番号だけを安全にDOM化（textContent描画）
+const MD_H2_RE=/^\s*##\s+(.*?)\s*#*\s*$/;   // サーバーの _H2_RE と同じ（見出しの番号をサーバーとそろえる）
+function mdLite(md, sources, opts){   // Markdown の見出し/箇条書き/表/太字/出典番号だけを安全にDOM化（textContent描画）
+  // opts.ev: 根拠の確認（mdInline の evc）。opts.onSection(h, idx, title): 「## 見出し」ごとに呼ぶ（見出しの下に置く要素を返せる）。
+  //          idx はサーバーの _split_sections と同じ数え方（見出しとして描かれない行も数える）
+  opts=opts||{};
   const root=el("div",{class:"rpt__body"});
-  const inline=(text)=>mdInline(text, sources);
+  const inline=(text)=>mdInline(text, sources, opts.ev||null);
+  let secIdx=-1;
   let list=null, listTag=null, para=[], tbl=null;
   const flushP=()=>{ if(para.length){ const p=el("p"); p.append(inline(para.join(" "))); root.append(p); para=[]; } };
   const flushL=()=>{ list=null; listTag=null; };
@@ -4522,7 +4730,10 @@ function mdLite(md, sources){   // Markdown の見出し/箇条書き/表/太字
     if(/^\s*\|/.test(line)){ flushP(); flushL(); (tbl=tbl||[]).push(line); return; }   // 表の行（変化ブリーフの集計表など）
     flushT();
     if(!line.trim()){ flushP(); flushL(); return; }
-    if((m=line.match(/^(#{1,3})\s+(.*)$/))){ flushP(); flushL(); const h=el(m[1].length>=3?"h4":"h3",{class:"rpt__h"}); h.append(inline(m[2])); root.append(h); return; }
+    const h2=line.match(MD_H2_RE), isSec=!!(h2 && h2[1].trim()); if(isSec) secIdx++;
+    if((m=line.match(/^(#{1,3})\s+(.*)$/))){ flushP(); flushL(); const h=el(m[1].length>=3?"h4":"h3",{class:"rpt__h"}); h.append(mdInline(m[2], sources, null)); root.append(h);
+      if(isSec && m[1].length===2 && opts.onSection){ const extra=opts.onSection(h, secIdx, h2[1].trim()); if(extra) root.append(extra); }
+      return; }
     if((m=line.match(/^\s*[-*・]\s+(.*)$/))){ flushP(); if(listTag!=="ul"){ list=el("ul"); listTag="ul"; root.append(list); } const li=el("li"); li.append(inline(m[1])); list.append(li); return; }
     if((m=line.match(/^\s*\d+[.)]\s+(.*)$/))){ flushP(); if(listTag!=="ol"){ list=el("ol"); listTag="ol"; root.append(list); } const li=el("li"); li.append(inline(m[1])); list.append(li); return; }
     flushL(); para.push(line.trim());
@@ -4530,12 +4741,214 @@ function mdLite(md, sources){   // Markdown の見出し/箇条書き/表/太字
   flushT(); flushP();
   return root;
 }
+// ---- レポートを直す・根拠を確かめる（Phase 10: 見出し単位の書き直し・手での編集・版・根拠の確認） ----
+// 画面の状態はレポート id ごとに RPT に置く（会話の欄は描き直すたびに作り直すため。入力中の文字もここに控える）。
+const RPT=new Map();
+let RPT_POP=null;   // 開いている小窓（根拠の文・要確認の理由）
+function rptUi(id){ let u=RPT.get(id); if(!u){ u={}; RPT.set(id,u); } return u; }
+function rptShow(id, sel){   // 描き直した後で、レポートの中の sel（無ければレポートの頭）を見える所へ
+  setTimeout(()=>{ try{
+    const w=[...document.querySelectorAll("#rsLog .rpt")].find(x=>x.dataset.rid===id); if(!w) return;
+    const n=(sel && w.querySelector(sel)) || w; n.scrollIntoView({block:sel ? "nearest" : "start"});
+    if(sel && n.getBoundingClientRect().height > 200) n.scrollIntoView({block:"start"});
+  }catch(e){} }, 0);
+}
+function rptVer(rep){ const v=rep && rep.stats && parseInt(rep.stats.ver,10); return v>=1 ? v : 1; }
+function rptJobBusy(){ return !!(RS.job && !["done","error"].includes(RS.job.state)); }
+function rptRevising(rep){ const j=RS.job; return !!(j && j.kind==="revise" && j.report_id===rep.id && !["done","error"].includes(j.state)); }
+function rptReplace(report){   // 新しい内容に差し替える（開いている版の表示・編集は閉じる）
+  RS.msgs.forEach(m=>{ if(m.role==="report" && m.report && m.report.id===report.id) m.report=report; });
+  const u=rptUi(report.id); u.view=null; u.edit=null; u.sec=null;
+  if(u.vers) rptLoadVersions(report.id);
+  if(u.ev) rptLoadEvidence(report.id);   // 本文が変わったので確かめ直す
+}
+async function rptReload(id, msg){   // サーバーの今の内容を読み直す（書き直しの完了・別の画面で更新されていたとき）
+  try{ const d=await api("/api/research/report?id="+encodeURIComponent(id)); rptReplace(d.report); }
+  catch(e){ if(e.status===404){ RS.msgs=RS.msgs.filter(m=>!(m.role==="report" && m.report && m.report.id===id)); } }
+  if(msg) toast(msg,"err");
+  renderRsLog();
+}
+async function rptLoadEvidence(id){
+  const u=rptUi(id); u.evBusy=true;
+  try{ const d=await api("/api/research/report/evidence?id="+encodeURIComponent(id)); u.ev=d; }
+  catch(e){ u.ev=null; toast(e.server?e.message:"根拠を確かめられませんでした","err"); }
+  u.evBusy=false; renderRsLog(); if(u.ev) rptShow(id, ".rpt__ev");
+}
+async function rptLoadVersions(id){
+  const u=rptUi(id);
+  try{ const d=await api("/api/research/report/versions?id="+encodeURIComponent(id)); u.vers=d.versions||[]; }
+  catch(e){ u.vers=null; toast(e.server?e.message:"版の一覧を読み込めませんでした","err"); }
+  renderRsLog(); if(u.vers) rptShow(id, ".rpt__vers");
+}
+function rptPopClose(refocus){
+  if(!RPT_POP) return;
+  const {node, anchor}=RPT_POP; RPT_POP=null; node.remove();
+  if(refocus && anchor && anchor.isConnected){ try{ anchor.focus({preventScroll:true}); }catch(e){} }
+}
+function rptPop(w, anchor, build){   // w（レポートの吹き出し）の中、anchor のすぐ下に小窓を出す。Esc・×・外側のクリックで閉じる
+  rptPopClose(false);
+  const p=el("div",{class:"evpop", role:"dialog"}); p.setAttribute("aria-label","根拠");
+  const x=el("button",{type:"button",class:"evpop__x",text:"×"}); x.setAttribute("aria-label","閉じる"); x.onclick=()=>rptPopClose(true);
+  p.append(x); build(p); w.append(p);
+  const wr=w.getBoundingClientRect(), ar=anchor.getBoundingClientRect();
+  p.style.top=Math.round(ar.bottom-wr.top+6)+"px";
+  p.addEventListener("keydown",(e)=>{ if(e.key==="Escape" && !e.isComposing){ e.preventDefault(); e.stopPropagation(); rptPopClose(true); } });
+  RPT_POP={node:p, anchor};
+  try{ x.focus({preventScroll:true}); p.scrollIntoView({block:"nearest"}); }catch(e){}
+}
+document.addEventListener("click",(e)=>{ if(RPT_POP && !RPT_POP.node.contains(e.target) && !(RPT_POP.anchor && RPT_POP.anchor.contains(e.target))) rptPopClose(false); });
+function rptEvCtx(w, rep, ev){   // mdInline に渡す: 出典番号 → 根拠の文、「要確認」→ 理由
+  return {
+    items: ev.items||[],
+    cite(a, n, src, item){
+      a.classList.add("cite--ev"); a.title="押すと、この文の根拠に近い出典の文を表示します（Ctrl＋クリックで記事を開く）";
+      a.onclick=(e)=>{
+        if(e.ctrlKey||e.metaKey||e.shiftKey) return;   // 修飾キーつきは今までどおり記事を開く
+        e.preventDefault();
+        rptPop(w, a, (p)=>{
+          p.append(el("div",{class:"evpop__h",text:"["+n+"] "+[(src.published||""),(src.source||"")].filter(Boolean).join(" ")+"｜"+(src.title||"")}));
+          const q=(item.quotes||[]).find(x=>x.n===n);
+          if(q && q.quote){
+            p.append(el("div",{class:"hint",text:"この文にいちばん近い出典の文（"+(q.where||"本文")+"）"}));
+            p.append(el("div",{class:"evpop__q",text:q.quote}));
+            p.append(el("div",{class:"hint",text:"重なりの目安: "+(q.score>=0.5?"高い":q.score>=0.25?"中くらい":"低い（言い換えているか、別の箇所が根拠の可能性があります）")}));
+          }else p.append(el("div",{class:"hint",text:"この出典の中身は過去ログに残っていないため、根拠の文を示せません"}));
+          const href=safeHref(src.link);
+          if(href) p.append(el("a",{href, target:"_blank", rel:"noopener noreferrer", text:"記事を開く ↗"}));
+        });
+      };
+    },
+    flag(chip, item){
+      rptPop(w, chip, (p)=>{
+        p.append(el("div",{class:"evpop__h",text:"要確認の理由"}));
+        const ul=el("ul"); (item.flags||[]).forEach(f=>ul.append(el("li",{text:f.msg||""}))); p.append(ul);
+        p.append(el("div",{class:"hint",text:"出典の記事と文字を照らし合わせた結果です（生成AIは使っていません）。誤りと決まったわけではないので、出典番号を押して元の文を確かめてください。"}));
+      });
+    }
+  };
+}
+function rptRevProgress(){   // 書き直しの進み具合（その見出しの下の1行）だけを差し替える
+  const n=document.querySelector("#rsLog .rpt__revprog"), j=RS.job||{};
+  if(n) n.textContent="「"+(j.head||"")+"」を書き直しています…"+(j.gen?"（"+j.gen+"）":"")+(j.sub?"（"+j.sub+"）":"")+(j.elapsed?"　経過 "+fmtDur(j.elapsed):"");
+  else renderRsLog();
+  if(RS_STANDALONE) rsappSyncJob();
+}
+function rptAddIds(rep){   // 選択中の記事のうち、まだ出典に無いもの
+  const have=new Set((rep.sources||[]).map(s=>s.id));
+  return RS.results.filter(a=>RS.sel.has(a.id) && !have.has(a.id)).map(a=>a.id);
+}
+async function rptRevise(rep, idx, head, mode){
+  if(rptJobBusy()){ toast("作成中のものがあります。完了をお待ちください","err"); return; }
+  if(!aiReady()){ toast("生成AIが未設定です。"+RS_SETTINGS_HINT+"から登録してください（手での編集は生成AIなしで使えます）","err"); return; }
+  const u=rptUi(rep.id), instructions=String(u.secInst||"").trim();
+  const add_ids = u.secAdd ? rptAddIds(rep).slice(0,30) : [];
+  if(mode==="custom" && !instructions && !add_ids.length){ toast("指示を入力してください（例: 数値を中心に、箇条書きを3つに）","err"); return; }
+  try{
+    const d=await api("/api/research/report/revise",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({id:rep.id, section:idx, head, mode, instructions, add_ids, base_ver:rptVer(rep)})});
+    RS.job={id:d.job_id, kind:"revise", state:"queued", report_id:rep.id, section:idx, head, total:0, done:0};
+    u.sec=null; u.note=null; renderRsLog(); pollReport();
+  }catch(e){
+    if(e.status===409 && e.data && e.data.conflict) await rptReload(rep.id, "ほかの画面でこのレポートが更新されていたため、最新を読み込みました。もう一度操作してください");
+    else toast(e.server?e.message:"書き直しを始められませんでした","err");
+  }
+}
+function rptRevPanel(rep, idx, head){   // 見出しの下に開く「書き直す」の欄
+  const u=rptUi(rep.id), p=el("div",{class:"rpt__rev"});
+  const inst=el("input",{type:"text", maxLength:300, placeholder:"指示（任意。例: 数値を中心に／箇条書きを3つに／結論を先に）"});
+  inst.setAttribute("aria-label","「"+head+"」の書き直しの指示"); inst.id="rptInst-"+rep.id;
+  inst.value=u.secInst||""; inst.oninput=()=>{ u.secInst=inst.value; };
+  inst.addEventListener("keydown",(e)=>{ if(e.key==="Enter" && !e.isComposing && e.keyCode!==229){ e.preventDefault(); rptRevise(rep, idx, head, inst.value.trim() ? "custom" : "rewrite"); } });
+  p.append(inst);
+  const add=rptAddIds(rep);
+  if(add.length){
+    const lb=el("label",{class:"rs__chk"}), cb=el("input",{type:"checkbox"}); cb.checked=!!u.secAdd; cb.onchange=()=>{ u.secAdd=cb.checked; };
+    lb.append(cb, document.createTextNode(" 左で選択中の記事のうち、出典に無い "+Math.min(add.length,30)+" 件を足して書く"+(add.length>30?"（先頭の30件）":"")));
+    p.append(lb);
+  }else u.secAdd=false;
+  const row=el("div",{class:"rpt__row"});
+  const mk=(label, mode, title, cls)=>{ const b=el("button",{type:"button",class:"btn sm "+(cls||"ghost"),text:label,title}); b.onclick=()=>rptRevise(rep, idx, head, mode); return b; };
+  row.append(mk("指示どおりに書き直す","custom","上の指示（と足す記事）に沿って、この見出しだけを書き直します",""),
+             mk("読みやすく","rewrite","内容と出典番号を保ったまま、読みやすく書き直します"),
+             mk("短く","shorter","要点を残して、およそ半分の長さにします"),
+             mk("詳しく","longer","出典の記事にある事実・数値を足して詳しくします"));
+  const cl=el("button",{type:"button",class:"btn ghost sm",text:"閉じる"}); cl.onclick=()=>{ u.sec=null; renderRsLog(); };
+  row.append(cl); p.append(row);
+  p.append(el("div",{class:"hint",text:"書き直すのはこの見出しだけです。直す前の内容は「版」からいつでも戻せます。"}));
+  return p;
+}
+function rptEditPanel(rep){   // 手で編集する欄（Markdown）
+  const u=rptUi(rep.id), p=el("div",{class:"rpt__edit"});
+  const ti=el("input",{type:"text", maxLength:80}); ti.id="rptTitle-"+rep.id; ti.setAttribute("aria-label","レポートの題名"); ti.value=u.edit.title; ti.oninput=()=>{ u.edit.title=ti.value; };
+  const ta=el("textarea",{rows:12, spellcheck:false}); ta.id="rptEdit-"+rep.id; ta.setAttribute("aria-label","レポートの本文（Markdown）"); ta.value=u.edit.md; ta.oninput=()=>{ u.edit.md=ta.value; };
+  p.append(ti, ta, el("div",{class:"hint",text:"Markdown で書きます（「## 見出し」「- 箇条書き」「**太字**」）。出典番号 [n] は下の「出典」にある番号だけが残ります。"}));
+  const row=el("div",{class:"rpt__row"});
+  const sv=el("button",{type:"button",class:"btn sm",text:"保存（新しい版）"}), cn=el("button",{type:"button",class:"btn ghost sm",text:"取り消す"});
+  sv.onclick=async()=>{
+    if(!u.edit.md.trim()){ toast("本文が空です","err"); return; }
+    if(u.edit.md.length>60000){ toast("本文が長すぎます（60,000字まで。いま "+u.edit.md.length.toLocaleString()+" 字）","err"); return; }
+    sv.disabled=true;
+    try{
+      const d=await api("/api/research/report/edit",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({id:rep.id, markdown:u.edit.md, title:u.edit.title.trim(), base_ver:rptVer(rep)})});
+      rptReplace(d.report); loadReports();
+      toast(!d.changed ? "変更はありませんでした" : "保存しました（版 "+rptVer(d.report)+"）"+(d.bad_cites ? "。出典に無い番号 "+d.bad_cites+" 個を除きました" : ""));
+      renderRsLog(); rptShow(rep.id, "");
+    }catch(e){
+      sv.disabled=false;
+      if(e.status===409) toast("ほかの画面でこのレポートが更新されています。編集した本文を控えてから「取り消す」を押し、読み込み直してください","err");
+      else toast(e.server?e.message:"保存に失敗しました","err");
+    }
+  };
+  cn.onclick=()=>{ if((u.edit.md!==rep.markdown || u.edit.title!==rep.title) && !confirm("編集した内容を捨てますか？")) return; u.edit=null; renderRsLog(); };
+  row.append(sv, cn); p.append(row);
+  return p;
+}
+function rptVersPanel(rep){   // 版の一覧（見る・戻す）
+  const u=rptUi(rep.id), p=el("div",{class:"rpt__vers"});
+  p.append(el("div",{class:"hint",text:"直すたびに版が残ります（新しい順・"+(u.vers||[]).length+"件）。「見る」で内容を確かめ、「この版に戻す」で戻せます（戻す前の内容も版として残ります）。"}));
+  const ul=el("ul");
+  (u.vers||[]).forEach(v=>{
+    const li=el("li");
+    li.append(el("span",{class:"v",text:"版 "+v.ver+(v.current?"（いま）":"")}),
+              el("span",{class:"hint",text:new Date((v.saved_at||0)*1000).toLocaleString("ja-JP",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})}),
+              el("span",{class:"t",text:(v.note||"")+"・"+(v.chars||0)+"字"}));
+    if(!v.current){
+      const see=el("button",{type:"button",class:"btn ghost sm",text:"見る"}), back=el("button",{type:"button",class:"btn ghost sm",text:"この版に戻す"});
+      see.onclick=()=>rptView(rep, v.ver); back.onclick=()=>rptRestore(rep, v.ver);
+      li.append(see, back);
+    }
+    ul.append(li);
+  });
+  p.append(ul);
+  const cl=el("button",{type:"button",class:"btn ghost sm",text:"閉じる"}); cl.onclick=()=>{ u.vers=null; renderRsLog(); };
+  const row=el("div",{class:"rpt__row"}); row.append(cl); p.append(row);
+  return p;
+}
+async function rptView(rep, ver){
+  try{ const d=await api("/api/research/report?id="+encodeURIComponent(rep.id)+"&ver="+ver); rptUi(rep.id).view=d.report; rptUi(rep.id).edit=null; renderRsLog(); rptShow(rep.id, ""); }
+  catch(e){ toast(e.status===404 ? "この版は残っていません" : "版を読み込めませんでした","err"); rptLoadVersions(rep.id); }
+}
+async function rptRestore(rep, ver){
+  if(rptJobBusy()){ toast("作成中のものがあります。完了をお待ちください","err"); return; }
+  if(!confirm("版 "+ver+" の内容に戻しますか？（いまの内容も版として残ります）")) return;
+  try{
+    const d=await api("/api/research/report/restore",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:rep.id, ver, base_ver:rptVer(rep)})});
+    rptReplace(d.report); loadReports(); toast("版 "+ver+" の内容に戻しました（版 "+rptVer(d.report)+"）"); renderRsLog();
+  }catch(e){
+    if(e.status===409) await rptReload(rep.id, "ほかの画面でこのレポートが更新されていたため、最新を読み込みました。もう一度操作してください");
+    else toast(e.server?e.message:"戻せませんでした","err");
+  }
+}
 function reportEl(rep){
-  const w=el("div",{class:"bubble ai rpt"});
-  w.append(el("div",{class:"rpt__title",text:rep.title||"レポート"}));
+  const u=rptUi(rep.id), shown=u.view||rep, busy=rptJobBusy(), revising=rptRevising(rep);
+  const w=el("div",{class:"bubble ai rpt"}); w.dataset.rid=rep.id;
+  w.append(el("div",{class:"rpt__title",text:shown.title||"レポート"}));
   const d=new Date((rep.created_at||0)*1000);
   const st=rep.stats||{};   // 記事の件数は外部資料（訪問メモ・資料。id が doc:）の抜粋を除く（抜粋は下の「外部資料の抜粋 N件」）
-  const meta=[d.toLocaleString("ja-JP"), "記事 "+(rep.sources||[]).filter(s=>!String((s&&s.id)||"").startsWith("doc:")).length+"件"];
+  const meta=[d.toLocaleString("ja-JP"), "記事 "+(shown.sources||[]).filter(s=>!String((s&&s.id)||"").startsWith("doc:")).length+"件"];
+  if(rptVer(rep)>1) meta.push("版 "+rptVer(rep)+(st.last_edit?"（"+st.last_edit+"）":""));
+  if(st.style){ const sy=[]; if(st.style.audience) sy.push(RPT_AUD[st.style.audience]||""); if(st.style.length) sy.push(RPT_LEN[st.style.length]||""); if(sy.filter(Boolean).length) meta.push(sy.filter(Boolean).join("・")); }
   if(st.account && Array.isArray(st.aliases) && st.aliases.length) meta.push("別表記: "+st.aliases.join("・"));   // 商談ブリーフで記事を集めた語
   if(st.thin) meta.push("⚠ 対象記事が少ない（"+(st.articles||0)+"件）ため内容が薄い可能性があります");
   if(st.chunks) meta.push("部分要約 "+st.chunks+"回");
@@ -4553,15 +4966,48 @@ function reportEl(rep){
   if(rep.model) meta.push(rep.model);
   w.append(el("div",{class:"rpt__meta",text:meta.join(" ／ ")}));
   w.append(el("div",{class:"rpt__q",text:"問い: "+(rep.question||"")}));
-  const body=mdLite(rep.markdown||"", rep.sources||[]); w.append(body);
-  const tlItems=timelineItems(rep.markdown||"");   // 時系列の行が3つ以上あればタイムライン表示に切り替えられる
+  if(st.style && st.style.request) w.append(el("div",{class:"rpt__q",text:"依頼: "+st.style.request}));
+  if(u.note){ const nt=el("div",{class:"rpt__banner",text:(u.note.err?"⚠ ":"")+u.note.text}); nt.setAttribute("role","status"); w.append(nt); }
+  if(u.view){   // 前の版を見ている
+    const bn=el("div",{class:"rpt__banner"}); bn.append(el("span",{text:"版 "+u.view.viewing_ver+" を表示中（いまは版 "+rptVer(rep)+"）"}));
+    const back=el("button",{type:"button",class:"btn sm",text:"この版に戻す"}), cur=el("button",{type:"button",class:"btn ghost sm",text:"いまの版を表示"});
+    back.onclick=()=>rptRestore(rep, u.view.viewing_ver); cur.onclick=()=>{ u.view=null; renderRsLog(); };
+    bn.append(back, cur); w.append(bn);
+  }
+  const ev = (!u.view && !u.edit && u.ev && u.ev.ver===rptVer(rep)) ? u.ev : null;
+  if(ev){   // 根拠の確認の結果（まとめ）
+    const sm=ev.summary||{}, box=el("div",{class:"rpt__ev"}); box.setAttribute("role","status");
+    const line=el("div"); line.append(el("b",{text:"根拠の確認"}), document.createTextNode("　出典つきの文 "+(sm.cited||0)+" ／ "),
+      el("b",{text:"要確認 "+(sm.flagged||0)}), document.createTextNode(" ／ 出典番号の無い文 "+(sm.uncited||0)
+        +((sm.unused_sources||[]).length ? " ／ 本文で使われていない出典 "+sm.unused_sources.length+"件" : "")
+        +(sm.missing_sources ? " ／ 過去ログに残っていない出典 "+sm.missing_sources+"件" : "")));
+    box.append(line, el("div",{class:"hint",text:(sm.flagged ? "色の付いた文の「要確認」を押すと理由が出ます。" : "要確認の文はありませんでした。")
+      +"出典番号 [n] を押すと、その文にいちばん近い出典の文が出ます。出典の記事と文字を照らし合わせた結果で、生成AIは使っていません（言い換えや計算した値にも印が付くことがあります）。"}));
+    w.append(box);
+  }
+  let body;
+  if(u.edit) body=rptEditPanel(rep);
+  else body=mdLite(shown.markdown||"", shown.sources||[], {
+    ev: ev ? rptEvCtx(w, rep, ev) : null,
+    onSection: (u.view || st.fallback) ? null : (h, idx, title)=>{
+      if(revising && RS.job.section===idx){ h.dataset.sec=String(idx); const pr=el("div",{class:"rpt__banner rpt__revprog",text:"「"+title+"」を書き直しています…"}); pr.setAttribute("role","status"); return pr; }
+      h.dataset.sec=String(idx);
+      const b=el("button",{type:"button",class:"rpt__secbtn",text:"書き直す",title:"この見出しだけを書き直します（指示・短く・詳しく・記事を足す）"});
+      b.setAttribute("aria-expanded", String(u.sec===idx)); b.setAttribute("aria-label","「"+title+"」を書き直す"); b.disabled=busy;
+      b.onclick=()=>{ u.sec = u.sec===idx ? null : idx; renderRsLog(); if(u.sec===idx) setTimeout(()=>{ const i=document.getElementById("rptInst-"+rep.id); if(i) i.focus({preventScroll:true}); },0); };
+      h.append(b);
+      return u.sec===idx ? rptRevPanel(rep, idx, title) : null;
+    }});
+  w.append(body);
+  const tlItems=(u.edit||ev) ? [] : timelineItems(shown.markdown||"");   // 時系列の行が3つ以上あればタイムライン表示に切り替えられる
   let tlBtn=null, tlOn=false, tlView=null;
   if(tlItems.length>=3){
     tlBtn=el("button",{class:"btn ghost sm",type:"button",text:"タイムライン表示（"+tlItems.length+"件）"});
-    tlBtn.onclick=()=>{ tlOn=!tlOn; if(tlOn){ if(!tlView) tlView=timelineEl(tlItems, rep.sources||[]); body.replaceWith(tlView); tlBtn.textContent="本文表示に戻す"; }
+    tlBtn.onclick=()=>{ tlOn=!tlOn; if(tlOn){ if(!tlView) tlView=timelineEl(tlItems, shown.sources||[]); body.replaceWith(tlView); tlBtn.textContent="本文表示に戻す"; }
                         else { tlView.replaceWith(body); tlBtn.textContent="タイムライン表示（"+tlItems.length+"件）"; } };
   }
-  w.append(sourcesEl(rep.sources||[]));
+  if(u.vers) w.append(rptVersPanel(rep));
+  w.append(sourcesEl(shown.sources||[]));
   const acts=el("div",{class:"rpt__acts"});
   const exp=(fmt)=>"/api/research/report/export?id="+encodeURIComponent(rep.id)+"&fmt="+fmt;
   const cp=el("button",{class:"btn ghost sm",type:"button",text:"Markdownをコピー"});
@@ -4569,17 +5015,31 @@ function reportEl(rep){
   const md=el("a",{class:"btn ghost sm",href:exp("md"),text:".md 保存"});
   const dx=el("a",{class:"btn ghost sm",href:exp("docx"),text:"Word(.docx) 保存"});
   const del=el("button",{class:"btn ghost sm",type:"button",text:"削除"});
-  del.onclick=async()=>{ if(!confirm("このレポートを削除しますか？")) return;
+  del.onclick=async()=>{ if(!confirm("このレポートを削除しますか？（版もすべて消えます）")) return;
     try{ await api("/api/research/report?id="+encodeURIComponent(rep.id),{method:"DELETE"});
-         RS.msgs=RS.msgs.filter(m=>!(m.role==="report"&&m.report.id===rep.id)); renderRsLog(); loadReports(); toast("削除しました"); }
+         RS.msgs=RS.msgs.filter(m=>!(m.role==="report"&&m.report.id===rep.id)); RPT.delete(rep.id); renderRsLog(); loadReports(); toast("削除しました"); }
     catch(e){ toast("削除に失敗しました","err"); } };
   const ex=el("button",{class:"btn sm",type:"button",text:"書き出し（Word / Excel / PowerPoint / PDF）"}); ex.onclick=()=>toggleExportForm(true,{report_id:rep.id});
   const ml=el("button",{class:"btn ghost sm rpt__mail",type:"button",text:"メール下書き",title:"このレポートの要点を社内向けメールの文面（出典の URL つき）にします。送信はしません"});
   ml.onclick=()=>toggleExportForm(true,{kind:"mail", report_id:rep.id, report_title:rep.title});
+  // 直す・確かめる（Phase 10）
+  const evb=el("button",{class:"btn ghost sm rpt__evbtn",type:"button",text: u.evBusy ? "確かめています…" : ev ? "根拠の確認を閉じる" : "根拠を確認",
+    title:"文ごとに、出典の記事にいちばん近い文と、数値・日付が出典にあるかを確かめます（生成AIは使いません）"});
+  evb.setAttribute("aria-pressed", String(!!ev)); evb.disabled=!!u.evBusy || !!u.view || !!u.edit;
+  evb.onclick=()=>{ rptPopClose(false); if(ev){ u.ev=null; renderRsLog(); } else rptLoadEvidence(rep.id); };
+  const edb=el("button",{class:"btn ghost sm rpt__editbtn",type:"button",text:"編集",title:"本文と題名を手で直します（直す前の内容は「版」に残ります）"});
+  edb.disabled=busy || !!u.view || !!u.edit;
+  edb.onclick=()=>{ u.edit={md:rep.markdown||"", title:rep.title||""}; u.sec=null; rptPopClose(false); renderRsLog();
+                    rptShow(rep.id, ".rpt__edit");
+                    setTimeout(()=>{ const t=document.getElementById("rptEdit-"+rep.id); if(t) t.focus({preventScroll:true}); },0); };
+  const vb=el("button",{class:"btn ghost sm rpt__versbtn",type:"button",text:"版"+(rptVer(rep)>1?"（"+rptVer(rep)+"）":""),title:"直す前の内容を見る・戻す"});
+  vb.setAttribute("aria-expanded", String(!!u.vers));
+  vb.onclick=()=>{ if(u.vers){ u.vers=null; renderRsLog(); } else rptLoadVersions(rep.id); };
   if(tlBtn) acts.append(tlBtn);
-  acts.append(ex,ml,cp,md,dx,del); w.append(acts);
+  acts.append(evb, edb, vb, ex, ml, cp, md, dx, del); w.append(acts);
   return w;
 }
+const RPT_AUD={boss:"上長・役員向け", customer:"顧客向け", engineer:"技術者向け"}, RPT_LEN={short:"短め", long:"詳しめ"};
 
 // ---- 商談前ブリーフ（取引先ブリーフ: 別表記の候補と件数・訪問メモ・Word まで一括・入力が薄いときの警告） ----
 // 会社名を入れると別表記の候補（同義語辞書・ウォッチ。「別表記を探す（AI）」で生成AIの候補も）を件数つきのチップで示し、
@@ -5123,7 +5583,7 @@ function renderSavedPanel(){
   RS.reports.forEach(r=>{
     const row=el("button",{type:"button",class:"rs__srcrow rs__rep"});
     if(r.template==="qa") row.append(el("span",{class:"k",text:r.kind_name||"Q&A"}));   // 会話の回答を保存したもの
-    row.append(el("span",{class:"n",text:r.title}), el("span",{class:"c",text:new Date(r.created_at*1000).toLocaleDateString("ja-JP")+"・"+r.articles+"件"}));
+    row.append(el("span",{class:"n",text:r.title}), el("span",{class:"c",text:new Date(r.created_at*1000).toLocaleDateString("ja-JP")+"・"+r.articles+"件"+(r.ver>1?"・版 "+r.ver:"")}));
     row.onclick=async()=>{ try{ const x=await api("/api/research/report?id="+encodeURIComponent(r.id));
         if(!RS.msgs.some(m=>m.role==="report"&&m.report.id===r.id)) RS.msgs.push({role:"report",report:x.report}); rsOwnOut();
         renderRsLog(); p.hidden=true; }catch(e){ toast("レポートの読み込みに失敗しました","err"); } };
@@ -5574,6 +6034,12 @@ $("#rsChgCancel").onclick=()=>toggleChgForm(false);
 $("#rsChgRun").onclick=runChange;
 $("#rsCmpStart").onclick=startCompare;
 $("#rsRCancel").onclick=()=>toggleReportForm(false);
+$("#rsRT").addEventListener("change", tplPicked);
+$("#rsTplEditBtn").onclick=tplEdit;
+$("#rsFreeDraft").onclick=()=>{ draftFree(); };
+$("#rsFreeSave").onclick=saveFree;
+$("#rsFreeDel").onclick=delFree;
+$("#rsRInst").addEventListener("keydown",(e)=>{ if(e.key==="Enter" && !e.isComposing && e.keyCode!==229){ e.preventDefault(); startReport(); } });
 $("#rsRStart").onclick=startReport;
 $("#rsRQ").addEventListener("keydown",(e)=>{ if(e.key==="Enter" && !e.isComposing && e.keyCode!==229){ e.preventDefault(); startReport(); } });
 $("#rsInput").addEventListener("keydown",(e)=>{ if(e.key==="Enter" && !e.shiftKey && !e.isComposing && e.keyCode!==229){ e.preventDefault(); sendRs($("#rsInput").value); } });   // 変換を確定する Enter では送らない
@@ -5620,7 +6086,7 @@ function rsChannel(){
 function rsReadSession(){   // このタブの会話の控え（sessionStorage）
   try{ const v=sessionStorage.getItem(RS_STORE); const st=v ? JSON.parse(v) : null; return (st && typeof st==="object" && st.v===1) ? st : null; }catch(e){ return null; }
 }
-const RS_FORM_FIELDS=["rsAcctName","rsAcctDays","rsAcctMemo","rsRQ","rsRT","rsRDocK","rsExKind","rsExInst","rsExSrc","rsExTone","rsExLen","rsExSlides",
+const RS_FORM_FIELDS=["rsAcctName","rsAcctDays","rsAcctMemo","rsRQ","rsRT","rsRDocK","rsRAud","rsRLen","rsRInst","rsFreeReq","rsFreeSecs","rsFreeName","rsExKind","rsExInst","rsExSrc","rsExTone","rsExLen","rsExSlides",
                       "rsCmpB","rsChgPeriod","rsChgBase"];   // 引き継ぐ値（文字列）
 const RS_FORM_CHECKS=["rsRFull","rsRDocs","rsAcctWord","rsAcctFull"];   // 引き継ぐスイッチ（真偽）
 function rsOpenForm(){   // 開いている「作る」フォームと入力中の値（対象・宛先・長さ・枚数・スイッチ・別表記のチェックも）
@@ -5901,7 +6367,8 @@ const RSAPP_MAKE=[
 ];
 const RSAPP_PANELS=[["#rsSrcPanel","#rsSrcBtn"],["#rsThemePanel","#rsThemeBtn"],["#rsWatchPanel","#rsWatchBtn"],["#rsSynPanel","#rsSynBtn"],
                     ["#rsSavedPanel","#rsSavedBtn"],["#rsExpPanel","#rsExpBtn"],["#rsDocPanel","#rsDocBtn"]];
-const RS_TPL_NAMES={overview:"概況レポート", timeline:"時系列レポート", brief:"要点ブリーフ", account:"取引先ブリーフ", change:"変化ブリーフ"};
+const RS_TPL_NAMES={overview:"概況レポート", timeline:"時系列レポート", brief:"要点ブリーフ", account:"取引先ブリーフ", change:"変化ブリーフ",
+                    digest:"週次ダイジェスト", issues:"課題と機会の整理", tech:"技術動向レポート", free:"自由レポート"};
 function rsappNarrow(){ return matchMedia("(max-width:900px)").matches; }
 function rsappDesk(){ return matchMedia("(min-width:1280px)").matches; }
 function rsappBuildDom(){   // 新しく作るのは枠と見出しだけ。既存のノードは appendChild/insertBefore で移すだけ
@@ -6112,6 +6579,7 @@ function rsappJobState(){   // 実行中のもの（ジョブ → 回答 → 本
   if(j){
     const pct=rsJobPct(j);
     if(j.kind==="export") out.push({kind:"job", t:(EXPORT_NAMES[j.export_kind]||"文書")+"を作成中", s:pct+"%", pct});
+    else if(j.kind==="revise") out.push({kind:"job", t:"「"+String(j.head||"見出し").slice(0,12)+"」を書き直し中", s:String(j.gen||"").replace(/^生成中\s*/,""), pct:null});
     else out.push({kind:"job", t:(RS_TPL_NAMES[(j.payload&&j.payload.template)||j.template]||"レポート")+"を作成中", s:pct+"%"+(j.elapsed ? "・経過 "+fmtDur(j.elapsed) : ""), pct});
   }
   if(RS.ask){ const mm=RS.msgs.find(x=>x.role==="ask" && x.job_id===RS.ask.id); const g=mm && mm.gen ? String(mm.gen).replace(/^生成中\s*/,"") : "";
@@ -6138,7 +6606,7 @@ function rsappSyncJob(){   // ヘッダーのジョブ表示（1秒ごと）
   if(d){
     if(!document.hidden) d.left-=1000;
     if(d.left<=0){ RS_APP.done=null; b.hidden=true; return; }
-    rsappPill((d.kind==="ask"?"回答":d.kind==="export"?"ファイル":"レポート")+"ができました — 開く", "", 100, true); return;
+    rsappPill((d.kind==="ask"?"回答":d.kind==="export"?"ファイル":d.kind==="revise"?"書き直し":"レポート")+"ができました — 開く", "", 100, true); return;
   }
   b.hidden=true;
 }
@@ -6155,7 +6623,7 @@ function rsappHeadInView(){   // 最後の出力の頭が出力の欄に見え�
   return r.height>0 && r.top>=lr.top-4 && r.top<lr.bottom-24;
 }
 function rsappDone(kind){   // ジョブの完了: 「…ができました — 開く」（見えている時間で20秒、または押すまで）
-  const live=$("#rsappJobLive"); if(live) live.textContent=(kind==="ask"?"回答":kind==="export"?"ファイル":"レポート")+"ができました";   // 読み上げには常に知らせる
+  const live=$("#rsappJobLive"); if(live) live.textContent=(kind==="ask"?"回答":kind==="export"?"ファイル":kind==="revise"?"書き直し":"レポート")+"ができました";   // 読み上げには常に知らせる
   // 出力がもう画面に見えている（デスクトップでこのタブを見ていて、頭が欄の中）: 「開く」は出さない（開く先が今見ているもの）
   if(!document.hidden && !rsappNarrow() && rsappHeadInView()){ RS_APP.done=null; rsappSyncJob(); return; }
   RS_APP.done={kind, left:20000};
@@ -6400,6 +6868,11 @@ function rsappRestoreForm(fm){   // 引き継いだフォームを開き、値�
   }else if(fm.id==="rsReportForm"){
     toggleReportForm(true); if(v("rsRQ")!=null) $("#rsRQ").value=v("rsRQ"); setSel("#rsRT", v("rsRT")); setNum("#rsRDocK", v("rsRDocK"));
     setChk("rsRFull");
+    // 形式（自分のテンプレートは一覧が届いてから選ぶ）・読み手・長さ・追加の指示・自由レポートの依頼と構成
+    if((v("rsRT")||"").startsWith("custom:") && $("#rsRT").value!==v("rsRT")) TPL.want=v("rsRT");
+    setSel("#rsRAud", v("rsRAud")); setSel("#rsRLen", v("rsRLen"));
+    ["rsRInst","rsFreeReq","rsFreeSecs","rsFreeName"].forEach(k=>{ if(v(k)!=null) document.getElementById(k).value=v(k).slice(0,4000); });
+    syncTplForm();
     if(typeof ck.rsRDocs==="boolean"){ if(RS.docs.length) $("#rsRDocs").checked=ck.rsRDocs; else want("rsRDocs", ck.rsRDocs); }   // 資料の一覧が届いてから
   }else if(fm.id==="rsExportForm"){
     const kd=v("rsExKind"), src=v("rsExSrc")||"", rid=/^report:[0-9a-f]{16}$/.test(src) ? src.slice(7) : "", aj=/^answer:[0-9a-f]{16}$/.test(src) ? src.slice(7) : "";

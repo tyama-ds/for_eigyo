@@ -12,3 +12,5 @@ archive.sqlite3
 archive.sqlite3-wal
 archive.sqlite3-shm
 exports/
+node_modules/
+package-lock.json
