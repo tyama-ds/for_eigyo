@@ -343,7 +343,7 @@ class Revise(Base):
 
     def test_one_revise_at_a_time_and_conflict(self):
         rep = self.env.make_report(template="brief")
-        self.mock.delay = 0.6
+        self.mock.delay = 3.0   # 書き直しが終わる前に、次の2つの要求が必ず届く長さ
         code, r = self.env.post("/api/research/report/revise", {"id": rep["id"], "section": 0})
         self.assertEqual(code, 200, r)
         code2, r2 = self.env.post("/api/research/report/revise", {"id": rep["id"], "section": 1})
@@ -357,6 +357,40 @@ class Revise(Base):
         self.assertEqual(self.report(rep["id"])["markdown"], "## 要点\n- 手で直した [1]")
         self.mock.delay = 0.0
         self.revise(self.report(rep["id"]), 0)   # 終わった後は、また書き直せる
+
+    def test_section_without_citations_and_headings_kept(self):
+        """元から出典番号の無い見出し（「確認したいこと」など）は書き直せる。ほかの見出しの行は字面のまま。"""
+        rep = self.env.make_report(template="brief")
+        md = "## 開発言語は C#\n- 番号つき [1]\n\n##   余白つき   ##\n- 確認したい点は何か\n- もう1つの質問"
+        code, r = self.env.post("/api/research/report/edit", {"id": rep["id"], "markdown": md})
+        self.assertEqual(code, 200, r)
+        self.mock.mode = "nocite"
+        j = self.revise(self.report(rep["id"]), 1, mode="rewrite")          # 出典番号の無い見出し: 通る
+        out = self.report(rep["id"])["markdown"]
+        self.assertIn("## 開発言語は C#\n- 番号つき [1]", out)
+        self.assertIn("##   余白つき   ##\n- 書き直し: 確認したい点は何か", out)
+        j = self.revise(self.report(rep["id"]), 0, expect="error", mode="rewrite")   # 出典番号のある見出し: 番号が消えたら採用しない
+        self.assertIn("出典番号がありません", j["error"])
+        self.assertEqual(self.env.post("/api/research/report/restore", {"id": rep["id"], "ver": 10 ** 30})[0], 404)
+
+    def test_article_source_limit(self):
+        rep = self.env.make_report(template="brief")
+        n = len(rep["sources"])
+        rep["sources"] += [{"n": n + i + 1, "id": f"{i:016x}", "title": "x", "source": "s", "published": "", "link": ""}
+                           for i in range(self.S.REPORT_MAX_ARTICLES - n)]
+        self.S._save_report(rep)
+        code, r = self.env.post("/api/research/report/revise", {"id": rep["id"], "section": 0, "add_ids": [art_id("batt1")]})
+        self.assertEqual(code, 400, r)
+        self.assertIn("件までです", r["error"])
+
+    def test_long_whitespace_heading_is_fast(self):
+        rep = self.env.make_report(template="brief")
+        md = "## 要点" + " " * 20000 + "（補足）\n- 本文 [1]"
+        t0 = time.time()
+        self.assertEqual(self.env.post("/api/research/report/edit", {"id": rep["id"], "markdown": md})[0], 200)
+        self.report(rep["id"])
+        self.assertEqual(self.env.get("/api/research/report/evidence?id=" + rep["id"])[0], 200)
+        self.assertLess(time.time() - t0, 3.0)
 
     def test_fallback_report_refused(self):
         rep = self.env.make_report(template="brief")
@@ -485,6 +519,32 @@ class Evidence(Base):
         sm = ev["summary"]
         self.assertEqual((sm["flagged"], sm["uncited"], sm["unused_sources"], sm["missing_sources"]), (5, 2, [4], 0))
         self.assertEqual(ev["ver"], 1)
+
+    def test_review_cases(self):
+        """表記の違う複合の数・表の中の出典・Q&A の問い・変化ブリーフの件数の文・太字だけの行。"""
+        rep = self.make("\n".join([
+            "## 概況",
+            "- 日本製鉄は1兆2000億円を投資する [1]",                   # 記事は「約1.2兆円」「約1兆2000億円」
+            "- 日本製鉄の投資は2000億円だ [1]",                         # 「1兆2000億円」の一部に当てない
+            "**日本製鉄（2030年目標）**",                               # 太字だけの行は小見出し
+            "| 会社 | 金額 | 出典 |", "|---|---|---|", "| パナソニック | 4500億円 | [4] |",
+        ]))
+        ev = self.evidence(rep)
+        self.assertEqual(self.flags(ev, "1兆2000億円を投資"), [])
+        self.assertEqual(self.flags(ev, "2000億円だ"), [("number", "2000億")])
+        self.assertFalse(any("2030年目標" in x["text"] or "パナソニック" in x["text"] for x in ev["items"]))
+        self.assertEqual(ev["summary"]["unused_sources"], [2, 3])        # 表の中の [4] は使われている
+        qa = self.make("## 問い\n2030年までに1.2兆円を投資するのはどこ？\n\n## 回答\n日本製鉄です [1]")
+        qa["template"] = "qa"
+        self.S._save_report(qa)
+        ev = self.evidence(qa)
+        self.assertEqual([x["text"] for x in ev["items"]], ["日本製鉄です [1]"])
+        self.assertEqual(ev["summary"]["flagged"], 0)
+        ch = self.make("## 変化の要約\n今期は25件で、前期の10件から15件増えた。\n- 投資額は9999億円にのぼる")
+        self.assertEqual(self.evidence(ch)["summary"]["flagged"], 2)      # 概況レポートでは、数値があって出典番号の無い文に印
+        ch["template"] = "change"
+        self.S._save_report(ch)
+        self.assertEqual(self.evidence(ch)["summary"]["flagged"], 0)      # 変化ブリーフは件数の文に出典番号を付けない決まり
 
     def test_missing_and_doc_sources(self):
         doc = self.S.add_doc_text("訪問メモ", "先方は来期に設備を更新する予定。予算は約80億円と聞いた。")

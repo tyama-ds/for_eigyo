@@ -4648,7 +4648,8 @@ function fmtDur(s){ s=Math.max(0,Math.round(s)); return s<90 ? s+"秒" : s<5400 
 function mdInline(text, sources, evc){   // evc（根拠の確認の結果）があれば、文ごとに「要確認」の印と、出典番号から根拠の文を出す
   if(!evc || !evc.items.length) return mdInlineRaw(text, sources, null);
   const frag=document.createDocumentFragment(); let pos=0;
-  const cand=evc.items.filter(it=>it.text && text.includes(it.text));
+  // 太字（**…**）が文の途中で切れる文は、印を付けずにそのまま描く（太字が2つの文にまたがると ** が文字として出てしまう）
+  const cand=evc.items.filter(it=>it.text && text.includes(it.text) && (it.text.split("**").length%2===1));
   while(pos<text.length && cand.length){
     let best=null, bi=-1;
     for(const it of cand){ const i=text.indexOf(it.text, pos); if(i>=0 && (bi<0 || i<bi || (i===bi && it.text.length>best.text.length))){ best=it; bi=i; } }
@@ -4713,7 +4714,16 @@ function mdTable(rows, inline){   // 「|」で始まる行の連なり → 横�
     (th?thead:tbody).append(tr); });
   if(head) tb.append(thead); tb.append(tbody); wrap.append(tb); return wrap;
 }
-const MD_H2_RE=/^\s*##\s+(.*?)\s*#*\s*$/;   // サーバーの _H2_RE と同じ（見出しの番号をサーバーとそろえる）
+function mdH2Head(line){   // 「## 見出し」の行ならその見出し、違えば null。サーバーの _h2_head と同じ規則（見出しの番号をサーバーとそろえる。
+  // tests/h2_cases.json で両方を確かめる）。正規表現は使わない（空白が長く続く行で照合が極端に遅くなるため）
+  const t=String(line).replace(/^[ \t]+/,"");
+  if(!t.startsWith("##") || t.length<3 || (t[2]!==" " && t[2]!=="\t")) return null;
+  const strip=x=>{ let a=0, b=x.length; while(a<b && (x[a]===" "||x[a]==="\t")) a++; while(b>a && (x[b-1]===" "||x[b-1]==="\t")) b--; return x.slice(a,b); };
+  let h=strip(t.slice(2)), e=h.length;
+  while(e>0 && h[e-1]==="#") e--;
+  if(e!==h.length && (e===0 || h[e-1]===" " || h[e-1]==="\t")) h=strip(h.slice(0,e));
+  return h;
+}
 function mdLite(md, sources, opts){   // Markdown の見出し/箇条書き/表/太字/出典番号だけを安全にDOM化（textContent描画）
   // opts.ev: 根拠の確認（mdInline の evc）。opts.onSection(h, idx, title): 「## 見出し」ごとに呼ぶ（見出しの下に置く要素を返せる）。
   //          idx はサーバーの _split_sections と同じ数え方（見出しとして描かれない行も数える）
@@ -4726,13 +4736,13 @@ function mdLite(md, sources, opts){   // Markdown の見出し/箇条書き/表/
   const flushL=()=>{ list=null; listTag=null; };
   const flushT=()=>{ if(tbl){ root.append(mdTable(tbl, inline)); tbl=null; } };
   (md||"").split("\n").forEach(raw=>{
-    const line=raw.replace(/\s+$/,""); let m;
+    const line=raw.trimEnd(); let m;
     if(/^\s*\|/.test(line)){ flushP(); flushL(); (tbl=tbl||[]).push(line); return; }   // 表の行（変化ブリーフの集計表など）
     flushT();
     if(!line.trim()){ flushP(); flushL(); return; }
-    const h2=line.match(MD_H2_RE), isSec=!!(h2 && h2[1].trim()); if(isSec) secIdx++;
+    const h2=mdH2Head(line), isSec=!!(h2 && h2.trim()); if(isSec) secIdx++;
     if((m=line.match(/^(#{1,3})\s+(.*)$/))){ flushP(); flushL(); const h=el(m[1].length>=3?"h4":"h3",{class:"rpt__h"}); h.append(mdInline(m[2], sources, null)); root.append(h);
-      if(isSec && m[1].length===2 && opts.onSection){ const extra=opts.onSection(h, secIdx, h2[1].trim()); if(extra) root.append(extra); }
+      if(isSec && m[1].length===2 && opts.onSection){ const extra=opts.onSection(h, secIdx, h2.trim()); if(extra) root.append(extra); }
       return; }
     if((m=line.match(/^\s*[-*・]\s+(.*)$/))){ flushP(); if(listTag!=="ul"){ list=el("ul"); listTag="ul"; root.append(list); } const li=el("li"); li.append(inline(m[1])); list.append(li); return; }
     if((m=line.match(/^\s*\d+[.)]\s+(.*)$/))){ flushP(); if(listTag!=="ol"){ list=el("ol"); listTag="ol"; root.append(list); } const li=el("li"); li.append(inline(m[1])); list.append(li); return; }
@@ -4769,7 +4779,8 @@ async function rptReload(id, msg){   // サーバーの今の内容を読み直�
   renderRsLog();
 }
 async function rptLoadEvidence(id){
-  const u=rptUi(id); u.evBusy=true;
+  const u=rptUi(id); if(u.evBusy) return;
+  u.evBusy=true; renderRsLog();   // 「確かめています…」にして、押し直しで同じ依頼を重ねない
   try{ const d=await api("/api/research/report/evidence?id="+encodeURIComponent(id)); u.ev=d; }
   catch(e){ u.ev=null; toast(e.server?e.message:"根拠を確かめられませんでした","err"); }
   u.evBusy=false; renderRsLog(); if(u.ev) rptShow(id, ".rpt__ev");
@@ -4916,6 +4927,7 @@ function rptVersPanel(rep){   // 版の一覧（見る・戻す）
     if(!v.current){
       const see=el("button",{type:"button",class:"btn ghost sm",text:"見る"}), back=el("button",{type:"button",class:"btn ghost sm",text:"この版に戻す"});
       see.onclick=()=>rptView(rep, v.ver); back.onclick=()=>rptRestore(rep, v.ver);
+      if(u.edit){ see.disabled=back.disabled=true; see.title=back.title="編集中です。保存するか取り消してから操作してください（編集中の内容を消さないため）"; }
       li.append(see, back);
     }
     ul.append(li);
@@ -4926,10 +4938,12 @@ function rptVersPanel(rep){   // 版の一覧（見る・戻す）
   return p;
 }
 async function rptView(rep, ver){
+  if(rptUi(rep.id).edit){ toast("編集中です。保存するか取り消してから操作してください","err"); return; }
   try{ const d=await api("/api/research/report?id="+encodeURIComponent(rep.id)+"&ver="+ver); rptUi(rep.id).view=d.report; rptUi(rep.id).edit=null; renderRsLog(); rptShow(rep.id, ""); }
   catch(e){ toast(e.status===404 ? "この版は残っていません" : "版を読み込めませんでした","err"); rptLoadVersions(rep.id); }
 }
 async function rptRestore(rep, ver){
+  if(rptUi(rep.id).edit){ toast("編集中です。保存するか取り消してから操作してください","err"); return; }
   if(rptJobBusy()){ toast("作成中のものがあります。完了をお待ちください","err"); return; }
   if(!confirm("版 "+ver+" の内容に戻しますか？（いまの内容も版として残ります）")) return;
   try{

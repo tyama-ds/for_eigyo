@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -51,17 +53,25 @@ class Sections(unittest.TestCase):
         self.assertEqual([s["head"] for s in secs], ["A", "B（補足）"])
         self.assertEqual(secs[0]["body"], "本文a [1]\n\n### 小見出し\nx")
         self.assertEqual(secs[1]["body"], "b\n##\n#### c\n##C")
-        again = S._split_sections(S._join_sections(pre, secs))
-        self.assertEqual(again, (pre, secs))
+        joined = S._join_sections(pre, secs)
+        self.assertIn("\n## A ##\n", joined)          # 見出しの行は元の書き方のまま戻す
+        self.assertIn("\n  ## B（補足）\n", joined)
+        self.assertEqual(S._split_sections(joined), (pre, secs))
+        self.assertEqual(S._split_sections("## 開発言語は C#\nx")[1][0]["head"], "開発言語は C#")
         self.assertEqual(S._split_sections("見出しの無い本文"), ("見出しの無い本文", []))
         self.assertEqual(S._split_sections(""), ("", []))
 
-    def test_same_heading_rule_as_page(self):
-        """index.html の MD_H2_RE がサーバーの _H2_RE と同じ（見出しの番号がずれない）。"""
-        html = (support.APP_DIR / "index.html").read_text(encoding="utf-8")
-        m = re.search(r"const MD_H2_RE=/(.+?)/;", html)
-        self.assertIsNotNone(m)
-        self.assertEqual(m.group(1), self.S._H2_RE.pattern)
+    def test_heading_rule(self):
+        """「## 見出し」の判定。同じ表（tests/h2_cases.json）を画面のテストでも index.html の mdH2Head に当てる
+        （サーバーと画面で見出しの番号がずれると、別の見出しを書き直してしまう）。"""
+        cases = json.loads((Path(__file__).resolve().parent / "h2_cases.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(cases), 15)
+        for line, want in cases:
+            self.assertEqual(self.S._h2_head(line), want, repr(line[:30]))
+        t0 = time.time()   # 空白が長く続く行でも遅くならない（以前の正規表現は 2000 字の空白で数秒かかった）
+        self.assertEqual(self.S._h2_head("## 要点" + " " * 200000 + "（補足）")[:2], "要点")
+        self.S._split_sections("\n".join("## 見出し" + " " * 20000 + "x" for _ in range(20)))
+        self.assertLess(time.time() - t0, 1.0)
 
     def test_style_note_and_cites(self):
         S = self.S
@@ -94,6 +104,9 @@ class EvidenceUnits(unittest.TestCase):
             ("5", "万", "15万台", False), ("30", "%", "3割増", True), ("30", "%", "30パーセント", True), ("30", "%", "130%", False),
             ("3", "割", "30%", True), ("5", "%", "5％引き上げ", True), ("8", "%", "5%引き上げ", False), ("50000", "", "5万トン", True),
             ("2000", "", "2千人", True), ("45", "", "145人", False), ("45", "", "45人", True), ("4.5", "", "14.5", False),
+            # 上の桁の続きには当てない／万の小数と、万をまたぐ数
+            ("2000", "億", "1兆2000億円", False), ("5000", "万", "3億5000万円", False), ("12.3", "万", "12万3000人", True),
+            ("12.3", "万", "123,000人", True), ("12000", "", "1万2000円", True), ("12000", "", "1.2万円", True), ("123000", "", "12万3000人", True),
         ]:
             self.assertEqual(self.has(num, scale, text), want, (num, scale, text))
 
@@ -106,6 +119,12 @@ class EvidenceUnits(unittest.TestCase):
         self.assertEqual(names, ["カーボンニュートラル", "CO2", "Nippon", "Steel", "JFE"])
         self.assertEqual(S._ev_tokens("特になし。3社が2つの案を出した"), ([], [], []))
         self.assertEqual(S._ev_tokens("13月40日")[0], [])   # あり得ない日付は日付として扱わない
+        # 複合の数は1つの数に（「2000億」だけを別に探さない）。年月・スラッシュの日付
+        tok = lambda t: [n["token"] for n in S._ev_tokens(t)[1]]
+        self.assertEqual(tok("1兆2000億円と3億5000万円、12万3000人、1万2000円"), ["1.2兆", "3.5億", "12.3万", "1.2万"])
+        self.assertEqual(tok("2030-12 までに、2026/10 から"), ["2030年", "2026年"])
+        self.assertEqual([(d["y"], d["m"], d["d"]) for d in S._ev_tokens("2025/10/15 に発表")[0]], [(2025, 10, 15)])
+        self.assertEqual(tok("2025/10/15 に発表"), [])
 
     def test_dates(self):
         S = self.S

@@ -4862,7 +4862,44 @@ def _section_prompt(question: str, tname: str, sections: list[str], idx: int, no
 
 
 _H1_RE = re.compile(r"^\s*#\s+\S")
-_H2_RE = re.compile(r"^\s*##\s+(.*?)\s*#*\s*$")
+
+
+def _h2_head(ln: str) -> str | None:
+    """「## 見出し」の行ならその見出し（前後の空白と、空白の後ろに付く閉じの # を除く）。それ以外は None。
+    行頭の字下げは半角空白・タブだけを認める。以前は正規表現（^\\s*##\\s+(.*?)\\s*#*\\s*$）で判定していたが、空白が長く続く行で
+    照合の手間が行の長さの3乗になり、そのレポートを読むたびにサーバー全体が止まった（手で編集した本文はそのまま保存する）。
+    index.html の mdH2Head と同じ規則（見出しの番号がずれると、別の見出しを書き直してしまう。tests/h2_cases.json で両方を確かめる）。
+    「C#」のように空白なしで # が続く見出しは、# も見出しの一部。"""
+    t = ln.lstrip(" \t")
+    if not t.startswith("##") or len(t) < 3 or t[2] not in " \t":
+        return None
+    h = t[2:].strip(" \t")
+    k = h.rstrip("#")
+    if k != h and (not k or k[-1] in " \t"):
+        h = k.rstrip(" \t")
+    return h
+
+
+class _H2Match:
+    """_h2_head の結果を、正規表現の照合結果と同じ形（group(1) が見出し）で返す。"""
+    __slots__ = ("head",)
+
+    def __init__(self, head: str):
+        self.head = head
+
+    def group(self, _i: int = 1) -> str:
+        return self.head
+
+
+class _H2Line:
+    """以前の _H2_RE（正規表現）の代わり。match(行) → 見出しなら group(1) が見出し、違えば None。"""
+    @staticmethod
+    def match(ln: str) -> _H2Match | None:
+        h = _h2_head(ln)
+        return _H2Match(h) if h is not None else None
+
+
+_H2_RE = _H2Line()
 _HEAD_NUM_RE = re.compile(r"^(?:\d+|[０-９]+|[一二三四五六七八九十]+)\s*[.．、)）:：]\s*|^[①-⑳]\s*|^第\d+章\s*")
 
 
@@ -5977,17 +6014,18 @@ def _split_sections(md: str) -> tuple[str, list[dict]]:
     for ln in (md or "").split("\n"):
         m = _H2_RE.match(ln)
         if m and m.group(1).strip():
-            cur = {"head": m.group(1).strip(), "lines": []}
+            cur = {"head": m.group(1).strip(), "line": ln.rstrip(), "lines": []}
             secs.append(cur)
         elif cur is None:
             pre.append(ln)
         else:
             cur["lines"].append(ln)
-    return "\n".join(pre).strip(), [{"head": s["head"], "body": "\n".join(s["lines"]).strip()} for s in secs]
+    return "\n".join(pre).strip(), [{"head": s["head"], "line": s["line"], "body": "\n".join(s["lines"]).strip()} for s in secs]
 
 
 def _join_sections(pre: str, secs: list[dict]) -> str:
-    parts = ([pre.strip()] if pre.strip() else []) + [f"## {s['head']}\n{s['body']}".rstrip() for s in secs]
+    """_split_sections の逆。見出しの行は元の書き方のまま戻す（ほかの見出しを書き直したときに、見出しの字面を変えない）。"""
+    parts = ([pre.strip()] if pre.strip() else []) + [f"{s.get('line') or '## ' + s['head']}\n{s['body']}".rstrip() for s in secs]
     return "\n\n".join(parts).strip()
 
 
@@ -6127,6 +6165,8 @@ def restore_report(body: dict) -> tuple[dict, int]:
     ver = body.get("ver")
     if not isinstance(rid, str) or isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
         return {"ok": False, "error": "レポートと版を指定してください"}, 400
+    if ver > 999999:   # SQLite の整数に収まらない値で 500 にしない
+        return {"ok": False, "error": f"版 {str(ver)[:12]} は残っていません"}, 404
     base_ver, ok = _body_ver(body)
     if not ok:
         return {"ok": False, "error": "base_ver が不正です"}, 400
@@ -6237,7 +6277,7 @@ def _revise_section(cfg: dict, rep: dict, idx: int, mode: str, instructions: str
     """見出し idx の本文を書き直す。戻り値 (新しい本文, 足す出典, 結果の情報)。保存はしない。
     渡す記事は 追加した記事 → いまの本文が引用している出典 → （短くする以外は）ほかの出典を見出し・指示に近い順、で
     文脈長に収まる分だけ。回答の出典番号は、渡した番号といまの本文にある番号だけを残す。出典番号が1つも無い回答は
-    採用しない（元の本文のまま）。追加した記事は、引用されたものだけを出典に足す（番号は末尾に詰める）。"""
+    採用しない（元の本文のまま。元から出典番号の無い見出しは別）。追加した記事は、引用されたものだけを出典に足す（番号は末尾に詰める）。"""
     pre, secs = _split_sections(rep["markdown"])
     sec = secs[idx]
     head, current = sec["head"], sec["body"]
@@ -6343,7 +6383,8 @@ def _revise_section(cfg: dict, rep: dict, idx: int, mode: str, instructions: str
     body = body.strip()
     if not body:
         raise RuntimeError("書き直した本文が空でした。元の本文のままです")
-    if (shown or cur_cites) and not _CITE_RE.search(body):
+    # いまの本文に出典番号があるのに、書き直したら1つも無い → 採用しない（「確認したいこと」のように元から番号の無い見出しは通す）
+    if cur_cites and not _CITE_RE.search(body):
         raise RuntimeError("書き直した本文に出典番号がありませんでした（元の本文のままです）。もう一度試すか、指示を変えてください")
     used_new = sorted({int(x) for x in _CITE_RE.findall(body)} & set(new_ns))
     remap = {old: n0 + i + 1 for i, old in enumerate(used_new)}   # 引用された追加記事だけを、末尾に詰めた番号で出典に足す
@@ -6389,8 +6430,9 @@ def start_revise_job(body: dict) -> tuple[dict, int]:
     add_ids = [i for i in add_ids if i not in have]
     if mode == "custom" and not inst and not add_ids:
         return {"ok": False, "error": "指示を入力するか、足す記事を選んでください"}, 400
-    if len(rep["sources"]) + len(add_ids) > 9999:
-        return {"ok": False, "error": "出典が多すぎるため、記事を足せません"}, 400
+    n_art = sum(1 for s in rep["sources"] if isinstance(s, dict) and not str(s.get("id") or "").startswith("doc:"))
+    if add_ids and n_art + len(add_ids) > REPORT_MAX_ARTICLES:   # 書き出し・照合は記事を REPORT_MAX_ARTICLES 件まで引く
+        return {"ok": False, "error": f"記事の出典は{REPORT_MAX_ARTICLES}件までです（いま {n_art} 件）。これ以上は足せません"}, 400
     cfg = ai_config()
     if cfg["provider"] != "local" and not cfg["api_key"]:
         return {"ok": False, "error": "生成AI APIが未設定です", "need_setup": True}, 400
@@ -6466,7 +6508,9 @@ EV_WEAK = 0.1                  # 根拠の文との重なりがこれ未満な�
 _EV_UNIT_RE = re.compile(r"[^。！？!?]*[。！？!?]?(?:\s*\[\d{1,4}\])*")          # 1文（後ろに続く出典番号まで）
 _EV_LIST_RE = re.compile(r"^\s*(?:[-*・]\s+|\d+[.)]\s+)")
 _EV_SRC_SPLIT_RE = re.compile(r"(?<=[。．！？!?])|\n+")
-_EV_DATE_ISO_RE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
+_EV_DATE_ISO_RE = re.compile(r"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)")        # 2026-10-05・2026/10/5
+_EV_YM_RE = re.compile(r"(?<!\d)(\d{4})[-/](\d{1,2})(?![\d/-])")                        # 2030-12（年月。年だけを確かめる）
+_EV_COMPOUND_RE = re.compile(r"(?<![\d.])(\d+)\s*(兆|億|万)\s*(\d{1,4})\s*(億|万)?(?!\d)")   # 1兆2000億・3億5000万・12万3000
 _EV_DATE_JP_RE = re.compile(r"(?:(?<!\d)(\d{4})年)?(?<!\d)(\d{1,2})月(\d{1,2})日")
 _EV_NUM_RE = re.compile(r"(?<![\d.A-Za-z])(\d+(?:\.\d+)?)\s*(兆|億|万|千|%|割)?")
 _EV_KATA_RE = re.compile(r"[ァ-ヴー]{4,}")
@@ -6526,19 +6570,23 @@ def _num_patterns(num: str, scale: str) -> list[tuple[str, str]]:
     1.2兆 = 1兆2000億 = 12000億 ／ 3.5億 = 3億5000万 ／ 5万 = 50000 ／ 30% = 30パーセント = 3割 ／ 3割 = 30%。
     先頭の数字は、長い本文から候補の位置を文字列検索で先に絞るため（正規表現はその位置で match する）。"""
     def lit(n: str, tail: str = "") -> tuple[str, str]:
-        return n, r"(?<![\d.])" + re.escape(n) + r"(?!\d|\.\d)" + tail
+        # 直前が数字・小数点・上の桁（兆・億・万）なら別の数の一部（「1兆2000億」の中の「2000億」、「3億5000万」の中の「5000万」）
+        return n, r"(?<![\d.兆億万])" + re.escape(n) + r"(?!\d|\.\d)" + tail
 
     ip, _, fp = num.partition(".")
     out = []
     if scale in ("兆", "億", "万", "千"):
         out.append(lit(num, r"\s*" + scale))
-        lower = {"兆": "億", "億": "万"}.get(scale)
-        if lower:
+        lower = {"兆": "億", "億": "万", "万": ""}.get(scale)
+        if lower is not None:
             sub = int(round(float("0." + fp) * 10000)) if fp else 0
             if fp and sub:
-                out.append(lit(ip, r"\s*" + scale + r"\s*" + str(sub) + r"\s*" + lower))      # 1兆2000億
+                out.append(lit(ip, r"\s*" + scale + r"\s*" + str(sub) + (r"\s*" + lower if lower else r"(?!\d)")))   # 1兆2000億・12万3000
             total = int(ip) * 10000 + sub
-            out.append(lit(str(total), r"\s*" + lower))                                         # 12000億
+            if lower:
+                out.append(lit(str(total), r"\s*" + lower))                                     # 12000億
+            elif fp:
+                out.append(lit(str(total)))                                                     # 12.3万 = 123000
         if not fp:
             n = int(ip)
             if scale in ("億", "万") and n >= 10000:   # 12000億 = 1.2兆 = 1兆2000億
@@ -6566,6 +6614,10 @@ def _num_patterns(num: str, scale: str) -> list[tuple[str, str]]:
             n = int(ip)
             if n >= 10000 and n % 10000 == 0:
                 out.append(lit(str(n // 10000), r"\s*万"))
+            elif n >= 10000:   # 12000 = 1万2000 = 1.2万
+                hi, lo = divmod(n, 10000)
+                out.append(lit(str(hi), r"\s*万\s*" + str(lo) + r"(?!\d)"))
+                out.append(lit(f"{hi}." + f"{lo:04d}".rstrip("0"), r"\s*万"))
             if n >= 1000 and n % 1000 == 0 and n < 10000:
                 out.append(lit(str(n // 1000), r"\s*千"))
     return out
@@ -6590,6 +6642,16 @@ def _ev_tokens(claim: str) -> tuple[list[dict], list[dict], list[str]]:
 
     t = _EV_DATE_ISO_RE.sub(lambda m: take(m, m.group(1), m.group(2), m.group(3)), t)
     t = _EV_DATE_JP_RE.sub(lambda m: take(m, m.group(1), m.group(2), m.group(3)), t)
+    t = _EV_YM_RE.sub(lambda m: f"{m.group(1)}年 " if 1 <= int(m.group(2)) <= 12 else m.group(0), t)   # 月は数値として扱わない
+
+    def compound(m) -> str:   # 「1兆2000億」→「1.2兆」（1つの数として確かめる。部分の「2000億」だけを探さない）
+        hi, sc, lo, sc2 = m.group(1), m.group(2), m.group(3), m.group(4) or ""
+        if sc2 != {"兆": "億", "億": "万", "万": ""}[sc] or len(hi) > 12:
+            return m.group(0)
+        frac = f"{int(lo):04d}".rstrip("0")
+        return f" {hi}" + (f".{frac}" if frac else "") + sc + " "
+
+    t = _EV_COMPOUND_RE.sub(compound, t)
     nums: list[dict] = []
     seen: set[str] = set()
     for m in _EV_NUM_RE.finditer(t):
@@ -6718,18 +6780,26 @@ def report_evidence(rep: dict) -> dict:
 
     items: list[dict] = []
     n_sent = n_cited = n_flag = n_nocite = 0
-    used: set[int] = set()
+    md = str(rep.get("markdown") or "")
+    used: set[int] = {int(x) for x in _CITE_RE.findall(md)}   # 表・短い行も含めて、本文のどこかで引用された出典
+    is_qa = rep.get("template") == "qa"
+    # 変化ブリーフは、Prism が数えた件数（集計）に基づく文には出典番号を付けない決まり。数値があっても「出典番号が無い」とは言わない
+    counts_ok = rep.get("template") == "change"
     sec = ""
-    for ln in str(rep.get("markdown") or "").split("\n"):
+    for ln in md.split("\n"):
         if n_sent >= EV_MAX_SENTENCES:
             break
         m = _H2_RE.match(ln)
         if m:
             sec = m.group(1).strip()
             continue
-        if not ln.strip() or re.match(r"^\s*(?:#|\|)", ln):
-            continue   # 見出し・表（集計表は Python が作ったもの）
+        if not ln.strip() or ln.lstrip(" \t")[:1] in ("#", "|"):
+            continue   # 見出し・表（表の中は確かめない。集計表は Python が作ったもの）
+        if is_qa and sec == "問い":
+            continue   # Q&A の「問い」は利用者の質問（根拠を求める文ではない）
         content = _EV_LIST_RE.sub("", ln).strip()
+        if content.startswith("**") and content.endswith("**") and content.count("**") == 2 and not _CITE_RE.search(content):
+            continue   # 太字だけの行は小見出し（「**日本製鉄（2030年目標）**」）
         line_cites = [int(x) for x in _CITE_RE.findall(content)]
         for um in _EV_UNIT_RE.finditer(content):
             raw = um.group(0).strip()
@@ -6741,7 +6811,6 @@ def report_evidence(rep: dict) -> dict:
             n_sent += 1
             own_cites = list(dict.fromkeys(int(x) for x in _CITE_RE.findall(raw)))
             cites = own_cites or list(dict.fromkeys(line_cites))   # 文に番号が無ければ、同じ行（箇条書き）の番号を根拠とみなす
-            used.update(cites)
             valid = [n for n in cites if n in texts]
             have = [n for n in valid if texts[n]["kind"] != "missing"]
             gone = [n for n in valid if texts[n]["kind"] == "missing"]
@@ -6752,7 +6821,7 @@ def report_evidence(rep: dict) -> dict:
                 n_cited += 1
             if not cites:
                 n_nocite += 1
-                if dates or nums:
+                if (dates or nums) and not counts_ok:
                     flags.append({"kind": "uncited", "token": (dates + nums)[0]["token"],
                                   "msg": "数値・日付のある文ですが、出典番号がありません"})
             else:

@@ -59,6 +59,10 @@ async function searchAndSelectAll(pg) {
     await pg.evaluate(() => toggleReportForm(true));
     check("形式の一覧に新しい形式と自由レポートがある", await pg.evaluate(() => ["digest", "issues", "tech", "free"].every((v) => [...document.querySelector("#rsRT").options].some((o) => o.value === v))));
     check("自由レポートの欄は、選ぶまで出ない", await pg.isHidden("#rsFree"));
+    // 「## 見出し」の判定がサーバー（_h2_head）と同じ（同じ表を tests/test_units.py でも確かめる）
+    const h2 = JSON.parse(require("fs").readFileSync(path.join(ROOT, "tests", "h2_cases.json"), "utf-8"));
+    const h2bad = await pg.evaluate((cases) => cases.filter(([line, want]) => mdH2Head(line) !== want).map(([line]) => line.slice(0, 20)), h2);
+    check("見出しの判定がサーバーと同じ（" + h2.length + " 例）", h2bad.length === 0, JSON.stringify(h2bad));
 
     // 自由レポート: 依頼文だけで「開始」→ 構成を作って確かめてもらう（作り始めない）
     await pg.selectOption("#rsRT", "free");
@@ -136,6 +140,17 @@ async function searchAndSelectAll(pg) {
     await metaHas(pg, /版 4（手で編集）/);
     const md4 = await pg.evaluate(() => RS.msgs.find((m) => m.role === "report").report.markdown);
     check("編集を保存すると、出典に無い番号は除かれる", md4.includes("8%引き上げる [1]") && !md4.includes("[999]"));
+    // 編集中は、版を見る・戻すを止める（編集中の内容を黙って消さない）
+    await pg.click("#rsLog .rpt .rpt__editbtn");
+    await pg.waitForSelector(".rpt__edit textarea");
+    await pg.fill(".rpt__edit textarea", "書きかけ");
+    if (!(await pg.locator(".rpt__vers li").count())) await pg.click("#rsLog .rpt .rpt__versbtn");   // 版の一覧（開いたままなら、そのまま）
+    await pg.waitForSelector(".rpt__vers li");
+    check("編集中は「見る」「この版に戻す」を押せない", await pg.evaluate(() => [...document.querySelectorAll(".rpt__vers li button")].every((b) => b.disabled)));
+    check("編集中の内容は残っている", (await pg.inputValue(".rpt__edit textarea")) === "書きかけ");
+    await pg.click(".rpt__edit button:has-text('取り消す')");
+    await pg.waitForSelector(".rpt__edit", { state: "detached" });
+    check("編集をやめると、版の操作がまた使える", await pg.evaluate(() => [...document.querySelectorAll(".rpt__vers li button")].every((b) => !b.disabled)));
     await pg.click("#rsLog .rpt .rpt__evbtn");
     await pg.waitForSelector("#rsLog .rpt .ev__chip");
     check("出典の記事に無い数値の文に「要確認」が付く", (await pg.textContent("#rsLog .rpt .ev--warn")).includes("8%引き上げる"));
