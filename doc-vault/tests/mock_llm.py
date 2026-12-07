@@ -73,6 +73,14 @@ def respond(prompt: str) -> str:
         return decide_choice(prompt)
     if task == "lazy_relevance":
         return lazy_relevance(prompt)
+    if task == "research_plan":
+        return research_plan(prompt)
+    if task == "research_extract":
+        return research_extract(prompt)
+    if task == "research_section":
+        return research_section(prompt)
+    if task == "research_summary":
+        return research_summary(prompt)
     if task == "grade":
         return json.dumps({"sufficient": True, "missing": "", "query": ""})
     if task == "rerank":
@@ -100,7 +108,7 @@ def lazy_relevance(prompt: str) -> str:
     q = prompt.split("# 質問", 1)[-1].split("# 段落", 1)[0]
     qg = _grams(q)
     body = prompt.split("# 段落", 1)[-1].split("# 出力", 1)[0]
-    parts = re.findall(r"^\[(\d+)\] （[^）]*）(.*?)(?=^\[\d+\] （|\Z)", body, re.S | re.M)
+    parts = re.findall(r"^\[(\d+)\] （文書「[^」]*」[^）]*）(.*?)(?=^\[\d+\] （文書「|\Z)", body, re.S | re.M)
     LAZY_CALLS.append(len(parts))
     out = []
     for num, text in parts:
@@ -110,6 +118,61 @@ def lazy_relevance(prompt: str) -> str:
         best = max(sents, key=lambda x: len(qg & _grams(x)), default="")
         out.append({"i": int(num), "score": score, "sentences": [best.strip()] if score else []})
     return json.dumps({"results": out}, ensure_ascii=False)
+
+
+RESEARCH_CALLS: list[str] = []     # 調査の呼び出し（タスク名）の記録（テストで上限を確かめる）
+FAKE_QUOTE = "この文は段落にありません（作り話の引用）。"
+PLAN_TITLES = ["概要", "経緯", "関係者", "品質", "決定事項", "課題", "数値", "今後"]
+
+
+def research_plan(prompt: str) -> str:
+    """調査の計画: 依頼の観点の数だけ、テーマの対象（既知のエンティティ）と節の見出しから観点を作る。"""
+    RESEARCH_CALLS.append("plan")
+    theme = re.search(r"テーマ: (.*)", prompt).group(1).strip()
+    n = int(re.search(r"観点は (\d+) 個", prompt).group(1))
+    ents = [e for e, _ in KNOWN_ENTITIES if e in theme] or [theme[:10]]
+    aspects = [{"title": t, "question": f"{ents[0]}の{t}は？", "keywords": ents[:2] + [t]} for t in PLAN_TITLES[:n]]
+    return json.dumps({"title": f"{ents[0]}の調査", "aspects": aspects}, ensure_ascii=False)
+
+
+def research_extract(prompt: str) -> str:
+    """事実の抜き出し: 段落ごとに観点と重なりの最も大きい文を事実・引用にする。毎回 1 件、段落に無い引用を混ぜる
+    （引用の確認で捨てられることを確かめる）。追加の検索の結果でなければ、次の検索文を返す。"""
+    RESEARCH_CALLS.append("extract")
+    q = prompt.split("# 観点（質問）", 1)[-1].split("# 段落", 1)[0].split("# これまでに", 1)[0]
+    qg = _grams(q)
+    body = prompt.split("# 段落", 1)[-1].split("# 出力", 1)[0]
+    parts = re.findall(r"^\[(\d+)\] （文書「[^」]*」[^）]*）(.*?)(?=^\[\d+\] （文書「|\Z)", body, re.S | re.M)
+    facts = []
+    for num, text in parts:
+        if "無関係" in text:
+            continue
+        sents = [x.strip() for x in re.split(r"(?<=[。！？])|\n", text)
+                 if len(x.strip()) >= 8 and ("。" in x or ":" in x)]          # 見出しだけの行は事実にしない
+        if not sents:
+            continue
+        best = max(sents, key=lambda x: len(qg & _grams(x)))
+        if len(qg & _grams(best)) / max(1, len(qg)) >= 0.1:
+            facts.append({"i": int(num), "claim": best, "quote": best})
+    if parts:
+        facts.append({"i": 1, "claim": "作り話の事実", "quote": FAKE_QUOTE})
+    follow = "（追加の検索の結果です）" in prompt
+    return json.dumps({"facts": facts, "missing": "" if follow else "詳しい経緯",
+                       "query": "" if follow else q.strip().splitlines()[0][:30] + " 経緯"}, ensure_ascii=False)
+
+
+def research_section(prompt: str) -> str:
+    """節の執筆: 事実の先頭 3 件を、出典番号つきの文にする。"""
+    RESEARCH_CALLS.append("section")
+    rows = re.findall(r"^- \[(S\d+)\] (.*?)（引用:", prompt, re.M)
+    return "\n".join(f"{claim.rstrip('。')}。[{ref}]" for ref, claim in rows[:3]) or "資料からは分かりませんでした。"
+
+
+def research_summary(prompt: str) -> str:
+    """要旨: 各節の最初の文（出典つき）を並べる。"""
+    RESEARCH_CALLS.append("summary")
+    firsts = re.findall(r"^## .*\n(.*?\[S\d+\])", prompt, re.M)
+    return "\n".join(firsts[:3]) or "要旨です。"
 
 
 def decide(prompt: str) -> str:

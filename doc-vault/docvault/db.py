@@ -214,6 +214,58 @@ CREATE TABLE IF NOT EXISTS entity_type_map (
   src TEXT PRIMARY KEY,
   dst TEXT NOT NULL
 );
+
+-- 調査（research.py）: 依頼・計画（観点）・状態・報告書。集めた事実と、進み具合の記録
+CREATE TABLE IF NOT EXISTS research (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT '',
+  theme TEXT NOT NULL,
+  purpose TEXT NOT NULL DEFAULT '',
+  scope TEXT NOT NULL DEFAULT '{}',
+  form TEXT NOT NULL DEFAULT 'overview',
+  depth TEXT NOT NULL DEFAULT 'standard',
+  mode TEXT NOT NULL DEFAULT 'auto',
+  status TEXT NOT NULL DEFAULT 'planning',
+  plan TEXT NOT NULL DEFAULT '{}',
+  budget INTEGER NOT NULL DEFAULT 0,
+  calls INTEGER NOT NULL DEFAULT 0,
+  profile TEXT NOT NULL DEFAULT '',
+  sensitivity TEXT NOT NULL DEFAULT 'internal',
+  report TEXT NOT NULL DEFAULT '',
+  sources TEXT NOT NULL DEFAULT '[]',
+  stats TEXT NOT NULL DEFAULT '{}',
+  warnings TEXT NOT NULL DEFAULT '[]',
+  error TEXT NOT NULL DEFAULT '',
+  auto_start INTEGER NOT NULL DEFAULT 0,
+  owner TEXT NOT NULL DEFAULT 'local',
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  queued_at REAL,
+  started_at REAL,
+  finished_at REAL
+);
+CREATE TABLE IF NOT EXISTS research_facts (
+  id TEXT PRIMARY KEY,
+  research_id TEXT NOT NULL,
+  aspect TEXT NOT NULL,
+  claim TEXT NOT NULL,
+  quote TEXT NOT NULL DEFAULT '',
+  chunk_id TEXT NOT NULL,
+  doc_id TEXT NOT NULL,
+  score REAL NOT NULL DEFAULT 0,
+  round INTEGER NOT NULL DEFAULT 0,
+  verified INTEGER NOT NULL DEFAULT 1,
+  why TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rf_research ON research_facts(research_id, aspect);
+CREATE TABLE IF NOT EXISTS research_log (
+  research_id TEXT NOT NULL,
+  at REAL NOT NULL,
+  stage TEXT NOT NULL,
+  text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rl_research ON research_log(research_id, at);
 """
 
 _local = threading.local()

@@ -201,6 +201,7 @@ function showTab(name) {
   if (name === "graph") loadGraph();
   if (name === "settings") loadSettings();
   if (name === "chat") refreshChatHead();
+  if (name === "research") loadResearch();
 }
 $$(".tab").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 
@@ -449,15 +450,19 @@ async function setScope(scope, { asNew = false } = {}) {
 }
 
 // 相談先の選択ダイアログ
-const scopeDraft = { folders: new Set(), docs: new Set() };
-function openScopeModal() {
-  const scope = currentScope();
+const scopeDraft = { folders: new Set(), docs: new Set(), target: "chat" };
+function openScopeModal(target) {
+  scopeDraft.target = target === "research" ? "research" : "chat";       // 調査の依頼でも同じダイアログで範囲を選ぶ
+  const forResearch = scopeDraft.target === "research";
+  const scope = forResearch ? rs.scope : currentScope();
   scopeDraft.folders = new Set(scopeFolders(scope));
   scopeDraft.docs = new Set(scope.doc_ids || []);
   $("#sp-doc-q").value = "";
   renderScopeModal();
-  $("#sp-new").classList.toggle("hidden", !(state.chat && state.messages.length));
-  $("#sp-apply").textContent = state.chat && state.messages.length ? "この相談の相談先を変える" : "この相談先にする";
+  $("#sp-title").textContent = forResearch ? "調べる範囲を選ぶ" : "相談先を選ぶ";
+  $("#sp-new").classList.toggle("hidden", forResearch || !(state.chat && state.messages.length));
+  $("#sp-apply").textContent = forResearch ? "この範囲で調べる"
+    : state.chat && state.messages.length ? "この相談の相談先を変える" : "この相談先にする";
   $("#scope-modal").classList.remove("hidden");
 }
 
@@ -499,12 +504,13 @@ function updateScopePreview() {
   });
 }
 
-$("#scope-change").addEventListener("click", openScopeModal);
+$("#scope-change").addEventListener("click", () => openScopeModal("chat"));
 $("#sp-doc-q").addEventListener("input", renderScopeModal);
 $("#sp-close").addEventListener("click", () => $("#scope-modal").classList.add("hidden"));
 $("#sp-all").addEventListener("click", () => { scopeDraft.folders.clear(); scopeDraft.docs.clear(); renderScopeModal(); });
 $("#sp-apply").addEventListener("click", async () => {
   $("#scope-modal").classList.add("hidden");
+  if (scopeDraft.target === "research") { rs.scope = draftScope(); renderResearchRequest(); return; }
   await setScope(draftScope());
 });
 $("#sp-new").addEventListener("click", async () => {
@@ -765,7 +771,7 @@ function sourceHtml(s, idx) {
 function whyHtml(s) {
   const w = s.why;
   const head = `<div class="why-title"><b>${esc(s.ref)}</b> ${esc(s.doc_title)} <span class="muted">${esc(s.locator || "")}</span></div>`;
-  if (!w || !(w.signals || []).length) {
+  if ((!w || !(w.signals || []).length) && !(w && w.research)) {
     return head + '<div class="muted">この出典には採用根拠の記録がありません（以前の回答）。</div>';
   }
   const rows = (w.signals || []).map((x) => `<tr class="${x.sub ? "sub" : ""}">
@@ -773,18 +779,24 @@ function whyHtml(s) {
       <td class="num">${x.rank ? `${x.rank} 位` : ""}</td><td class="num">${fmtScore(x.score)}</td></tr>`
     + (x.note && !x.sub ? `<tr class="note"><td colspan="3">${esc(x.note)}</td></tr>` : "")).join("");
   const lines = [];
-  if (w.position) lines.push(`回答に渡した資料の ${w.position} 番目`);
+  if (w.research) {                    // 調査の報告書の出典: この段落から抜き出した事実と観点
+    if ((w.aspects || []).length) lines.push(`観点: ${esc(w.aspects.join("、"))}`);
+    for (const f of (w.facts || []).slice(0, 3)) lines.push(`事実: ${esc(f)}`);
+    if (w.followup) lines.push(`追加の検索「${esc(w.followup)}」で見つけた段落`);
+  } else if (w.position) lines.push(`回答に渡した資料の ${w.position} 番目`);
   if (w.fused_rank) lines.push(`統合スコア（RRF）${fmtScore(w.fused)}・総合 ${w.fused_rank} 位`);
   if (w.rerank) lines.push(`再順位付け（LLM）: ${w.rerank.rank} 位（元 ${w.rerank.before} 位）`);
   if (w.crag) lines.push(`根拠不足の再検索（CRAG）「${esc(w.crag)}」で追加`);
-  lines.push(s.used === false ? "回答では引用されなかった候補" : "回答で引用");
-  return head + `<table class="why-table"><tr><th>検索</th><th>順位</th><th>スコア</th></tr>${rows}</table>`
+  lines.push(w.research ? (s.used === false ? "報告書の本文では引用していない" : "報告書で引用")
+    : s.used === false ? "回答では引用されなかった候補" : "回答で引用");
+  return head + (rows ? `<table class="why-table"><tr><th>検索</th><th>順位</th><th>スコア</th></tr>${rows}</table>` : "")
     + `<div class="why-lines">${lines.map((l) => `<div>${l}</div>`).join("")}</div>`
     + '<div class="why-foot">RRF: 各検索の順位 r から 重み÷(60＋r) を足した値（大きいほど上位）。BM25: 語の一致の強さ。'
     + '類似度: 1 に近いほど意味が近い。経路スコア: DecisionRAG がたどった各段の判定確率の幾何平均。</div>';
 }
 
 function sourceOf(el) {
+  if (el.closest("#rs-body")) return rs.detail && (rs.detail.research.sources || []).find((x) => x.ref === el.dataset.ref);
   const msgEl = el.closest(".msg");
   const m = msgEl && state.messages[Number(msgEl.dataset.idx)];
   return m && m.meta && (m.meta.sources || []).find((x) => x.ref === el.dataset.ref);
@@ -1083,6 +1095,343 @@ async function toWav16k(blob, ctx) {
 $("#mic").addEventListener("click", () => {
   if (speech.active) speech.active.stop(); else startSpeech();
 });
+
+// ---------------------------------------------------------------- 調査
+/* 依頼 → 計画の確認 → 調査（バックグラウンド）→ 報告書。サーバーの docvault/research.py が本体。
+   調べている間・順番待ち・計画を作っている間だけ、数秒おきに状態を読み直す */
+const RS_ACTIVE = ["planning", "queued", "running"];
+const RS_STEP = { planning: 1, plan: 1, queued: 2, running: 2, done: 3, stopped: 3, failed: 3 };
+const RS_ASPECT = { waiting: "⏳ 待ち", running: "🔎 調査中", done: "✅ 済み", skipped: "⏭ 飛ばした", stopped: "⏹ 中止" };
+const rs = { list: [], depths: [], forms: {}, defaultDepth: "standard", current: null, detail: null,
+  scope: {}, depth: null, form: "overview", timer: null, listTimer: null, editing: null };
+
+async function loadResearch(keepView) {
+  const r = await api("/api/research");
+  if (r.error) return;
+  rs.list = r.research || [];
+  rs.depths = r.depths || [];
+  rs.forms = r.forms || {};
+  rs.defaultDepth = r.default_depth || "standard";
+  if (!rs.depth) rs.depth = rs.defaultDepth;
+  renderResearchList();
+  if (!keepView) {
+    if (rs.current) await openResearch(rs.current);
+    else showResearchRequest();
+  }
+  clearTimeout(rs.listTimer);
+  if (rs.list.some((x) => RS_ACTIVE.includes(x.status)) && researchVisible()) {
+    rs.listTimer = setTimeout(() => loadResearch(true), 4000);
+  }
+}
+
+function researchVisible() { return !$("#tab-research").classList.contains("hidden"); }
+
+function renderResearchList() {
+  $("#rs-items").innerHTML = rs.list.map((x) => {
+    const prog = x.status === "running" && x.aspects ? ` ${x.aspects_done}/${x.aspects}` : "";
+    return `<div class="chat-item rs-item ${rs.current === x.id ? "active" : ""}" data-id="${x.id}">
+      <div class="t-wrap"><span class="t" data-full="${esc(x.title || x.theme)}">${esc(x.title || x.theme)}</span>
+        <span class="chat-scope"><span class="rs-st st-${esc(x.status)}">${esc(x.status_label)}${prog}</span> ${esc(fmtDate(x.created_at).slice(5))}</span></div>
+      ${x.sensitivity === "public" ? "" : '<span class="badge internal" title="社外秘の資料を含む調査">秘</span>'}
+      ${RS_ACTIVE.includes(x.status) ? "" : `<span class="x" data-del="${x.id}" title="削除">×</span>`}
+    </div>`;
+  }).join("") || '<p class="hint">まだ調査はありません。右の欄にテーマを入れて始めます。</p>';
+  $$("#rs-items .rs-item").forEach((el) => el.addEventListener("click", (ev) => {
+    if (ev.target.dataset.del) return;
+    openResearch(el.dataset.id);
+  }));
+  $$("#rs-items [data-del]").forEach((el) => el.addEventListener("click", async () => {
+    if (!confirm("この調査（報告書と集めた事実）を削除しますか？")) return;
+    const r = await api(`/api/research/${el.dataset.del}/delete`, {});
+    if (r.error) { toast(r.error); return; }
+    if (rs.current === el.dataset.del) { rs.current = null; showResearchRequest(); }
+    loadResearch(true);
+  }));
+}
+
+// ---- 依頼
+function researchProfile(scope, mode) {
+  const info = describeScope(scope);
+  if (mode === "local") return "local";
+  if (mode === "cloud") return "cloud";
+  return info.internal ? "local" : "cloud";
+}
+
+function showResearchRequest() {
+  rs.current = null; rs.detail = null;
+  clearTimeout(rs.timer);
+  renderResearchList();
+  $("#rs-request").classList.remove("hidden");
+  $("#rs-view").classList.add("hidden");
+  renderResearchRequest();
+}
+
+function renderResearchRequest() {
+  const info = describeScope(rs.scope);
+  $("#rs-scope-label").textContent = info.label;
+  $("#rs-scope-label").dataset.full = info.full;
+  $("#rs-scope-count").textContent = `${info.docs} 文書（社外秘 ${info.internal}・公開 ${info.public}）`;
+  $("#rs-forms").innerHTML = Object.entries(rs.forms).map(([k, f]) => `
+    <label class="mode-card ${rs.form === k ? "on" : ""}"><input type="radio" name="rs-form" value="${esc(k)}" ${rs.form === k ? "checked" : ""}>
+      <b>${esc(f.label)}</b><span class="mode-desc">${esc(f.desc)}</span></label>`).join("")
+    + '<div class="mode-card dim-card" title="次の版で追加します"><b>比較表・時系列</b><span class="mode-desc">次の版で追加します</span></div>';
+  const mode = $("#rs-mode").value;
+  const prof = researchProfile(rs.scope, mode);
+  $("#rs-depths").innerHTML = rs.depths.map((d) => `
+    <label class="mode-card ${rs.depth === d.id ? "on" : ""}"><input type="radio" name="rs-depth" value="${esc(d.id)}" ${rs.depth === d.id ? "checked" : ""}>
+      <b>${esc(d.label)}</b><span class="mode-speed">LLM 最大 ${d.calls} 回・目安 約 ${d.minutes[prof]} 分</span>
+      <span class="mode-desc">観点 ${d.aspects} 個・観点ごとに段落 ${d.chunks} 件${d.followups ? `・追加の検索 ${d.followups} 回` : ""}</span></label>`).join("");
+  $$('#rs-forms input[name="rs-form"]').forEach((el) => el.addEventListener("change", () => { rs.form = el.value; renderResearchRequest(); }));
+  $$('#rs-depths input[name="rs-depth"]').forEach((el) => el.addEventListener("change", () => { rs.depth = el.value; renderResearchRequest(); }));
+  const notes = [];
+  if (!info.docs) notes.push('<span class="warn-text">範囲に文書がありません。文書タブで取り込むか、範囲を変えてください。</span>');
+  else if (mode === "cloud") notes.push(info.public ? `クラウドで処理します。調べるのは<b>公開文書 ${info.public} 件だけ</b>です（社外秘 ${info.internal} 件は除きます）。`
+    : '<span class="warn-text">クラウドモードでは公開文書だけを調べますが、範囲に公開文書がありません。</span>');
+  else if (prof === "local") notes.push(info.internal ? `範囲に社外秘の文書が ${info.internal} 件あるため、<b>ローカル LLM だけ</b>で処理します。報告書には社外秘の印が付きます。`
+    : "ローカル LLM だけで処理します。");
+  else notes.push("範囲は公開文書だけなので、クラウド LLM で処理します。");
+  notes.push("始めたあとは裏で進みます。相談の回答を優先するので、相談中は少し待つことがあります。調査は 1 件ずつ順番に進めます。");
+  $("#rs-note").innerHTML = notes.map((n) => `<div>${n}</div>`).join("");
+}
+
+async function createResearch(autoStart) {
+  const theme = $("#rs-theme").value.trim();
+  if (!theme) { $("#rs-msg").textContent = "テーマを入れてください"; $("#rs-theme").focus(); return; }
+  $("#rs-msg").textContent = "";
+  $("#rs-plan").disabled = $("#rs-quick").disabled = true;
+  const r = await api("/api/research", { theme, purpose: $("#rs-purpose").value.trim(), scope: rs.scope,
+    form: rs.form, depth: rs.depth, mode: $("#rs-mode").value, auto_start: !!autoStart });
+  $("#rs-plan").disabled = $("#rs-quick").disabled = false;
+  if (r.error) { $("#rs-msg").textContent = `❌ ${r.error}`; return; }
+  $("#rs-theme").value = ""; $("#rs-purpose").value = "";
+  rs.current = r.research.id;
+  await loadResearch(true);
+  await openResearch(r.research.id);
+}
+
+$("#rs-new").addEventListener("click", showResearchRequest);
+$("#rs-plan").addEventListener("click", () => createResearch(false));
+$("#rs-quick").addEventListener("click", () => createResearch(true));
+$("#rs-mode").addEventListener("change", renderResearchRequest);
+$("#rs-scope-change").addEventListener("click", () => openScopeModal("research"));
+
+// ---- 計画の確認・進み具合・報告書
+async function openResearch(id, quiet) {
+  const d = await api(`/api/research/${id}`);
+  if (d.error) { if (!quiet) toast(d.error); rs.current = null; showResearchRequest(); return; }
+  const changed = rs.current !== id || !rs.detail || rs.detail.research.status !== d.research.status;
+  rs.current = id; rs.detail = d;
+  $("#rs-request").classList.add("hidden");
+  $("#rs-view").classList.remove("hidden");
+  const st = d.research.status;
+  if (st === "plan" && !changed && rs.editing === id) {
+    renderResearchHead();                 // 計画を直している最中は、編集欄を描き直さない
+  } else {
+    renderResearchView();
+  }
+  if (changed) renderResearchList();
+  clearTimeout(rs.timer);
+  if (RS_ACTIVE.includes(st) && researchVisible()) {
+    rs.timer = setTimeout(() => { if (rs.current === id) openResearch(id, true); }, st === "running" ? 2000 : 1500);
+  }
+  if (changed && !RS_ACTIVE.includes(st)) loadResearch(true);
+}
+
+function renderResearchView() {
+  const r = rs.detail.research;
+  renderResearchHead();
+  if (r.status === "planning") {
+    $("#rs-body").innerHTML = '<div class="rs-wait">⏳ 観点の計画を作っています（LLM 1 回）…</div>';
+  } else if (r.status === "plan") {
+    rs.editing = r.id;
+    renderPlanEditor();
+  } else if (r.status === "queued" || r.status === "running") {
+    renderResearchProgress();
+  } else {
+    renderResearchReport();
+  }
+}
+
+function factPlace(f) {               // 事実の出どころ（箇所が文書名と同じなら文書名だけ）
+  return f.locator && f.locator !== f.doc_title ? `${f.doc_title} ${f.locator}` : f.doc_title;
+}
+
+function rsElapsed(r) {
+  if (!r.started_at) return "";
+  const s = Math.max(0, Math.round((r.finished_at || Date.now() / 1000) - r.started_at));
+  return s >= 60 ? `${Math.floor(s / 60)} 分 ${s % 60} 秒` : `${s} 秒`;
+}
+
+function renderResearchHead() {
+  const r = rs.detail.research;
+  const step = RS_STEP[r.status] ?? 0;
+  $("#rs-steps").innerHTML = ["① 依頼", "② 計画の確認", "③ 調査", "④ 報告書"]
+    .map((t, i) => `<span class="${i === step ? "on" : i < step ? "past" : ""}">${t}</span>`).join("");
+  const info = r.scope_info || {};
+  const prof = r.profile ? (r.profile === "local" ? "ローカル LLM" : "クラウド LLM") : "";
+  $("#rs-head").innerHTML = `
+    <div class="row wrap gap-s"><h2 class="rs-title">${esc(r.title || r.theme)}</h2>
+      <span class="rs-st st-${esc(r.status)}">${esc(r.status_label)}${r.queue_position ? `（${r.queue_position} 番目）` : ""}</span>
+      ${r.sensitivity === "public" ? sensBadge("public") : '<span class="badge internal" title="社外秘の資料を含みます。書き出した Markdown の先頭にも印が入ります">社外秘</span>'}</div>
+    <div class="rs-meta muted">テーマ: ${esc(r.theme)}${r.purpose ? ` ／ 目的: ${esc(r.purpose)}` : ""}</div>
+    <div class="rs-meta muted"><span data-full="${esc(info.full || "")}">範囲: ${esc(info.label || "")}（${info.docs ?? "?"} 文書）</span>・深さ: ${esc(r.depth_label)}・LLM ${r.calls}/${r.budget} 回${prof ? `・${prof}` : ""}${r.started_at ? `・経過 ${rsElapsed(r)}` : ""}</div>
+    ${r.error ? `<div class="warn-text">❌ ${esc(r.error)}</div>` : ""}`;
+}
+
+// 計画の確認: 観点の見出し・質問・キーワードを直す／足す／消す／並べ替える
+function renderPlanEditor() {
+  const r = rs.detail.research;
+  const aspects = r.plan.aspects || [];
+  const prof = r.profile || (r.mode === "cloud" || (r.mode === "auto" && r.sensitivity === "public") ? "cloud" : "local");
+  const sec = (r.seconds_per_call || {})[prof] || 20;
+  const depthOpts = rs.depths.map((d) => `<option value="${esc(d.id)}" ${d.id === r.depth ? "selected" : ""}>${esc(d.label)}（最大 ${d.calls} 回）</option>`).join("");
+  $("#rs-body").innerHTML = `
+    <p class="hint">LLM が提案した観点です。観点ごとに文書を検索して事実を抜き出し、報告書の節にします。
+      見出し・質問を直したり、足したり消したりしてから始めてください（キーワードは検索の手がかりです）。</p>
+    <div class="row wrap gap rs-plan-bar">
+      <button class="btn primary big" id="rs-start" type="button">この計画で調査を始める</button>
+      <label class="mini">深さ <select id="rs-plan-depth" class="inline-select">${depthOpts}</select></label>
+      <span class="muted" id="rs-plan-est"></span>
+      <span class="spacer"></span>
+      <button class="btn" id="rs-cancel" type="button">取りやめる</button>
+    </div>
+    <div class="hint" id="rs-plan-msg"></div>
+    <div id="rs-aspects">${aspects.map((a, i) => `
+      <div class="rs-aspect" data-i="${i}" data-id="${esc(a.id)}">
+        <span class="rs-a-no">${i + 1}</span>
+        <input type="text" class="rs-a-title" value="${esc(a.title)}" placeholder="見出し" maxlength="40" aria-label="観点 ${i + 1} の見出し">
+        <input type="text" class="rs-a-q" value="${esc(a.question)}" placeholder="この観点で答えを探す質問" maxlength="300" aria-label="観点 ${i + 1} の質問">
+        <span class="rs-a-btns">
+          <button class="btn small" data-move="-1" title="上へ" ${i === 0 ? "disabled" : ""}>↑</button>
+          <button class="btn small" data-move="1" title="下へ" ${i === aspects.length - 1 ? "disabled" : ""}>↓</button>
+          <button class="btn small danger" data-remove title="この観点を消す">消す</button></span>
+        <input type="text" class="rs-a-kw" value="${esc((a.keywords || []).join("、"))}" placeholder="検索の手がかりのキーワード（、区切り・任意）" aria-label="観点 ${i + 1} のキーワード">
+      </div>`).join("")}</div>
+    <div class="row wrap gap top-space"><button class="btn" id="rs-add" type="button">＋ 観点を足す</button></div>`;
+  const est = () => {
+    const n = $$("#rs-aspects .rs-aspect").length;
+    const d = rs.depths.find((x) => x.id === $("#rs-plan-depth").value) || {};
+    $("#rs-plan-est").textContent = `観点 ${n} 個・LLM 最大 ${d.calls ?? r.budget} 回（計画で 1 回使用済み）・目安 約 ${Math.max(1, Math.round(((d.calls ?? r.budget) - r.calls) * sec / 60))} 分`;
+  };
+  est();
+  $$("#rs-aspects [data-move]").forEach((b) => b.addEventListener("click", () => {
+    const list = readPlan(); const i = Number(b.closest(".rs-aspect").dataset.i); const j = i + Number(b.dataset.move);
+    [list[i], list[j]] = [list[j], list[i]];
+    rs.detail.research.plan.aspects = list; renderPlanEditor();
+  }));
+  $$("#rs-aspects [data-remove]").forEach((b) => b.addEventListener("click", () => {
+    const list = readPlan(); list.splice(Number(b.closest(".rs-aspect").dataset.i), 1);
+    rs.detail.research.plan.aspects = list; renderPlanEditor();
+  }));
+  $("#rs-add").addEventListener("click", () => {
+    const list = readPlan(); list.push({ id: "", title: "", question: "", keywords: [] });
+    rs.detail.research.plan.aspects = list; renderPlanEditor();
+    const last = $$("#rs-aspects .rs-a-title").pop(); if (last) last.focus();
+  });
+  $("#rs-plan-depth").addEventListener("change", est);
+  $("#rs-start").addEventListener("click", startResearch);
+  $("#rs-cancel").addEventListener("click", async () => {
+    await api(`/api/research/${r.id}/stop`, {});
+    rs.editing = null; openResearch(r.id); loadResearch(true);
+  });
+}
+
+function readPlan() {
+  return $$("#rs-aspects .rs-aspect").map((el) => ({ id: el.dataset.id, title: $(".rs-a-title", el).value.trim(),
+    question: $(".rs-a-q", el).value.trim(),
+    keywords: $(".rs-a-kw", el).value.split(/[、,，\s]+/).map((x) => x.trim()).filter(Boolean) }));
+}
+
+async function startResearch() {
+  const r = rs.detail.research;
+  const aspects = readPlan().filter((a) => a.question || a.title);
+  if (!aspects.length) { $("#rs-plan-msg").textContent = "観点を 1 つ以上入れてください"; return; }
+  $("#rs-start").disabled = true;
+  const saved = await api(`/api/research/${r.id}/plan`, { aspects, depth: $("#rs-plan-depth").value });
+  if (saved.error) { $("#rs-plan-msg").textContent = `❌ ${saved.error}`; $("#rs-start").disabled = false; return; }
+  const started = await api(`/api/research/${r.id}/start`, {});
+  if (started.error) { $("#rs-plan-msg").textContent = `❌ ${started.error}`; $("#rs-start").disabled = false; return; }
+  rs.editing = null;
+  await openResearch(r.id);
+  loadResearch(true);
+}
+
+// 進み具合: 観点ごとの状態・事実の数・見つかった事実（新しい順）・経過
+function renderResearchProgress() {
+  const { research: r, facts, log } = rs.detail;
+  const aspects = r.plan.aspects || [];
+  const kept = facts.filter((f) => f.verified);
+  const dropped = facts.length - kept.length;
+  const pct = r.budget ? Math.min(100, Math.round(r.calls / r.budget * 100)) : 0;
+  const latest = kept.slice().reverse().slice(0, 8);
+  const title = Object.fromEntries(aspects.map((a) => [a.id, a.title]));
+  $("#rs-body").innerHTML = `
+    ${r.status === "queued" ? `<div class="rs-wait">⏳ 順番待ちです${r.queue_position ? `（${r.queue_position} 番目）` : ""}。前の調査が終わると始まります。</div>` : ""}
+    <div class="rs-bar" title="LLM の呼び出し ${r.calls}/${r.budget} 回"><span style="width:${pct}%"></span></div>
+    <div class="muted">LLM ${r.calls}/${r.budget} 回・事実 ${kept.length} 件${dropped ? `（引用を本文で確かめられず捨てた ${dropped} 件）` : ""}</div>
+    <table class="rs-table"><tr><th>#</th><th>観点</th><th>状態</th><th class="num">事実</th><th class="num">段落</th><th class="num">LLM</th><th></th></tr>
+      ${aspects.map((a, i) => `<tr class="as-${esc(a.status || "waiting")}${a.skip ? " as-skip" : ""}">
+        <td>${i + 1}</td><td><b>${esc(a.title)}</b><div class="muted">${esc(a.question)}</div></td>
+        <td>${a.skip && a.status !== "skipped" ? "⏭ 飛ばす予定" : RS_ASPECT[a.status || "waiting"] || esc(a.status)}${a.cut ? '<div class="muted">上限のため段落を減らした</div>' : ""}</td>
+        <td class="num">${a.facts ?? ""}</td><td class="num">${a.chunks ?? ""}</td><td class="num">${a.calls ?? ""}</td>
+        <td>${!a.skip && ["waiting", "running"].includes(a.status || "waiting") ? `<button class="btn small" data-skip="${esc(a.id)}" title="この観点は調べずに次へ進みます">この観点を飛ばす</button>` : ""}</td></tr>`).join("")}
+    </table>
+    <div class="row gap wrap top-space"><button class="btn danger" id="rs-stop" type="button">中止（集めた事実で報告書を作る）</button></div>
+    <h3 class="rs-sub">見つかった事実（新しい順）</h3>
+    ${latest.length ? `<ul class="rs-facts">${latest.map((f) => `<li><span class="rs-f-aspect">${esc(title[f.aspect] || "")}</span> ${esc(f.claim)}
+      <div class="muted">「${esc(clip(f.quote, 90))}」— ${esc(factPlace(f))}</div></li>`).join("")}</ul>`
+      : '<p class="hint">まだありません。</p>'}
+    <h3 class="rs-sub">経過</h3>
+    <div class="rd-log"><table class="log-table">${log.slice(-14).reverse().map((x) => `<tr><td class="nowrap">${esc(fmtDate(x.at).slice(11))}</td>
+      <td class="nowrap">${esc(x.stage)}</td><td class="reason">${esc(x.text)}</td></tr>`).join("")}</table></div>`;
+  $$("#rs-body [data-skip]").forEach((b) => b.addEventListener("click", async () => {
+    b.disabled = true;
+    const out = await api(`/api/research/${r.id}/plan`, { skip: b.dataset.skip });
+    if (out.error) toast(out.error);
+    openResearch(r.id, true);
+  }));
+  $("#rs-stop").addEventListener("click", async () => {
+    if (!confirm("調査を中止しますか？ それまでに集めた事実で報告書を作ります。")) return;
+    const out = await api(`/api/research/${r.id}/stop`, {});
+    if (out.error) toast(out.error);
+    openResearch(r.id, true);
+  });
+}
+
+// 報告書: 出典の番号にマウスを載せると根拠、押すと元の文書。〔出典なし〕は印を付ける
+function renderResearchReport() {
+  const { research: r, facts } = rs.detail;
+  const st = r.stats || {};
+  const kept = facts.filter((f) => f.verified);
+  const dropped = facts.filter((f) => !f.verified);
+  const title = Object.fromEntries((r.plan.aspects || []).map((a) => [a.id, a.title]));
+  const body = r.report && r.report.includes("## 要旨") ? r.report.slice(r.report.indexOf("## 要旨")) : r.report;
+  const report = body ? renderMd(body).replace(/〔出典なし〕/g,
+    '<span class="nosrc" title="この文には出典の番号がありません。資料で確かめてください">出典なし</span>') : "";
+  const sources = r.sources || [];
+  const factList = (list) => `<ul class="rs-facts">${list.map((f) => `<li><span class="rs-f-aspect">${esc(title[f.aspect] || "")}</span> ${esc(f.claim)}
+      <div class="muted">「${esc(clip(f.quote, 120))}」— ${esc(factPlace(f))}</div></li>`).join("")}</ul>`;
+  $("#rs-body").innerHTML = `
+    ${r.status === "failed" ? `<p class="warn-text">調査に失敗しました。${esc(r.error || "")}</p>` : ""}
+    ${r.report ? `<div class="row wrap gap-s rs-acts">
+      <a class="btn primary" id="rs-export" href="/api/research/${esc(r.id)}/export?format=md" download>Markdown で書き出す</a>
+      <span class="muted">事実 ${st.facts ?? kept.length} 件・出典 ${st.sources ?? sources.length} 件（${st.docs ?? "?"} 文書）`
+      + `${st.dropped ? `・引用を確かめられず捨てた事実 ${st.dropped} 件` : ""}${st.unsourced ? `・出典なしの文 ${st.unsourced}` : ""}</span></div>` : ""}
+    ${(r.warnings || []).length ? `<div class="rs-warn">${r.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join("")}</div>` : ""}
+    ${r.sensitivity === "public" ? "" : '<div class="rs-secret">【社外秘】この報告書は社外秘の資料を含みます。社外へ出さないでください（書き出した Markdown の先頭にも入ります）。</div>'}
+    <div class="answer rs-report">${report || '<p class="hint">報告書はありません。</p>'}</div>
+    ${sources.length ? `<div class="sources-box" data-key="rs-${esc(r.id)}">
+      <div class="sources-head muted"><button class="src-toggle" type="button" aria-expanded="false" title="出典カードを開く・たたむ"><span class="chev" aria-hidden="true">▸</span>出典 ${sources.length} 件</button>
+        <span class="src-chips">${sources.map((s) => `<button class="source-chip ${s.used === false ? "unused" : ""}" type="button" data-ref="${esc(s.ref)}">${esc(s.ref)}</button>`).join("")}</span>
+        <span class="src-hint">マウスを載せると、その段落から抜き出した事実と検索の順位を表示</span></div>
+      <div class="sources">${sources.map((s) => sourceHtml(s, 0)).join("")}</div></div>` : ""}
+    <details class="rs-more"><summary>集めた事実 ${kept.length} 件</summary>${factList(kept)}</details>
+    ${dropped.length ? `<details class="rs-more"><summary>引用を本文で確かめられず捨てた事実 ${dropped.length} 件</summary>
+      <p class="hint">LLM が示した引用が、資料の本文にそのまま見つからなかった事実です。報告書には使っていません。</p>${factList(dropped)}</details>` : ""}
+    <details class="rs-more"><summary>経過</summary><div class="rd-log"><table class="log-table">${rs.detail.log.map((x) => `<tr>
+      <td class="nowrap">${esc(fmtDate(x.at).slice(11))}</td><td class="nowrap">${esc(x.stage)}</td><td class="reason">${esc(x.text)}</td></tr>`).join("")}</table></div></details>`;
+  bindMessageEvents($("#rs-body"));
+}
 
 // ---------------------------------------------------------------- 出典ビューア
 
@@ -2528,7 +2877,19 @@ async function loadSettings() {
   $("#sp-test-result").textContent = "";
   $("#sp-browser-note").textContent = browserSpeechNote();
   $("#up-sens").value = cfg.policy.default_sensitivity;
+  const rc = cfg.research || {};
+  $("#rc-depth").value = rc.depth || "standard";
+  for (const d of ["shallow", "standard", "deep"]) $(`#rc-calls_${d}`).value = rc[`calls_${d}`] ?? "";
+  syncResearchNote();
 }
+
+function syncResearchNote() {
+  const n = (d) => Number($(`#rc-calls_${d}`).value) || 0;
+  $("#rc-note").textContent = `目安の時間（ローカル LLM 1 回 約 20 秒）: 浅い 約 ${Math.max(1, Math.round(n("shallow") / 3))} 分・`
+    + `標準 約 ${Math.max(1, Math.round(n("standard") / 3))} 分・深い 約 ${Math.max(1, Math.round(n("deep") / 3))} 分。`
+    + "既定（10・26・42 回）は、観点の数・段落の数に足りる回数です。減らすと調べる段落が減ります。";
+}
+for (const d of ["shallow", "standard", "deep"]) $(`#rc-calls_${d}`).addEventListener("input", syncResearchNote);
 
 function syncModeCards() {
   $$("#graph-mode-cards .mode-card, #graph-method-cards .mode-card")
@@ -2587,7 +2948,10 @@ async function saveSettings(quiet) {
   if ($("#sp-w-api_key").value) whisper.api_key = $("#sp-w-api_key").value;
   const speechCfg = { engine: $("#sp-engine").value, language: $("#sp-language").value || "ja",
     allow_cloud: $("#sp-allow_cloud").checked, whisper };
-  const cfg = await api("/api/config", { profiles, policy, rag, decision_api, speech: speechCfg });
+  const research = { depth: $("#rc-depth").value };
+  for (const d of ["shallow", "standard", "deep"]) research[`calls_${d}`] = Number($(`#rc-calls_${d}`).value) || undefined;
+  const cfg = await api("/api/config", { profiles, policy, rag, decision_api, speech: speechCfg, research });
+  rs.depth = null;           // 調査の依頼画面の深さを、新しい既定に合わせる
   state.config = cfg;
   if (!quiet) { $("#s-msg").textContent = "✅ 保存しました"; loadSettings(); }
   pollStatus();
