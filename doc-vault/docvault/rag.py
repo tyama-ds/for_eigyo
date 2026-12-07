@@ -778,7 +778,8 @@ def ask(chat_id: str, question: str) -> Iterator[dict]:
     route_info = {"type": plan["type"], "retrieval": plan["retrieval"] and bool(allowed),
                   "standalone": plan["standalone"], "keywords": plan["keywords"],
                   "entities": plan["entities"], "by": plan["by"], "mode": ctx.mode,
-                  "docs_in_scope": len(allowed), "scope_label": scope_info["label"]}
+                  "docs_in_scope": len(allowed), "scope_label": scope_info["label"],
+                  "scope_full": scope_info["full"]}
     ctx.step("ルーター", f"{plan['type']}（{'検索する' if route_info['retrieval'] else '検索しない'}）")
     yield {"type": "route", "route": route_info}
 

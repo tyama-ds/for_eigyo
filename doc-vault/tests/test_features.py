@@ -252,6 +252,12 @@ class TestFeatures(unittest.TestCase):
         self.assertIn("📁", info["label"])
         self.assertIn("📄", info["label"])
         self.assertEqual(folders.describe_scope({})["label"], "📚 すべての文書")
+        # 長い文書名はラベルでは「…」で切り、full には正式名称を残す（画面の吹き出し用）
+        long_doc = dict(b, id="long-doc", title="とても長い文書名" * 6)
+        info = folders.describe_scope({"doc_ids": ["long-doc"]}, docs + [long_doc])
+        self.assertEqual(info["label"], "📄 " + long_doc["title"][:19] + "…")
+        self.assertEqual(info["full"], "📄 " + long_doc["title"])
+        self.assertEqual(folders.describe_scope({"doc_ids": [b["id"]]})["full"], "📄 " + b["title"])
 
     # ------------------------------------------------------------ 相談: 相談先・採用根拠・RAG の流れ
     def test_20_answer_records_scope_methods_and_why(self):
@@ -260,6 +266,7 @@ class TestFeatures(unittest.TestCase):
         msg = self.ask(chat["id"], "北浜電機からのクレームの内容と、品質保証部の関係は？")
         meta = msg["meta"]
         self.assertIn("📄", meta["route"]["scope_label"])
+        self.assertIn(self.internal["title"], meta["route"]["scope_full"])
         self.assertEqual(meta["route"]["docs_in_scope"], 1)
         ids = [m["id"] for m in meta["methods"]]
         self.assertTrue({"hybrid", "bm25"} & set(ids), ids)

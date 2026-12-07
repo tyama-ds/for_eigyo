@@ -178,6 +178,11 @@ def in_scope(doc: dict, scope: dict) -> bool:
     return not tags or bool(tags & set(doc.get("tags") or []))
 
 
+def _clip(name: str, n: int) -> str:
+    """長い名前を n 文字に切る（切ったら末尾を「…」に）。"""
+    return name if len(name) <= n else name[: n - 1] + "…"
+
+
 def describe_scope(scope: dict, docs: list[dict] | None = None) -> dict:
     """相談先の説明（画面・回答の記録用）: ラベル・文書数・区分ごとの数。"""
     docs = docs if docs is not None else db.list_docs()
@@ -185,15 +190,20 @@ def describe_scope(scope: dict, docs: list[dict] | None = None) -> dict:
     ids = list(scope.get("doc_ids") or [])
     titles = {d["id"]: d["title"] for d in docs}
     hits = [d for d in docs if in_scope(d, scope)]
-    parts = []
+    parts, full = [], []
     if folders:
         parts.append("📁 " + "、".join(folders[:3]) + (f" ほか {len(folders) - 3}" if len(folders) > 3 else ""))
+        full.append("📁 " + "、".join(folders))
     if ids:
         names = [titles.get(i, "（削除された文書）") for i in ids]
-        parts.append("📄 " + "、".join(n[:20] for n in names[:2]) + (f" ほか {len(names) - 2}" if len(names) > 2 else ""))
+        parts.append("📄 " + "、".join(_clip(n, 20) for n in names[:2]) + (f" ほか {len(names) - 2}" if len(names) > 2 else ""))
+        full.append("📄 " + "、".join(names))
     label = " ＋ ".join(parts) or "📚 すべての文書"
+    full_label = " ＋ ".join(full) or "📚 すべての文書"
     if scope.get("tags"):
         label += "（タグ: " + "、".join(scope["tags"][:3]) + "）"
-    return {"label": label, "docs": len(hits), "all": not (folders or ids or scope.get("tags")),
+        full_label += "（タグ: " + "、".join(scope["tags"]) + "）"
+    # label は画面に出す短い形（長い文書名は「…」）、full は省略しない形（マウスを載せたときの吹き出し用）
+    return {"label": label, "full": full_label, "docs": len(hits), "all": not (folders or ids or scope.get("tags")),
             "internal": sum(1 for d in hits if d["sensitivity"] != "public"),
             "public": sum(1 for d in hits if d["sensitivity"] == "public")}
