@@ -33,7 +33,7 @@
       if (cur && tw(cur + ch, size, bold) > maxW) { out.push(cur); cur = ch === " " ? "" : ch; } else cur += ch;
     }
     if (cur) out.push(cur);
-    if (out.length > maxLines) { out.length = maxLines; out[maxLines - 1] = out[maxLines - 1].replace(/.$/, "…"); }
+    if (out.length > maxLines) { out.length = maxLines; out[maxLines - 1] = out[maxLines - 1].replace(/.$/, "…"); out.cut = true; }
     return out;
   }
   const short = (t, n) => { const s = String(t || ""); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
@@ -150,13 +150,18 @@
       this.raf = 0; this.timer = 0; this.playing = false;
     }
 
+    /* 箱。文書の箱が行数の上限で「…」になったときは、正式名称（各行の全文）を full に持ち、マウスを載せると吹き出しで出す */
     node(id, x, w, items, o = {}) {
       const lines = [];
+      let cut = false;
       for (const it of items) {
-        for (const l of wrap(it.t, it.s || 14, it.b, w - PAD * 2, it.max || 99)) lines.push({ ...it, t: l, s: it.s || 14 });
+        const ls = wrap(it.t, it.s || 14, it.b, w - PAD * 2, it.max || 99);
+        cut = cut || !!ls.cut;
+        for (const l of ls) lines.push({ ...it, t: l, s: it.s || 14 });
       }
       const h = lines.reduce((a, l) => a + l.s + 7, 0) + PAD * 1.4;
-      this.nodes[id] = { id, x, y: 0, w, h, lines, ...o };
+      const full = cut && (o.kind === "doc" || o.kind === "off") ? items.map((it) => String(it.t)).filter(Boolean).join("\n") : "";
+      this.nodes[id] = { id, x, y: 0, w, h, lines, full, ...o };
       return id;
     }
 
@@ -329,7 +334,7 @@
         t += `<text x="${n.x + PAD}" y="${y - 6}" font-size="${l.s}" font-weight="${l.b ? 700 : 400}" fill="${l.c || "#e6ecf7"}">${esc(l.t)}</text>`;
       }
       const click = n.kind === "doc" || n.kind === "off" || (n.kind === "sent" && n.sent);
-      return `<g class="em-node${click ? " em-click" : ""}" id="${n.id === "p" ? "em-n-p" : `em-n-${esc(n.id)}`}" data-id="${esc(n.id)}">`
+      return `<g class="em-node${click ? " em-click" : ""}" id="${n.id === "p" ? "em-n-p" : `em-n-${esc(n.id)}`}" data-id="${esc(n.id)}"${n.full ? ` data-full="${esc(n.full)}"` : ""}>`
         + `<rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="10" fill="${look[0]}" stroke="${look[1]}" stroke-width="${look[2]}"${n.kind === "off" ? ' stroke-dasharray="4 4"' : ""}/>${t}</g>`;
     }
 

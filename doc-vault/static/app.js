@@ -37,6 +37,77 @@ function esc(s) {
     .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+/* 長い名前（文書名・フォルダ名など）: 画面では「…」で切り、切れているときだけ、マウスを載せると正式名称を吹き出しで出す。
+   - nm(名前): 1 行に収まらない分を CSS で「…」にする <span class="nm" data-full="名前">
+   - clip(名前, 字数): 字数で切る（選択肢・ボタンなど CSS で切れない所）。切った要素には data-full に正式名称を入れる
+   吹き出しは [data-full] の要素で、実際に切れているときだけ出る。吹き出しに収まらないほど長い名前は吹き出しの中でも 6 行で切る */
+function clip(s, n) {
+  const a = [...String(s ?? "")];
+  return a.length > n ? a.slice(0, n - 1).join("") + "…" : a.join("");
+}
+
+function nm(name, shown = name, cls = "") {
+  return `<span class="nm${cls ? ` ${cls}` : ""}" data-full="${esc(name)}">${esc(shown)}</span>`;
+}
+
+const nameTip = (() => {
+  let tip = null, cur = null, over = null;
+  const isCut = (el) => el instanceof SVGElement
+    || el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1
+    || !el.textContent.includes(el.dataset.full);
+  let byFocus = false;
+  function hide() {
+    if (tip) tip.hidden = true;
+    cur = null;
+    byFocus = false;
+  }
+  const reset = () => { hide(); over = null; };     // スクロール・クリックで消す（名前の上で動かせばまた出る）
+  function show(el) {
+    const full = el.dataset.full;
+    if (!full || !el.isConnected || !isCut(el)) return;
+    if (!tip) {
+      tip = document.createElement("div");
+      tip.className = "name-tip"; tip.id = "name-tip"; tip.setAttribute("role", "tooltip");
+      tip.innerHTML = '<span class="txt"></span>';
+      document.body.appendChild(tip);
+    }
+    cur = el;
+    tip.firstChild.textContent = full;
+    tip.hidden = false;
+    const r = el.getBoundingClientRect(), t = tip.getBoundingClientRect();
+    const above = r.top - t.height - 10 >= 4;
+    const left = Math.max(8, Math.min(r.left, innerWidth - t.width - 8));
+    tip.style.left = `${left}px`;
+    tip.style.top = `${above ? r.top - t.height - 8 : Math.min(r.bottom + 8, innerHeight - t.height - 4)}px`;
+    tip.classList.toggle("below", !above);
+    tip.style.setProperty("--ax", `${Math.max(12, Math.min(t.width - 12, r.left + Math.min(r.width / 2, 24) - left))}px`);
+  }
+  const onMove = (ev) => {
+    const el = ev.target.closest ? ev.target.closest("[data-full]") : null;
+    if (el === over) return;
+    over = el;
+    hide();
+    if (el) show(el);
+  };
+  document.addEventListener("mouseover", onMove);
+  document.addEventListener("mousemove", onMove, { passive: true });
+  document.addEventListener("mouseout", (ev) => { if (!ev.relatedTarget) reset(); });
+  document.addEventListener("focusin", (ev) => {     // キーボードで移ったときも出す
+    const t = ev.target;
+    if (!t.matches || !t.matches(":focus-visible")) return;
+    const el = t.closest("[data-full]") || (t.closest("label, button, [tabindex]") || t).querySelector("[data-full]");
+    if (!el) return;
+    hide();
+    show(el);
+    byFocus = cur === el;
+  });
+  document.addEventListener("focusout", () => { if (byFocus) hide(); });
+  document.addEventListener("scroll", reset, true);
+  document.addEventListener("pointerdown", reset, true);
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") reset(); });
+  return { hide: reset };
+})();
+
 function fmtDate(t) {
   if (!t) return "";
   const d = new Date(t * 1000);
@@ -174,14 +245,18 @@ function inScope(d, scope) {
 
 function describeScope(scope) {
   const fs = scopeFolders(scope), ids = (scope && scope.doc_ids) || [];
-  const parts = [];
-  if (fs.length) parts.push("📁 " + fs.slice(0, 3).join("、") + (fs.length > 3 ? ` ほか ${fs.length - 3}` : ""));
+  const parts = [], full = [];
+  if (fs.length) {
+    parts.push("📁 " + fs.slice(0, 3).join("、") + (fs.length > 3 ? ` ほか ${fs.length - 3}` : ""));
+    full.push("📁 " + fs.join("、"));
+  }
   if (ids.length) {
     const names = ids.map((id) => (state.docs.find((d) => d.id === id) || {}).title || "（削除された文書）");
-    parts.push("📄 " + names.slice(0, 2).map((n) => n.slice(0, 20)).join("、") + (names.length > 2 ? ` ほか ${names.length - 2}` : ""));
+    parts.push("📄 " + names.slice(0, 2).map((n) => clip(n, 20)).join("、") + (names.length > 2 ? ` ほか ${names.length - 2}` : ""));
+    full.push("📄 " + names.join("、"));
   }
   const hits = state.docs.filter((d) => inScope(d, scope));
-  return { label: parts.join(" ＋ ") || "📚 すべての文書", docs: hits.length, hits,
+  return { label: parts.join(" ＋ ") || "📚 すべての文書", full: full.join(" ＋ ") || "📚 すべての文書", docs: hits.length, hits,
     internal: hits.filter((d) => d.sensitivity !== "public").length,
     public: hits.filter((d) => d.sensitivity === "public").length, all: !parts.length };
 }
@@ -335,6 +410,7 @@ function refreshChatHead(flash) {
   $("#chat-beam").placeholder = `既定 ${defBeam}`;
   $("#chat-beam-box").classList.toggle("hidden", $("#chat-strategy").value === "classic");
   $("#scope-label").textContent = info.label;
+  $("#scope-label").dataset.full = info.full;
   const cloud = $("#chat-mode").value === "cloud";
   $("#scope-count").textContent = `${info.docs} 文書（社外秘 ${info.internal}・公開 ${info.public}）`
     + (cloud ? ` → クラウドモードのため公開 ${info.public} 文書だけを検索` : "");
@@ -376,14 +452,14 @@ function renderScopeModal() {
   $("#sp-folders").innerHTML = state.folders.filter((f) => f.path).map((f) => `
     <label class="scope-item" style="padding-left:${4 + (f.depth - 1) * 16}px">
       <input type="checkbox" data-folder="${esc(f.path)}" ${scopeDraft.folders.has(f.path) ? "checked" : ""}>
-      📁 ${esc(f.name)} <span class="cnt">${f.count}</span></label>`).join("")
+      ${nm(f.name, `📁 ${f.name}`, "si-name")} <span class="cnt">${f.count}</span></label>`).join("")
     || '<p class="hint">フォルダはまだありません（文書タブで作れます）。</p>';
   const q = $("#sp-doc-q").value.trim().toLowerCase();
   const docs = state.docs.filter((d) => !q || (d.title + " " + d.folder + " " + d.filename).toLowerCase().includes(q));
   $("#sp-docs").innerHTML = docs.map((d) => `
     <label class="scope-item"><input type="checkbox" data-doc="${d.id}" ${scopeDraft.docs.has(d.id) ? "checked" : ""}>
-      📄 ${esc(d.title)} ${d.sensitivity === "public" ? "" : '<span class="badge internal">秘</span>'}
-      <span class="muted">${esc(d.folder || "（フォルダなし）")}</span></label>`).join("")
+      ${nm(d.title, `📄 ${d.title}`, "si-name")} ${d.sensitivity === "public" ? "" : '<span class="badge internal">秘</span>'}
+      ${nm(d.folder || "（フォルダなし）", undefined, "muted si-folder")}</label>`).join("")
     || '<p class="hint">該当する文書はありません。</p>';
   $$("#sp-folders [data-folder]").forEach((el) => el.addEventListener("change", () => {
     el.checked ? scopeDraft.folders.add(el.dataset.folder) : scopeDraft.folders.delete(el.dataset.folder);
@@ -400,8 +476,8 @@ function draftScope() { return { folders: [...scopeDraft.folders], doc_ids: [...
 
 function updateScopePreview() {
   const info = describeScope(draftScope());
-  const list = info.hits.slice(0, 8).map((d) => esc(d.title.slice(0, 24))).join("、");
-  $("#sp-preview").innerHTML = `<b>${esc(info.label)}</b> → ${info.docs} 文書（社外秘 ${info.internal}・公開 ${info.public}）`
+  const list = info.hits.slice(0, 8).map((d) => `<span data-full="${esc(d.title)}">${esc(clip(d.title, 24))}</span>`).join("、");
+  $("#sp-preview").innerHTML = `<b data-full="${esc(info.full)}">${esc(info.label)}</b> → ${info.docs} 文書（社外秘 ${info.internal}・公開 ${info.public}）`
     + (info.all ? "" : `<div class="muted">${list}${info.docs > 8 ? ` ほか ${info.docs - 8} 件` : ""}</div>`);
   $$("#sp-docs [data-doc]").forEach((el) => {     // フォルダで入っている文書は印を付ける
     const d = state.docs.find((x) => x.id === el.dataset.doc);
@@ -435,8 +511,8 @@ function renderChatList() {
   $("#chat-items").innerHTML = state.chats.map((c) => {
     const info = c.scope_info || describeScope(c.scope || {});
     return `<div class="chat-item ${state.chat && state.chat.id === c.id ? "active" : ""}" data-id="${c.id}">
-      <div class="t-wrap"><span class="t" title="${esc(c.title)}">${esc(c.title || "新しい相談")}</span>
-        <span class="chat-scope" title="相談先: ${esc(info.label)}（${info.docs} 文書）">${esc(info.label)} ・ ${info.docs}</span></div>
+      <div class="t-wrap"><span class="t" data-full="${esc(c.title || "新しい相談")}">${esc(c.title || "新しい相談")}</span>
+        <span class="chat-scope" data-full="相談先: ${esc(info.full || info.label)}（${info.docs} 文書）">${esc(info.label)} ・ ${info.docs}</span></div>
       ${c.touched_internal ? '<span class="badge internal" title="社外秘資料を参照済み">秘</span>' : ""}
       <span class="x" data-del="${c.id}" title="削除">×</span>
     </div>`;
@@ -500,29 +576,29 @@ $("#chat-new").addEventListener("click", () => {
 function renderExamples() {
   const box = $("#examples");
   if (!box) return;
-  const ex = ["取り込んだ資料の全体像を要約して"];
+  const ex = [{ q: "取り込んだ資料の全体像を要約して" }];
   const docs = state.docs.filter((d) => d.status === "ready" && inScope(d, currentScope()));
-  if (docs[0]) ex.push(`「${docs[0].title.slice(0, 24)}」の要点は？`);
+  if (docs[0]) ex.push({ q: `「${docs[0].title}」の要点は？`, shown: `「${clip(docs[0].title, 24)}」の要点は？` });
   const kws = docs.flatMap((d) => d.keywords || []).filter((k, i, a) => a.indexOf(k) === i);
-  if (kws[0]) ex.push(`${kws[0]}について教えて`);
-  if (kws[1] && kws[2]) ex.push(`${kws[1]}と${kws[2]}の関係は？`);
+  if (kws[0]) ex.push({ q: `${kws[0]}について教えて` });
+  if (kws[1] && kws[2]) ex.push({ q: `${kws[1]}と${kws[2]}の関係は？` });
   box.innerHTML = state.docs.length
-    ? ex.map((q) => `<span class="example">${esc(q)}</span>`).join("")
+    ? ex.map((e) => `<span class="example" data-q="${esc(e.q)}" data-full="${esc(e.q)}">${esc(e.shown || e.q)}</span>`).join("")
     : '<p>まず「文書」タブで文書を取り込んでください（サンプルも用意しています）。</p>';
   $$("#examples .example").forEach((el) => el.addEventListener("click", () => {
-    $("#q").value = el.textContent; send();
+    $("#q").value = el.dataset.q; send();
   }));
   const picks = $("#scope-picks");
   if (!picks) return;
   const scope = currentScope();
   const cur = JSON.stringify({ f: scopeFolders(scope), d: scope.doc_ids || [] });
   const opts = [{ label: "📚 すべての文書", scope: {} }]
-    .concat(state.folders.filter((f) => f.depth === 1).map((f) => ({ label: `📁 ${f.name}（${f.count}）`, scope: { folders: [f.path] } })))
+    .concat(state.folders.filter((f) => f.depth === 1).map((f) => ({ label: `📁 ${clip(f.name, 22)}（${f.count}）`, full: f.name, scope: { folders: [f.path] } })))
     .concat([...state.docs].sort((a, b) => b.updated_at - a.updated_at).slice(0, 3)
-      .map((d) => ({ label: `📄 ${d.title.slice(0, 22)}`, scope: { doc_ids: [d.id] } })));
+      .map((d) => ({ label: `📄 ${clip(d.title, 22)}`, full: d.title, scope: { doc_ids: [d.id] } })));
   picks.innerHTML = opts.map((o, i) => {
     const on = JSON.stringify({ f: scopeFolders(o.scope), d: o.scope.doc_ids || [] }) === cur;
-    return `<button class="pick ${on ? "on" : ""}" data-i="${i}">${esc(o.label)}</button>`;
+    return `<button class="pick ${on ? "on" : ""}" data-i="${i}"${o.full ? ` data-full="${esc(o.full)}"` : ""}>${esc(o.label)}</button>`;
   }).join("") + '<button class="pick" data-more="1">その他を選ぶ…</button>';
   $$("#scope-picks .pick").forEach((el) => el.addEventListener("click", () => {
     if (el.dataset.more) { openScopeModal(); return; }
@@ -577,7 +653,10 @@ function messageHtml(m, idx) {
   const meta = m.meta || {};
   const route = meta.route || {};
   const badges = [];
-  if (route.scope_label) badges.push(`<span class="badge scope" title="この回答で検索した文書（相談先）">相談先: ${esc(route.scope_label)}（${route.docs_in_scope ?? "-"} 文書）</span>`);
+  if (route.scope_label) {
+    const n = `（${route.docs_in_scope ?? "-"} 文書）`;
+    badges.push(`<span class="badge scope" data-full="相談先: ${esc(route.scope_full || route.scope_label)}${n}">相談先: ${esc(route.scope_label)}${n}</span>`);
+  }
   if (route.type) badges.push(`<span class="badge">${ROUTE_LABEL[route.type] || route.type}</span>`);
   if (route.strategy_label) {
     const cat = ragCatalog();
@@ -664,8 +743,7 @@ function sourceHtml(s, idx) {
   const w = s.why || {};
   const top = (w.signals || []).filter((x) => !x.sub).map((x) => x.name.replace(/（.*$/, "")).slice(0, 3).join("・");
   return `<div class="source ${s.used === false ? "unused" : ""}" data-idx="${idx}" data-ref="${esc(s.ref)}" tabindex="0">
-    <div><span class="ref">${esc(s.ref)}</span>${icon} ${esc(s.doc_title)} <span class="loc">${esc(s.locator || "")}</span>
-    ${s.sensitivity === "public" ? "" : '<span class="badge internal">秘</span>'}</div>
+    <div class="src-head"><span class="ref">${esc(s.ref)}</span>${s.sensitivity === "public" ? "" : '<span class="badge internal">秘</span> '}${icon} ${esc(s.doc_title)} <span class="loc">${esc(s.locator || "")}</span></div>
     <div class="snip">${esc(s.snippet || "")}</div>
     ${top ? `<div class="why-line">${w.fused_rank ? `総合 ${w.fused_rank} 位・` : ""}${esc(top)}${s.used === false ? "・引用なし" : ""}</div>` : ""}</div>`;
 }
@@ -1007,6 +1085,7 @@ async function openSource(s) {
 function showViewer(title, meta, doc) {
   $("#viewer").classList.remove("hidden");
   $("#viewer-title").textContent = title;
+  $("#viewer-title").dataset.full = title;
   $("#viewer-meta").innerHTML = meta;
   state.viewerDoc = doc;
   $("#viewer-download").classList.toggle("hidden", !doc);
@@ -1018,7 +1097,7 @@ async function openDoc(docId, opt = {}) {
   const r = await api(`/api/docs/${docId}/chunks`);
   if (r.error) { alert(r.error); return; }
   const d = r.doc;
-  const meta = `${sensBadge(d.sensitivity)} ${esc(d.filename)} ・ ${esc(d.folder || "（フォルダなし）")}`
+  const meta = `${sensBadge(d.sensitivity)} ${nm(d.filename, undefined, "vm-file")} ・ ${nm(d.folder || "（フォルダなし）", `📁 ${d.folder || "（フォルダなし）"}`, "vm-folder")}`
     + (d.pages ? ` ・ ${d.pages}${d.ext === ".pptx" ? "枚" : "ページ"}` : "");
   showViewer(d.title, meta, d);
   const body = $("#viewer-body");
@@ -1106,7 +1185,7 @@ function openEvidenceMap(idx) {
   $$("#emap-a .emap-cite").forEach((b) => b.addEventListener("click", () => setEvidenceView(b.dataset.ref, true)));
   const tabs = model.used.length ? model.used : model.sources.slice(0, 6);
   $("#emap-views").innerHTML = `<button class="seg" type="button" data-v="all">総合</button>`
-    + tabs.map((s) => `<button class="seg" type="button" data-v="${esc(s.ref)}"><i style="background:${s.color}"></i>${esc(s.ref)} ${esc(s.title.slice(0, 24))}</button>`).join("");
+    + tabs.map((s) => `<button class="seg" type="button" data-v="${esc(s.ref)}" data-full="${esc(s.title)}"><i style="background:${s.color}"></i>${esc(s.ref)} ${esc(clip(s.title, 24))}</button>`).join("");
   $$("#emap-views [data-v]").forEach((b) => b.addEventListener("click", () => setEvidenceView(b.dataset.v, false)));
   $("#emap-modal").classList.remove("hidden");
   const first = !emap.played.has(m.id);
@@ -1301,7 +1380,7 @@ function visibleDocs() {
 
 function renderDocTable() {
   const docs = visibleDocs();
-  $("#docs-heading").innerHTML = `文書 <span class="muted">${docs.length} 件${state.folderFilter ? ` ・ 📁 ${esc(state.folderFilter)}` : ""}</span>`;
+  $("#docs-heading").innerHTML = `<span class="nw">文書</span> <span class="muted nw">${docs.length} 件</span>${state.folderFilter ? ` ${nm(state.folderFilter, `・ 📁 ${state.folderFilter}`, "muted dh-folder")}` : ""}`;
   renderBulkBar();
   if (!docs.length) {
     $("#doc-table").innerHTML = '<p class="hint">文書がありません。上の枠にファイルやフォルダをドロップするか、サンプルを読み込んでください。</p>';
@@ -1310,7 +1389,7 @@ function renderDocTable() {
   const allOn = docs.every((d) => state.selected.has(d.id));
   $("#doc-table").innerHTML = `<table class="doc-table"><thead><tr>
       <th class="sel"><input type="checkbox" id="sel-all" ${allOn ? "checked" : ""} title="表示中をすべて選択"></th>
-      <th>タイトル</th><th>区分</th><th>状態</th><th class="hide-sm">インデックス・読み込んだ LLM</th><th class="hide-sm">更新</th><th></th>
+      <th>タイトル</th><th>区分</th><th>状態</th><th class="hide-sm wrap-th"><span class="nw">インデックス・</span><span class="nw">読み込んだ LLM</span></th><th class="hide-sm">更新</th><th></th>
     </tr></thead><tbody>${docs.map((d) => {
       const ext = d.ext.replace(".", "");
       let st = `<span class="badge ${d.status === "ready" ? "ok" : d.status === "error" ? "ng" : "busy"}">${STATUS_LABEL[d.status] || d.status}</span>`;
@@ -1319,13 +1398,13 @@ function renderDocTable() {
       if ((d.warnings || []).length) st += `<div class="doc-sub warn-link" data-edit="${d.id}" title="${esc(d.warnings.join("\n"))}">⚠ 警告 ${d.warnings.length} 件</div>`;
       return `<tr draggable="true" data-row="${d.id}" class="${state.selected.has(d.id) ? "selected" : ""}">
         <td class="sel"><input type="checkbox" data-sel="${d.id}" ${state.selected.has(d.id) ? "checked" : ""}></td>
-        <td><span class="drag-handle" title="フォルダへドラッグして移動">⋮⋮</span><span class="ext ${ext}">${esc(ext.toUpperCase())}</span><span class="doc-title" data-open="${d.id}">${esc(d.title)}</span>
-          <div class="doc-sub">📁 ${esc(d.folder || "（フォルダなし）")} ・ ${esc(d.filename)} ・ ${fmtSize(d.size)}${d.pages ? ` ・ ${d.pages}${ext === "pptx" ? "枚" : "p"}` : ""}
+        <td class="title-cell"><div class="dt-line"><span class="drag-handle" title="フォルダへドラッグして移動">⋮⋮</span><span class="ext ${ext}">${esc(ext.toUpperCase())}</span><span class="doc-title nm" data-open="${d.id}" data-full="${esc(d.title)}">${esc(d.title)}</span></div>
+          <div class="doc-sub">${nm(d.folder || "（フォルダなし）", `📁 ${d.folder || "（フォルダなし）"}`, "ds-part")} ・ ${nm(d.filename, undefined, "ds-part")} ・ ${fmtSize(d.size)}${d.pages ? ` ・ ${d.pages}${ext === "pptx" ? "枚" : "p"}` : ""}
           ${(d.tags || []).map((t) => `<span class="badge">${esc(t)}</span>`).join(" ")}</div></td>
         <td>${sensBadge(d.sensitivity)}</td>
         <td>${st}</td>
         <td class="hide-sm">${flagHtml(d)}${llmLine(d)}</td>
-        <td class="hide-sm doc-sub">${fmtDate(d.updated_at)}</td>
+        <td class="hide-sm doc-sub nw">${esc(fmtDate(d.updated_at)).replace(" ", "<br>")}</td>
         <td class="actions"><button class="btn small" data-ask="${d.id}">質問</button>
           <button class="btn small" data-edit="${d.id}">情報</button></td>
       </tr>`;
@@ -1487,7 +1566,7 @@ $("#dir-input").addEventListener("change", (ev) => {
 $("#load-samples").addEventListener("click", async () => {
   const r = await api("/api/samples", {});
   $("#upload-log").innerHTML = (r.docs || []).map((d) =>
-    `<div>${d.created ? "✅" : "ℹ"} ${esc(d.title)}${d.created ? "" : "（登録済み）"}</div>`).join("");
+    `<div class="dt-line">${d.created ? "✅" : "ℹ"} ${nm(d.title)}${d.created ? "" : "（登録済み）"}</div>`).join("");
   loadDocs(); pollStatus();
 });
 
@@ -1497,7 +1576,7 @@ async function docSearch() {
   $("#search-results").innerHTML = '<p class="hint">検索中…</p>';
   const r = await api("/api/search", { q, folder: state.folderFilter });
   $("#search-results").innerHTML = (r.results || []).map((g) => `<div class="search-hit">
-      <span class="doc-title" data-open="${g.doc_id}">${esc(g.title)}</span> ${sensBadge(g.sensitivity)}
+      <div class="dt-line"><span class="doc-title nm" data-open="${g.doc_id}" data-full="${esc(g.title)}">${esc(g.title)}</span> ${sensBadge(g.sensitivity)}</div>
       ${g.hits.map((h) => `<div class="hit" data-open="${g.doc_id}" data-chunk="${esc(h.chunk_id)}" data-page="${h.page || ""}">
         <b>${esc(h.locator)}</b> ${esc(h.snippet)}</div>`).join("")}</div>`).join("")
     + ((r.results || []).length ? "" : '<p class="hint">一致する文書はありません。</p>')
@@ -1728,16 +1807,18 @@ async function loadGraph() {
   const fsel = $("#g-folder");
   const fcur = fsel.value;
   fsel.innerHTML = '<option value="">すべてのフォルダ</option>' + state.folders.filter((f) => f.path)
-    .map((f) => `<option value="${esc(f.path)}">${"　".repeat(f.depth - 1)}📁 ${esc(f.name)}（${f.count}）</option>`).join("");
+    .map((f) => `<option value="${esc(f.path)}" title="${esc(f.path)}">${"　".repeat(f.depth - 1)}📁 ${esc(clip(f.name, 30))}（${f.count}）</option>`).join("");
   fsel.value = [...fsel.options].some((o) => o.value === fcur) ? fcur : "";
+  fsel.title = fsel.value ? `対象フォルダ: ${fsel.value}` : "対象フォルダ（配下を含む）";
   const sel = $("#g-doc");
   const cur = sel.value;
   const folder = fsel.value;
   sel.innerHTML = '<option value="">すべての文書</option>' + state.docs
     .filter((d) => d.flags && d.flags.graph)
     .filter((d) => !folder || d.folder === folder || d.folder.startsWith(folder + "/"))
-    .map((d) => `<option value="${d.id}">${esc(d.title.slice(0, 40))}</option>`).join("");
+    .map((d) => `<option value="${d.id}" title="${esc(d.title)}">${esc(clip(d.title, 40))}</option>`).join("");
   sel.value = [...sel.options].some((o) => o.value === cur) ? cur : "";
+  sel.title = sel.value ? `対象文書: ${sel.selectedOptions[0].title}` : "対象文書";
   const gv = graphView();
   gv.resize();
   $("#g-hint").textContent = "読み込み中…";
@@ -1790,13 +1871,13 @@ function renderLegend() {
   const emoji = emojiMode();
   let html = `<div class="muted">凡例（${COLOR_NAME[mode] || mode}・クリックで強調）</div>`
     + items.map((it) => `<div class="legend-row" data-key="${esc(it.key)}">
-      <span class="sw" style="background:${it.color}"></span>${emoji && mode === "type" ? `<span class="glyph">${esc(glyphOf(it.key))}</span>` : ""}${esc(it.label.slice(0, 30))}<span class="cnt">${it.count}</span></div>`).join("");
+      <span class="sw" style="background:${it.color}"></span>${emoji && mode === "type" ? `<span class="glyph">${esc(glyphOf(it.key))}</span>` : ""}${nm(it.label, clip(it.label, 30), "lg-name")}<span class="cnt">${it.count}</span></div>`).join("");
   if (emoji && mode !== "type") {
     const counts = new Map();
     for (const n of graphView().nodes) counts.set(n.type, (counts.get(n.type) || 0) + 1);
     html += `<div class="muted top-space">種別（丸の中の絵文字・クリックで強調）</div>`
       + [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([t, c]) => `<div class="legend-row" data-tkey="${esc(t)}">
-        <span class="glyph">${esc(glyphOf(t))}</span>${esc(String(t).slice(0, 30))}<span class="cnt">${c}</span></div>`).join("");
+        <span class="glyph">${esc(glyphOf(t))}</span>${nm(String(t), clip(t, 30), "lg-name")}<span class="cnt">${c}</span></div>`).join("");
   }
   $("#g-legend").innerHTML = html;
   $$("#g-legend [data-key]").forEach((el) => el.addEventListener("click", () => {
@@ -2126,7 +2207,7 @@ function renderTypes(st) {
   const box = $("#dt-stale");
   box.classList.toggle("hidden", !stale.count);
   if (stale.count) {
-    const names = stale.docs.slice(0, 3).map((d) => d.title).join("・");
+    const names = stale.docs.slice(0, 3).map((d) => clip(d.title, 30)).join("・");
     box.innerHTML = `<span>種別を足す・説明を変える前に LLM で読み込んだ文書が <b>${stale.count}</b> 件あります（${esc(names)}${stale.count > 3 ? " ほか" : ""}）。
       新しい種別で拾わせるには読み直します。</span><button class="btn small primary" id="dt-reread">同じ LLM で読み直す</button>`;
     $("#dt-reread").addEventListener("click", async () => {
