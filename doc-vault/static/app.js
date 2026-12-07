@@ -216,7 +216,8 @@ async function pollStatus() {
   };
   const busy = st.indexer.busy ?? ((st.indexer.current ? 1 : 0) + st.indexer.pending.length);
   const lw = st.indexer.later_waiting || {};
-  const busyTitle = busy ? `抽出待ち ${st.indexer.extract_waiting ?? 0} 件・順番待ち: 埋め込み ${lw.embed ?? 0} / `
+  const running = (st.indexer.running || []).filter((r) => r.stage !== "extract").length;
+  const busyTitle = busy ? `抽出待ち ${st.indexer.extract_waiting ?? 0} 件・同時に処理中 ${running} 件・順番待ち: 埋め込み ${lw.embed ?? 0} / `
     + `要約 ${lw.summary ?? 0} / グラフ抽出 ${lw.graph ?? 0}（抽出が済んだ文書は検索・相談に使えます）` : "";
   $("#conn-status").innerHTML = prof("local", "ローカル") + prof("cloud", "クラウド")
     + `<span title="${esc(busyTitle)}"><span class="dot ${busy ? "busy" : "ok"}"></span>`
@@ -2399,6 +2400,12 @@ function profileForm(name, p) {
         <div><label class="field-label">Timeout（秒）</label><input type="number" id="${key("timeout")}"></div>
       </div>
       <p class="hint">取り込みでは、タイムアウト・接続断・HTTP 5xx のときに待ち時間を延ばして同じチャンクを最大 3 回やり直します。</p>
+      <div class="two">
+        <div><label class="field-label">取り込みで同時に送る数</label><input type="number" id="${key("ingest_parallel")}" min="1" max="8"></div>
+      </div>
+      <p class="hint">要約・グラフ抽出でこの LLM に同時に送る呼び出しの数（1〜8）。1 でも複数の文書のチャンクを交互に送るので、
+        長い文書の後ろで短い文書が待たされません。vLLM や、OLLAMA_NUM_PARALLEL を設定した Ollama など同時に処理できるサーバなら
+        2〜4 にすると全体が速くなります（順番待ちでタイムアウトが増えたら下げてください）。</p>
       <label class="check"><input type="checkbox" id="${key("use_proxy")}"> プロキシを使う（OFF なら環境変数のプロキシも無視して直結）</label>
       <label class="field-label">Proxy URL（空なら環境変数 HTTPS_PROXY）</label><input type="text" id="${key("proxy_url")}">
     </details>
@@ -2411,7 +2418,7 @@ function profileForm(name, p) {
 const RAG_BOOLS = ["graph", "doc_summary", "router", "corrective", "rerank", "decision", "decision_choice"];
 const RAG_NUMS = ["top_k", "chunk_size", "max_graph_chunks", "decision_beam", "decision_budget"];
 const PROFILE_FIELDS = ["provider", "base_url", "model", "ingest_model", "api_version", "effort", "embed_model",
-  "embed_provider", "embed_base_url", "max_tokens", "context_window", "timeout", "proxy_url"];
+  "embed_provider", "embed_base_url", "max_tokens", "context_window", "timeout", "ingest_parallel", "proxy_url"];
 const WHISPER_FIELDS = ["provider", "location", "url", "model", "api_version", "timeout", "proxy_url"];
 
 function syncProviderUi(name) {

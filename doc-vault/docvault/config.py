@@ -44,6 +44,9 @@ DEFAULT_PROFILE: dict = {
     "max_tokens": 4096,
     "context_window": 32768,
     "timeout": 180.0,
+    # 取り込み（要約・グラフ抽出）で LLM に同時に送る数。1 でも複数の文書のチャンクを交互に送る。
+    # 同時に処理できるサーバ（vLLM・OLLAMA_NUM_PARALLEL を設定した Ollama・クラウド）なら増やすと速くなる
+    "ingest_parallel": 1,
     "use_proxy": False,        # False なら環境変数のプロキシも無視して直結
     "proxy_url": "",
 }
@@ -52,7 +55,7 @@ DEFAULT_CONFIG: dict = {
     "profiles": {
         "local": {**DEFAULT_PROFILE, "base_url": "http://127.0.0.1:11434/v1"},
         "cloud": {**DEFAULT_PROFILE, "provider": "anthropic", "model": "claude-opus-5-5",
-                  "use_proxy": True},
+                  "use_proxy": True, "ingest_parallel": 4},
     },
     # DecisionRAG の判定 API（テキストを生成せず確率で答える判定モデル）。接続先ごとに設定を持ち、
     # provider で使う先を選ぶ。endpoint・model が空なら既定値（decision_api.PROVIDERS）を使う。
@@ -213,7 +216,8 @@ def save_config(update: dict) -> dict:
                 dst["use_proxy"] = bool(src["use_proxy"])
             for key, lo, hi, cast in (("max_tokens", 256, 128000, int),
                                       ("context_window", 2048, 2_000_000, int),
-                                      ("timeout", 5, 3600, float)):
+                                      ("timeout", 5, 3600, float),
+                                      ("ingest_parallel", 1, 8, int)):
                 if key in src:
                     val = _clamp(src[key], lo, hi, cast)
                     if val is not None:

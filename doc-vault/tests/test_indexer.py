@@ -4,7 +4,7 @@
 ローカル LLM のグラフ抽出が続く間、後ろの文書は抽出すらされず「待機中」のままで、相談の検索対象にも
 入らなかった（接続テストは通るのに RAG につながっていないように見える）。
 
-ここでは模擬 LLM のグラフ抽出を止めておき、その間に全文書の抽出・要約が済むことを確かめる。
+ここでは模擬 LLM のグラフ抽出を止めておき、その間に全文書の抽出が済んで検索できることを確かめる。
 """
 from __future__ import annotations
 
@@ -98,13 +98,13 @@ class TestIngestOrder(unittest.TestCase):
             d = db.get_doc(i)
             self.assertEqual(d["status"], "ready")
             self.assertGreater(d["chars"], 0)
-        # 後処理は文書をまたいで 要約 → グラフ の順。グラフ抽出が止まる前に 3 件とも要約が済んでいる
+        # グラフ抽出の応答が止まっていても、抽出済みの 3 件は検索できる（後段の順番と同時処理は
+        # test_ingest_parallel で確かめる）
         deadline = time.time() + 20
         while time.time() < deadline and "graph_extract" not in TASKS:
             time.sleep(0.05)
-        first_graph = TASKS.index("graph_extract")
-        self.assertEqual(TASKS[:first_graph].count("doc_summary"), 3, TASKS)
-        self.assertTrue(all(db.get_doc(i)["summary"] for i in ids))
+        self.assertIn("graph_extract", TASKS)
+        self.assertEqual(self.searchable(), set(ids))
         self.assertTrue(INDEXER.status()["busy"] >= 1)          # まだ取り込み中（グラフ待ち）
         GRAPH_GATE.set()
         self.assertTrue(INDEXER.wait_idle(60))

@@ -7,11 +7,18 @@
   4. graph    … エンティティ・関係・キーワード抽出（GraphRAG / LightRAG 系。チャンクごとに LLM を呼ぶ。
                  高速モード・LLM なしの語の共起グラフも選べる）
 
-2本のワーカー:
-  - 抽出ワーカー: 届いた文書を順に抽出する。LLM を待たないので、取り込んだ文書はすぐ検索・相談に使える
-  - 後処理ワーカー: LLM を使う段階を、文書をまたいで「全文書の埋め込み → 全文書の要約 → 全文書の
-    グラフ抽出」の順に進める（検索に効くもの・軽いものから）
+ワーカー:
+  - 抽出ワーカー（1本）: 届いた文書を順に抽出する。LLM を待たないので、取り込んだ文書はすぐ検索・相談に使える
+  - 埋め込みワーカー（1本）: 埋め込みだけを進める。要約・グラフ抽出の後ろで待たないので、長い文書のグラフ抽出中に
+    入れた文書も、すぐ意味検索に出る
+  - LLM ワーカー（既定 4 本）: 要約・グラフ抽出を、複数の文書で同時に進める。段階の順（要約 → グラフ）、同じ段階なら
+    短い文書から始める。1つの文書を同時に2本のワーカーで扱うことはない
 後段が失敗しても文書は「検索可能」のまま残し、警告として表示する。
+
+LLM に同時に送る数は、設定のプロファイルごとの「取り込みで同時に送る数」（既定: ローカル 1・クラウド 4）で
+限る（FairSlots）。空きを待つ呼び出しは来た順に並ぶので、1 のときも複数の文書のチャンクが交互に LLM へ送られ、
+長い文書のグラフ抽出が終わるまで短い文書が待たされることはない（以前は後処理ワーカーが1本で、先に始めた文書の
+グラフ抽出が全チャンク終わるまで、後の文書の要約・グラフ抽出は始まらなかった）。
 
 要約・グラフ・埋め込みは「読み込み結果」（readings.py）として、作った LLM ごとに残す。
 
@@ -30,7 +37,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import hashlib
-import heapq
 import itertools
 import json
 import sys
@@ -38,6 +44,7 @@ import threading
 import time
 import traceback
 from collections import Counter, deque
+from typing import NamedTuple
 
 from . import db, entitydict, graph, readings, terms
 from .config import chat_ready, embed_profile_for, embed_space, ingest_profile_for, load_config
@@ -47,7 +54,7 @@ from .retrieval import INDEX, index_text
 from .textutil import as_str_list, build_chunks, pack_vec
 
 ALL_STAGES = ("extract", "embed", "graph", "summary")
-LATER_STAGES = ("embed", "summary", "graph")        # 後処理ワーカーで進める順
+LATER_STAGES = ("embed", "summary", "graph")        # 後段（抽出の後）の段階。この順に優先する
 STAGE_LABEL = {"extract": "テキスト抽出", "embed": "埋め込み", "summary": "文書要約", "graph": "グラフ抽出"}
 
 RETRY_WAITS = (5.0, 20.0, 60.0)   # 待てば通るエラーのやり直しまでの待ち（秒）。回数 = 要素数
@@ -55,6 +62,9 @@ PAUSE_AFTER = 3                   # 接続エラーでこの数のチャンク�
 AUTO_RESUME_SEC = 300.0           # 一時停止から自動で再開するまで（秒）
 MAX_AUTO_RESUME = 3               # 自動で再開する回数の上限（以後は「続きから再開」ボタン）
 CHAT_WAIT_MAX = 240.0             # 相談の回答中は、次のチャンクを送るのを最大この秒数待つ
+PARALLEL_MAX = 8                  # 「取り込みで同時に送る数」の上限
+POOL_MIN = 4                      # 要約・グラフ抽出を同時に進める文書の数（同時に送る数が 1 でも、この数を交互に進める）
+LANE_STAGES = {"embed": ("embed",), "llm": ("summary", "graph")}
 
 SUMMARY_SYSTEM = "あなたは社内文書の要約者です。本文に書かれていることだけを使い、日本語で簡潔にまとめます。"
 SUMMARY_PROMPT = """[TASK:doc_summary]
@@ -111,25 +121,160 @@ class Stopped(Exception):
     """文書が削除された・抽出し直しになったので、この段階をやめる。"""
 
 
+class FairSlots:
+    """LLM に同時に送る数の枠（プロファイルごと）。
+
+    空きを待つ呼び出しは来た順に並び、枠が空いたら先頭の呼び出しへそのまま渡す（返した側がすぐ取り直して
+    割り込むことはない）。そのため、同時に送る数が 1 でも、複数の文書のチャンクが交互に LLM へ送られる。
+    priority の小さい呼び出し（文書要約）は、待っているグラフ抽出のチャンクより先に渡す。
+    """
+
+    def __init__(self, limit: int = 1):
+        self.limit = max(1, int(limit))
+        self.used = 0
+        self.waiters: list[tuple[int, int, threading.Event]] = []    # (priority, 通し番号, 合図)
+        self._seq = itertools.count()
+        self._lock = threading.Lock()
+
+    def _hand_over(self) -> None:            # self._lock を持った状態で呼ぶ
+        nxt = min(self.waiters, key=lambda w: w[:2])
+        self.waiters.remove(nxt)
+        nxt[2].set()
+
+    def resize(self, limit: int) -> None:
+        with self._lock:
+            self.limit = max(1, int(limit))
+            while self.waiters and self.used < self.limit:
+                self.used += 1
+                self._hand_over()
+
+    def acquire(self, check=None, on_wait=None, priority: int = 0) -> float:
+        """枠を取り、待った秒数を返す。待つ間に check() が例外を出したら、枠を取らずにその例外を出す。"""
+        with self._lock:
+            if self.used < self.limit and not self.waiters:
+                self.used += 1
+                return 0.0
+            me = (priority, next(self._seq), threading.Event())
+            self.waiters.append(me)
+        started = time.time()
+        try:
+            if on_wait:
+                on_wait()
+            while not me[2].wait(0.5):
+                if check:
+                    check()
+        except BaseException:
+            with self._lock:
+                handed = me not in self.waiters
+                if not handed:
+                    self.waiters.remove(me)
+            if handed:                       # 例外と同時に渡された枠は返す
+                self.release()
+            raise
+        return time.time() - started
+
+    def release(self) -> None:
+        with self._lock:
+            if self.waiters and self.used <= self.limit:
+                self._hand_over()                    # 枠を数え直さずに、待っている先頭へ渡す
+            else:
+                self.used = max(0, self.used - 1)
+
+    def status(self) -> dict:
+        with self._lock:
+            return {"limit": self.limit, "busy": self.used, "waiting": len(self.waiters)}
+
+
+_SLOTS: dict[str, FairSlots] = {}
+_SLOTS_LOCK = threading.Lock()
+
+
+def ingest_parallel(cfg: dict, prof: str) -> int:
+    """プロファイルの「取り込みで同時に送る数」（1〜PARALLEL_MAX）。"""
+    try:
+        n = int(cfg["profiles"][prof].get("ingest_parallel") or 1)
+    except (KeyError, TypeError, ValueError):
+        n = 1
+    return max(1, min(PARALLEL_MAX, n))
+
+
+def pool_size(cfg: dict) -> int:
+    """要約・グラフ抽出を同時に進める文書の数。同時に送る数を増やしたら、その数まで広げる。"""
+    return min(PARALLEL_MAX, max([POOL_MIN] + [ingest_parallel(cfg, p) for p in ("local", "cloud")]))
+
+
+def llm_slots(cfg: dict, prof: str) -> FairSlots:
+    n = ingest_parallel(cfg, prof)
+    with _SLOTS_LOCK:
+        slots = _SLOTS.get(prof)
+        if slots is None:
+            slots = _SLOTS[prof] = FairSlots(n)
+    slots.resize(n)
+    return slots
+
+
+def slots_status() -> dict:
+    with _SLOTS_LOCK:
+        items = list(_SLOTS.items())
+    return {name: s.status() for name, s in items}
+
+
+class Job(NamedTuple):
+    """後段の仕事。並び順 = 段階の順 → 文書の長さ（短い文書から）→ 受け付けた順。"""
+    order: int
+    size: int
+    seq: int
+    doc_id: str
+    stage: str
+    gen: int
+    opts: dict
+
+
+def _doc_size(doc_id: str) -> int:
+    d = db.get_doc(doc_id)
+    return int(d["chars"] or 0) if d else 0
+
+
 class Patient:
     """取り込み用の LLM の包み: 待てば通るエラーは、間隔と待ち時間を延ばしながらやり直す。"""
 
-    def __init__(self, llm: LLM, base_timeout: float, *, waiting=None, check=None):
+    def __init__(self, llm: LLM, base_timeout: float, *, waiting=None, check=None,
+                 slots: FairSlots | None = None, queued=None, priority: int = 0):
         self.llm = llm
         self.base_timeout = base_timeout
         self.waiting = waiting or (lambda e, sec, n: None)
         self.check = check or (lambda: None)
+        self.slots = slots                      # LLM に同時に送る数の枠（None なら限らない）
+        self.queued = queued or (lambda on: None)
+        self.priority = priority                # 枠を待つときの順（小さいほど先）
         self.retries = 0
         self.attempts = 1
+        self.wait_seconds = 0.0                 # 直前の呼び出しで、枠が空くのを待った秒数
+        self.total_wait = 0.0                   # これまでに枠が空くのを待った秒数（所要時間から除く）
+
+    def _acquire(self) -> None:
+        if not self.slots:
+            return
+        waited = self.slots.acquire(self.check, on_wait=lambda: self.queued(True), priority=self.priority)
+        if waited:
+            self.queued(False)
+            self.wait_seconds += waited
+            self.total_wait += waited
 
     def _run(self, fn, *, scale_timeout: bool):
         self.attempts = 0
+        self.wait_seconds = 0.0
         for i in range(len(RETRY_WAITS) + 1):
             self.attempts += 1
+            self._acquire()                     # タイムアウトは枠を取ってから数える
             try:
-                if scale_timeout:
-                    return fn(self.base_timeout * (i + 1))
-                return fn()
+                try:
+                    if scale_timeout:
+                        return fn(self.base_timeout * (i + 1))
+                    return fn()
+                finally:
+                    if self.slots:
+                        self.slots.release()        # やり直しを待つ間は枠を空ける
             except LLMError as e:
                 if e.kind != "transient" or i >= len(RETRY_WAITS):
                     raise
@@ -161,16 +306,19 @@ class Patient:
 
 
 class Indexer:
-    """抽出ワーカーと後処理ワーカー。enqueue した段階を、文書ごとに終わるまで追跡する。"""
+    """抽出・埋め込み・LLM（要約とグラフ抽出）のワーカー。enqueue した段階を、文書ごとに終わるまで追跡する。"""
 
     def __init__(self):
         self._cv = threading.Condition()
         self.fast: deque[str] = deque()            # 抽出待ちの文書
-        self.slow: list[tuple] = []                # (段階の順, 通し番号, 文書, 段階, 世代, 指定) のヒープ
+        self.slow: list[Job] = []                  # 後段の仕事（埋め込み・要約・グラフ抽出）
         self.todo: dict[str, set[str]] = {}        # 文書 → 残っている後段
         self.gen: dict[str, int] = {}              # 抽出し直すたびに増える（古い後段の結果を捨てる）
         self.later_opts: dict[str, dict] = {}      # 抽出の後に続ける後段の指定
-        self.current: dict[str, dict | None] = {"fast": None, "slow": None}
+        self.current: dict[str, dict | None] = {"fast": None}   # ワーカー → 処理中の仕事
+        self.busy_docs: set[str] = set()           # 後段を処理中の文書（1文書を2本で同時に扱わない）
+        self.llm_active = 0                        # 要約・グラフ抽出を処理中の文書の数
+        self.pool_size = POOL_MIN                  # 要約・グラフ抽出を同時に進める文書の数
         self._seq = itertools.count()
         self._threads: dict[str, threading.Thread] = {}
         self.idle = threading.Event()
@@ -199,10 +347,20 @@ class Indexer:
 
     # ------------------------------------------------------------ 受付・状態
     def start(self) -> None:
-        for name, target in (("fast", self._fast_worker), ("slow", self._slow_worker)):
+        try:
+            size = pool_size(load_config())
+        except Exception:  # noqa: BLE001 - 設定が読めなくても取り込みは止めない
+            size = POOL_MIN
+        with self._cv:
+            if size != self.pool_size:
+                self.pool_size = size
+                self._cv.notify_all()
+        workers = [("fast", self._fast_worker, ()), ("embed", self._later_worker, ("embed", "embed"))]
+        workers += [(f"llm-{i + 1}", self._later_worker, (f"llm-{i + 1}", "llm")) for i in range(size)]
+        for name, target, args in workers:
             t = self._threads.get(name)
             if not (t and t.is_alive()):
-                t = threading.Thread(target=target, name=f"docvault-indexer-{name}", daemon=True)
+                t = threading.Thread(target=target, args=args, name=f"docvault-indexer-{name}", daemon=True)
                 self._threads[name] = t
                 t.start()
 
@@ -210,6 +368,7 @@ class Indexer:
         """段階を予約する。opts: {profile, model, graph_mode, policy（restart / resume / retry_failed）}。"""
         opts = dict(opts or {})
         later = {s for s in LATER_STAGES if s in stages}
+        size = 0 if "extract" in stages else _doc_size(doc_id)
         with self._cv:
             self.idle.clear()
             if "extract" in stages:
@@ -220,7 +379,7 @@ class Indexer:
                     self.fast.append(doc_id)
             else:
                 self.todo[doc_id] = self.todo.get(doc_id, set()) | later
-                self._push_slow(doc_id, later, opts)
+                self._push_slow(doc_id, later, opts, size)
             self._cv.notify_all()
         if "extract" in stages:
             db.update_doc(doc_id, status="queued", stage="待機中（テキスト抽出）", progress=0.0)
@@ -228,11 +387,37 @@ class Indexer:
             db.update_doc(doc_id, stage=_waiting_label(self.todo.get(doc_id, later)), progress=0.0)
         self.start()
 
-    def _push_slow(self, doc_id: str, stages, opts: dict | None = None) -> None:
+    def _push_slow(self, doc_id: str, stages, opts: dict | None = None, size: int = 0) -> None:
         gen = self.gen.get(doc_id, 0)
         for s in stages:
-            heapq.heappush(self.slow, (LATER_STAGES.index(s), next(self._seq), doc_id, s, gen,
-                                       dict(opts or {})))
+            self.slow.append(Job(LATER_STAGES.index(s), size, next(self._seq), doc_id, s, gen,
+                                 dict(opts or {})))
+
+    def _pick(self, lane: str) -> Job | None:
+        """lane（embed / llm）で次に進める仕事を取り出す。self._cv を持った状態で呼ぶ。
+
+        処理中の文書の仕事は飛ばす（1文書の段階は1つずつ）。埋め込みが残っている文書の要約・グラフ抽出は、
+        埋め込みの後にする（先にグラフ抽出を始めると、その文書の埋め込みがグラフ抽出の終わりまで待たされる）。
+        抽出し直し・重複で古くなった仕事はここで捨てる。
+        """
+        best = None
+        dropped = False
+        for j in list(self.slow):
+            if self.gen.get(j.doc_id, 0) != j.gen or j.stage not in self.todo.get(j.doc_id, set()):
+                self.slow.remove(j)
+                dropped = True
+        embed_first = {j.doc_id for j in self.slow if j.stage == "embed"} if lane == "llm" else set()
+        for j in self.slow:
+            if j.stage in LANE_STAGES[lane] and j.doc_id not in self.busy_docs \
+                    and j.doc_id not in embed_first and (best is None or j < best):
+                best = j
+        if best is not None and lane == "llm" and self.llm_active >= self.pool_size:
+            best = None
+        if best is not None:
+            self.slow.remove(best)
+        elif dropped:
+            self._check_idle()
+        return best
 
     def status(self) -> dict:
         with self._cv:
@@ -241,9 +426,10 @@ class Indexer:
                 | {c["doc_id"] for c in running}
             pending = [d for d in busy if d not in {c["doc_id"] for c in running}]
             return {"current": running[0] if running else None, "running": running,
-                    "pending": pending, "busy": len(busy),
+                    "pending": pending, "busy": len(busy), "pool": self.pool_size,
                     "extract_waiting": len(self.fast), "chat_active": self.chat_active,
-                    "later_waiting": {s: sum(1 for j in self.slow if j[3] == s) for s in LATER_STAGES}}
+                    "later_waiting": {s: sum(1 for j in self.slow if j.stage == s) for s in LATER_STAGES},
+                    "llm_slots": slots_status()}
 
     def wait_idle(self, timeout: float = 60.0) -> bool:
         return self.idle.wait(timeout)
@@ -279,27 +465,32 @@ class Indexer:
                 if db.get_doc(doc_id):
                     db.update_doc(doc_id, status="error", error=f"内部エラー: {e}", stage="")
             finally:
+                size = _doc_size(doc_id) if ok else 0
                 with self._cv:
                     self.current["fast"] = None
                     if self.gen.get(doc_id, 0) == gen:          # 抽出中に再登録されていなければ
                         rest = self.todo.get(doc_id, set()) if ok else set()
                         if rest:
-                            self._push_slow(doc_id, rest, self.later_opts.get(doc_id))
+                            self._push_slow(doc_id, rest, self.later_opts.get(doc_id), size)
                         else:
                             self.todo.pop(doc_id, None)
                     self._cv.notify_all()
                     self._check_idle()
 
-    def _slow_worker(self) -> None:
+    def _later_worker(self, name: str, lane: str) -> None:
+        with self._cv:
+            self.current.setdefault(name, None)
         while True:
             with self._cv:
-                while not self.slow:
+                job = self._pick(lane)
+                while job is None:
                     self._cv.wait()
-                _, _, doc_id, stage, gen, opts = heapq.heappop(self.slow)
-                if self.gen.get(doc_id, 0) != gen or stage not in self.todo.get(doc_id, set()):
-                    self._check_idle()                          # 抽出し直し・重複の古い仕事
-                    continue
-                self.current["slow"] = {"doc_id": doc_id, "stage": stage, "started": time.time()}
+                    job = self._pick(lane)
+                doc_id, stage, gen, opts = job.doc_id, job.stage, job.gen, job.opts
+                self.busy_docs.add(doc_id)
+                if lane == "llm":
+                    self.llm_active += 1
+                self.current[name] = {"doc_id": doc_id, "stage": stage, "started": time.time()}
             try:
                 self.run_stage(doc_id, stage, gen, opts)
             except Stopped:
@@ -312,7 +503,7 @@ class Indexer:
                 with self._cv:
                     rest = None
                     if self.gen.get(doc_id, 0) == gen and doc_id in self.todo:
-                        if not any(j[2] == doc_id and j[3] == stage and j[4] == gen for j in self.slow):
+                        if not any(j.doc_id == doc_id and j.stage == stage and j.gen == gen for j in self.slow):
                             self.todo[doc_id].discard(stage)
                         rest = set(self.todo[doc_id])
                     # 表示（残りの段階）を書いてから「終わった」ことにする（終わった後に古い表示を残さない）
@@ -321,7 +512,10 @@ class Indexer:
                         db.bump_revision()
                     if rest is not None and not rest:
                         self.todo.pop(doc_id, None)
-                    self.current["slow"] = None
+                    self.busy_docs.discard(doc_id)
+                    if lane == "llm":
+                        self.llm_active -= 1
+                    self.current[name] = None
                     self._cv.notify_all()
                     self._check_idle()
 
@@ -432,12 +626,19 @@ class Indexer:
         return ingest_profile_for(cfg, sens)
 
     @staticmethod
-    def _patient(llm: LLM, cfg: dict, prof: str, progress, check, label) -> Patient:
+    def _patient(llm: LLM, cfg: dict, prof: str, progress, check, label, *, slots: bool = True,
+                 priority: int = 1) -> Patient:
+        """slots: LLM に同時に送る数の枠を使う（要約・グラフ抽出）。埋め込みは別のモデルなので使わない。
+        priority: 枠を待つときの順。文書要約（呼び出しが少なく、検索に効く）は 0 でグラフ抽出より先に通す。"""
         base = float(cfg["profiles"][prof].get("timeout") or 180)
 
         def waiting(e, sec, n):
             progress(None, f"{label()}（LLM の応答でエラー。{sec:.0f} 秒後にやり直し {n}/{len(RETRY_WAITS)}）")
-        return Patient(llm, base, waiting=waiting, check=check)
+
+        def queued(on):
+            progress(None, f"{label()}（ほかの文書と交互に処理中）" if on else label())
+        return Patient(llm, base, waiting=waiting, check=check, queued=queued, priority=priority,
+                       slots=llm_slots(cfg, prof) if slots else None)
 
     def _summary(self, doc, chunks, cfg, sens, progress, check, opts) -> None:
         doc_id = doc["id"]
@@ -452,9 +653,12 @@ class Indexer:
             return                                       # 再起動後: この LLM の要約は作成済み
         progress(0.0, "文書要約")
 
+        cur = {"label": "文書要約"}
+
         def prog(f, s):
+            cur["label"] = s
             progress(None if f is None else (f - 0.82) / 0.18, s)
-        patient = self._patient(LLM(cfg2), cfg2, prof, prog, check, lambda: "文書要約")
+        patient = self._patient(LLM(cfg2), cfg2, prof, progress, check, lambda: cur["label"], priority=0)
         started = time.time()
         try:
             summary, keywords = summarize_doc(patient, prof, sens, doc["title"], chunks, prog)
@@ -466,7 +670,8 @@ class Indexer:
         check()
         readings.record_done(doc_id, "summary", ident,
                              {"summary": summary, "keywords": keywords, "opts": _opts_record(opts)},
-                             seconds=time.time() - started, activate=opts.get("activate", True))
+                             seconds=time.time() - started - patient.total_wait,
+                             activate=opts.get("activate", True))
         self._set_stage_warnings(doc_id, "summary", [])
 
     def _embed(self, doc, chunks, cfg, sens, progress, check, opts) -> None:
@@ -482,7 +687,7 @@ class Indexer:
             return
         db.write("DELETE FROM vectors WHERE doc_id=? AND space=?", (doc_id, space))
         INDEX.drop_vectors(doc_id, space)
-        patient = self._patient(LLM(cfg), cfg, prof, progress, check, lambda: "埋め込み")
+        patient = self._patient(LLM(cfg), cfg, prof, progress, check, lambda: "埋め込み", slots=False)
         started = time.time()
         try:
             texts = [index_text(doc["title"], c) for c in chunks]
@@ -565,7 +770,7 @@ class Indexer:
             try:
                 data, info = patient.extract_chunk(prof, sens, doc["title"], ch, mode=mode, on_progress=note)
             except LLMError as e:
-                secs = time.time() - t_chunk
+                secs = time.time() - t_chunk - patient.wait_seconds
                 if e.kind == "config":
                     stopped_reason = f"設定を確認してください: {e}"
                     readings.save_chunk(rid, doc_id, ch["id"], "error", reason=str(e),
@@ -587,7 +792,7 @@ class Indexer:
                 _log(f"グラフ抽出 {ch['id']}: 失敗（次のチャンクへ）: {e}")
                 continue
             consecutive = 0
-            secs = time.time() - t_chunk
+            secs = time.time() - t_chunk - patient.wait_seconds
             if data is None:
                 readings.save_chunk(rid, doc_id, ch["id"], "failed", finish=info["finish"],
                                     reason=info["reason"], attempts=patient.attempts, seconds=secs)
@@ -599,10 +804,11 @@ class Indexer:
             if j % 5 == 4:
                 db.bump_revision()                       # 途中までの関係もグラフ・検索に出す
         self._finish_graph(doc_id, rid, targets, chunks, mode, started, opts,
-                           retries=patient.retries if patient else 0, stopped_reason=stopped_reason)
+                           retries=patient.retries if patient else 0, stopped_reason=stopped_reason,
+                           waited=patient.total_wait if patient else 0.0)
 
     def _finish_graph(self, doc_id, rid, targets, chunks, mode, started, opts, *, retries: int,
-                      stopped_reason: str) -> None:
+                      stopped_reason: str, waited: float = 0.0) -> None:
         counts = readings.chunk_counts(rid)
         n = len(targets)
         done, failed, err = counts.get("done", 0), counts.get("failed", 0), counts.get("error", 0)
@@ -633,7 +839,8 @@ class Indexer:
         prev = readings.get(rid) or {}
         readings.finish(rid, status, data={"chunks_total": n, "done": done, "failed": failed + err,
                                            "mode": mode, "retries": retries, "opts": _opts_record(opts)},
-                        warnings=warnings, seconds=time.time() - started + float(prev.get("seconds") or 0),
+                        warnings=warnings,
+                        seconds=time.time() - started - waited + float(prev.get("seconds") or 0),
                         activate=opts.get("activate", True))
         _log(f"グラフ抽出を終了: {doc_id}（{done}/{n} チャンク・失敗 {failed + err}）")
         self._set_stage_warnings(doc_id, "graph", warnings)
