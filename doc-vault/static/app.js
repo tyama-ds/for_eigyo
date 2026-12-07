@@ -208,6 +208,7 @@ async function pollStatus() {
   const st = await api("/api/status");
   if (st.error) return;
   state.status = st;
+  if (st.version) $("#brand-ver").textContent = `v${st.version}`;
   const prof = (n, label) => {
     const p = st.profiles[n];
     const cls = p.chat ? "ok" : "ng";

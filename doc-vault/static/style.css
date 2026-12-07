@@ -28,6 +28,9 @@ pre { background: var(--bg2); padding: 10px; border-radius: 8px; overflow: auto;
 .brand-mark { color: var(--accent); font-size: 18px; }
 .brand-name { font-weight: 700; font-size: 17px; }
 .brand-sub { color: var(--muted); font-size: 12px; }
+.brand-ver { align-self: center; font: 600 11px/1 ui-monospace, Consolas, monospace; color: var(--muted);
+  padding: 3px 7px; border: 1px solid var(--border); border-radius: 999px; }
+.brand-ver:empty { display: none; }
 .tabs { display: flex; gap: 4px; }
 .tab { background: none; border: 1px solid transparent; color: var(--muted); padding: 6px 16px;
   border-radius: 8px; cursor: pointer; font-size: 14px; }

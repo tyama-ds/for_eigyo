@@ -1,2 +1,2 @@
 """Doc Vault — 文書管理 + RAG 相談アプリ。"""
-__version__ = "0.2.0"
+__version__ = "0.10.0"  # 付け方は README の「バージョン」（App Portal と同じ）

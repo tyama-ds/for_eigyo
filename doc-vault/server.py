@@ -873,7 +873,7 @@ def main() -> None:
     except OSError as e:
         sys.exit(explain_busy_port(url, args.port, e, open_browser=args.open))
     threading.Thread(target=startup, daemon=True).start()     # 待ち受けられてから取り込みを再開する
-    print(f"Doc Vault {__version__}: {url}  (Ctrl+C で終了)")
+    print(f"Doc Vault v{__version__}: {url}  (Ctrl+C で終了)")
     print(f"  データ: {db.DATA_DIR}")
     if TOKEN:
         print(f"  アクセストークン: {TOKEN}   （{url}/?token={TOKEN} で開けます）")
