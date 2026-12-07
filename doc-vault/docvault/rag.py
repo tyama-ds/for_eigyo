@@ -2,7 +2,8 @@
 
     質問 ─▶ ルーター ─▶ 戦略別の検索 ─▶ 根拠の十分性チェック ─▶（再検索）─▶ 再順位付け ─▶ 回答生成
             │            fact     : DecisionRAG（階層を判定モデルでたどる）+ Hybrid（BM25 + 埋め込み、RRF）
-            │            relation : グラフ PPR（HippoRAG 2）+ Hybrid
+            │            relation : グラフ PPR（HippoRAG 2）+ Hybrid（LazyGraphRAG を選んだときは
+            │                       テーマの順に段落の関連を LLM で確かめる LazyGraphRAG + Hybrid）
             │            summary  : 文書要約（RAPTOR）+ コミュニティ要約（LazyGraphRAG）+ Hybrid
             │            compare  : DecisionRAG + 対象ごとのマルチクエリ（RAG-Fusion）
             │            chat     : 検索しない（Adaptive-RAG / D2-RAG の「検索要否」判定）
@@ -18,7 +19,7 @@ import re
 import time
 from typing import Iterator
 
-from . import db, decision, decision_api, folders, graph, ragopts, terms
+from . import db, decision, decision_api, folders, graph, lazygraph, ragopts, terms
 from .config import embed_space, load_config
 from .llm import LLM, LLMError, strip_think
 from .retrieval import INDEX, load_chunks
@@ -346,7 +347,7 @@ def retrieve(ctx: Ctx, plan: dict, allowed: set[str], doc_sens: dict[str, str]) 
                                   "hits": len(dec_rank)})
     dec_note = "経路スコア（たどった各段の判定確率の幾何平均）" + ("・選択式で並べ替え済み" if dec_rank and
                                                                  ev["decision"] and ev["decision"]["choice"] else "")
-    only_decision = not (opts["methods"] & {"bm25", "vector", "graph", "summary", "community", "multi"})
+    only_decision = not (opts["methods"] & {"bm25", "vector", "graph", "lazy", "summary", "community", "multi"})
     if only_decision:
         if dec_rank:
             # 論文どおり第1段の検索器を使わない
@@ -360,6 +361,7 @@ def retrieve(ctx: Ctx, plan: dict, allowed: set[str], doc_sens: dict[str, str]) 
         fusion.add("DecisionRAG", res["hits"], 1.5, note=dec_note)
 
     use_bm25, use_vec = "bm25" in opts["methods"], "vector" in opts["methods"]
+    qv: dict[str, list[float]] = {}
     if only_decision and not dec_rank:
         use_bm25 = True                                  # 補いの全文検索
         ctx.opts = dict(opts, methods=opts["methods"] | {"bm25"})
@@ -389,7 +391,9 @@ def retrieve(ctx: Ctx, plan: dict, allowed: set[str], doc_sens: dict[str, str]) 
         ev["via"].append(via)
         ev["methods"].append({"id": mid, "label": label, "detail": detail, "hits": len(base)})
 
-    if use("graph", plan["type"] in ("relation", "compare", "summary") or bool(plan["entities"])):
+    # 自動・従来型で LazyGraphRAG を使う質問では、グラフの PPR は LazyGraphRAG の段落の順位の中で使う
+    lazy_now = "lazy" in opts["methods"] and opts["dynamic"] and plan["type"] in LAZY_TYPES
+    if use("graph", (plan["type"] in ("relation", "compare", "summary") or bool(plan["entities"])) and not lazy_now):
         g = graph.get_graph(allowed, doc_sens)
         if g.entities:
             seeds = g.seed_entities(q, plan["keywords"] + plan["entities"])
@@ -421,6 +425,10 @@ def retrieve(ctx: Ctx, plan: dict, allowed: set[str], doc_sens: dict[str, str]) 
                         "sensitivity": "internal" if any(
                             e["sensitivity"] != "public" for e in ctxg["entities"]) else "public",
                     }
+
+    lazy_irrelevant: set[str] = set()
+    if use("lazy", plan["type"] in LAZY_TYPES):
+        lazy_irrelevant = _lazy(ctx, plan, q, query_text, allowed, doc_sens, qv, k, fusion, ev)
 
     if plan["type"] == "compare" and "multi" in opts["methods"] and (use_bm25 or use_vec):
         targets = (plan["entities"] or plan["keywords"])[:4]
@@ -459,9 +467,86 @@ def retrieve(ctx: Ctx, plan: dict, allowed: set[str], doc_sens: dict[str, str]) 
                    note="要約の質問のため、文書の最初から最後まで均等に取った箇所")
 
     fused = fusion.fuse()
+    if lazy_irrelevant:
+        # LazyGraphRAG で役立たないと判定した段落は、ほかの検索で上位でも資料に入れない
+        kept = [c for c in fused if c not in lazy_irrelevant]
+        dropped = sum(1 for c in fused[:k * 2] if c in lazy_irrelevant)
+        if kept and dropped:
+            fused = kept
+            ctx.step("LazyGraphRAG", f"役立たないと判定した {dropped} 段落を資料から外した")
     ev["why"] = fusion.why
     ev["passages"] = _diversify(fused, k=k * 2, per_doc=None if len(allowed) <= 2 else 4)
     return ev
+
+
+LAZY_TYPES = ("relation", "summary")      # 自動・従来型で LazyGraphRAG を使う質問の種類
+
+
+def _lazy(ctx: Ctx, plan: dict, q: str, query_text: str, allowed: set[str], doc_sens: dict[str, str],
+          qv: dict[str, list[float]], k: int, fusion: Fusion, ev: dict) -> set[str]:
+    """LazyGraphRAG: テーマ（概念のまとまり）の順に段落の関連を LLM で確かめ、役立つ段落を資料にする。
+
+    段落の順位は、概念グラフで広げた質問の全文（BM25）・埋め込み（相談で埋め込みを使うとき）・概念グラフの
+    PageRank の RRF。役立たないと判定した段落の集合を返す（資料から外す）。
+    """
+    budget = ragopts.lazy_budget(ctx.cfg)
+    g = graph.get_graph(allowed, doc_sens)
+    rank: dict[str, float] = {}
+    expand: list[str] = []
+    if g.entities:
+        seeds = g.seed_entities(q, plan["keywords"] + plan["entities"])
+        if seeds:
+            rank = g.ppr(seeds)
+            expand = lazygraph.expansion(g, seeds, rank)
+    text = " ".join([query_text, *expand])
+    lists = [[cid for cid, _ in ranked] for _, ranked in
+             INDEX.signals(text, allowed_docs=allowed, k=lazygraph.CANDIDATES, qvecs=qv, bm25=True)]
+    if rank:
+        lists.append([cid for cid, _ in g.rank_chunks(rank, k=lazygraph.CANDIDATES)])
+    order = [cid for cid, _ in rrf_fuse(lists)][:lazygraph.CANDIDATES] if lists else []
+    loaded = load_chunks(order)
+    chunks = [loaded[c] for c in order if c in loaded]
+    if not chunks:
+        ctx.warnings.append("LazyGraphRAG: 質問に近い段落が見つかりませんでした")
+        return set()
+    res = lazygraph.search(ctx, q, chunks, g, budget=budget, k=k * 2)
+    if res["error"]:
+        ctx.warnings.append(f"LazyGraphRAG: {res['error']}")
+    if not res["llm"]:
+        ctx.warnings.append("LazyGraphRAG: 関連を確かめる LLM が使えないため、テーマの順に上位の段落を選びました")
+    hit = [t for t in res["themes"] if t["relevant"]]
+    deep = f"・深く {res['depth']} 段" if res["depth"] else ""
+    ctx.step("LazyGraphRAG", f"テーマ {res['theme_count']} 件のうち {len(res['themes'])} 件を調べ、段落 {res['tested']} 件の"
+             f"関連を確認（上限 {budget}・LLM {res['calls']} 回{deep}）→ 役立つ段落 {res['relevant']} 件"
+             + (": " + "・".join(f"「{t['title'][:20]}」" for t in hit[:4]) if hit else ""))
+    ev["lazy"] = {"budget": budget, "tested": res["tested"], "relevant": res["relevant"], "calls": res["calls"],
+                  "depth": res["depth"], "themes": res["themes"][:12], "theme_count": res["theme_count"],
+                  "expanded": expand, "llm": res["llm"]}
+    ev["trace"]["lazy"] = {cid: {"theme": n["theme"], "score": n["score"], "sentences": n["sentences"][:1]}
+                           for cid, n in res["notes"].items() if n["score"] != 0}
+    ranked = res["ranked"]
+    if not ranked:
+        return res["irrelevant"]
+    sub = {}
+    for i, (cid, sc) in enumerate(ranked, 1):
+        n = res["notes"].get(cid) or {}
+        said = " / ".join(n.get("sentences") or [])
+        sub[cid] = [{"name": f"LazyGraphRAG のテーマ「{(n.get('theme') or '')[:24]}」", "rank": i, "score": sc,
+                     "note": f"役立つ文: {said[:160]}" if said else "テーマの中で質問に近い順", "sub": True}]
+    if res["llm"]:
+        name, note = "LazyGraphRAG（LLM が関連を確認）", "関連の確認の点数（3=直接答えている・2=答えの一部・1=少し関係）"
+    else:
+        name, note = "LazyGraphRAG（テーマの順）", "LLM で確かめず、テーマの順に上位の段落を選んだ"
+    fusion.add(name, ranked, 2.0 if plan["type"] == "relation" else 1.5, note=note, sub=sub)
+    ev["via"].append("LazyGraphRAG")
+    where = "概念グラフのテーマ" if res["graph"] else "文書（グラフが無いため文書ごと）"
+    found = (f"段落 {res['tested']} 件が役立つかを LLM で確認（上限 {budget}・{res['calls']} 回）→ 役立つ段落 "
+             f"{res['relevant']} 件" if res["llm"] else f"LLM を使わずテーマの順に段落 {len(ranked)} 件を選んだ")
+    ev["methods"].append({"id": "lazy", "label": "LazyGraphRAG",
+                          "detail": f"{where}を質問に近い順に調べ、{found}"
+                                    + (f"・質問を「{'・'.join(expand[:4])}」で拡張" if expand else ""),
+                          "hits": len(ranked)})
+    return res["irrelevant"]
 
 
 def graph_modes_text(allowed: set[str]) -> str:
@@ -590,7 +675,7 @@ def corrective(ctx: Ctx, plan: dict, ev: dict, allowed, doc_sens) -> dict:
     alt = dict(plan, standalone=new_q,
                type="relation" if plan["type"] == "fact" else plan["type"])
     saved = ctx.opts
-    again = saved["methods"] - {"decision"}             # 再検索では判定を繰り返さない
+    again = saved["methods"] - {"decision", "lazy"}     # 再検索では判定・関連の確認を繰り返さない
     if not again & {"bm25", "vector", "graph"}:
         again |= {"bm25"}
     ctx.opts = dict(saved, methods=again)
@@ -663,7 +748,7 @@ def new_trace(plan: dict) -> dict:
         if len(k) >= 2 and k not in seen and len(t) <= 40:
             seen.add(k)
             words.append(t)
-    return {"terms": words[:16], "graph": {}, "decision": {}}
+    return {"terms": words[:16], "graph": {}, "decision": {}, "lazy": {}}
 
 
 def _matched_terms(words: list[str], text: str, limit: int = 4) -> list[str]:
@@ -699,6 +784,8 @@ def build_context(ev: dict) -> tuple[str, list[dict]]:
             trace["graph"] = tr["graph"][p["id"]]
         if (tr.get("decision") or {}).get(p["id"]):
             trace["decision"] = tr["decision"][p["id"]]
+        if (tr.get("lazy") or {}).get(p["id"]):
+            trace["lazy"] = tr["lazy"][p["id"]]
         sources.append({"ref": f"S{i}", "kind": "chunk", "doc_id": p["doc_id"],
                         "doc_title": p["doc_title"], "locator": p["locator"], "page": p["page"],
                         "chunk_id": p["id"], "ext": p.get("ext", ""), "folder": folder_of.get(p["doc_id"], ""),
@@ -861,7 +948,7 @@ def ask(chat_id: str, question: str) -> Iterator[dict]:
         answer_model = pp.get("model") or ""
     meta = {"route": route_info, "sources": sources, "via": ev["via"], "profile": prof,
             "methods": ev.get("methods") or [], "answer_model": answer_model,
-            "decision": ev.get("decision"),
+            "decision": ev.get("decision"), "lazy": ev.get("lazy"),
             "sensitivity": sens, "steps": ctx.steps, "warnings": ctx.warnings,
             "elapsed": round(time.time() - ctx.t0, 2),
             "llm": {"calls": ctx.llm.stats["calls"], "embed_texts": ctx.llm.stats["embed_texts"]}}

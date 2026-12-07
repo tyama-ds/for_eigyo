@@ -711,7 +711,10 @@ class Indexer:
     def _graph(self, doc, chunks, cfg, sens, progress, check, opts) -> None:
         """チャンクごとにエンティティ・関係を抽出する。1チャンクの失敗では止めない。"""
         doc_id = doc["id"]
-        mode = opts.get("graph_mode") or cfg["rag"].get("graph_mode") or "standard"
+        # LazyGraphRAG では取り込み時に LLM を使わず、語の共起グラフだけを作る（文書ごとの読み直しで方式を
+        # 指定したときはそれに従う）。設定を変えると、順番待ちの文書から語の共起に切り替わる
+        lazy = cfg["rag"].get("graph_method") == "lazy"
+        mode = opts.get("graph_mode") or ("terms" if lazy else cfg["rag"].get("graph_mode")) or "standard"
         if mode not in readings.GRAPH_MODES:
             mode = "standard"
         policy = opts.get("policy") or "restart"

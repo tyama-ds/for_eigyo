@@ -208,6 +208,7 @@ async function pollStatus() {
   const st = await api("/api/status");
   if (st.error) return;
   state.status = st;
+  if (st.version) $("#brand-ver").textContent = `v${st.version}`;
   const prof = (n, label) => {
     const p = st.profiles[n];
     const cls = p.chat ? "ok" : "ng";
@@ -281,11 +282,20 @@ const STRATEGY_NOTE = {
   decision: "DecisionRAG のみ: 検索器を使わず、フォルダ→文書→節→段落を判定モデルでたどる",
   classic: "従来型: 🔎全文（BM25）＋埋め込み＋🕸GraphRAG（関係の質問）を RRF で統合（DecisionRAG なし）",
 };
+// 設定タブの「GraphRAG の方式」が LazyGraphRAG のとき
+const STRATEGY_NOTE_LAZY = {
+  auto: "自動: 事実・比較 → 🌲DecisionRAG＋🔎ハイブリッド ／ 関係 → 🦥LazyGraphRAG＋🔎ハイブリッド ／ 要約 → 📑文書要約＋🦥LazyGraphRAG",
+  classic: "従来型: 🔎全文（BM25）＋埋め込み＋🦥LazyGraphRAG（関係・要約の質問）を RRF で統合（DecisionRAG なし）",
+};
+function strategyNote(strategy) {
+  const lazy = (ragCatalog() || {}).graph_method === "lazy";
+  return (lazy && STRATEGY_NOTE_LAZY[strategy]) || STRATEGY_NOTE[strategy] || "";
+}
 // 自動・従来型で、方式を使う質問の種類
 const AUTO_WHEN = { decision: "事実・比較の質問", graph: "関係・比較・要約の質問か、固有の対象を含む質問",
-  summary: "要約の質問", community: "要約の質問（文書 4 件以上）", multi: "比較の質問",
+  summary: "要約の質問", community: "要約の質問（文書 4 件以上）", multi: "比較の質問", lazy: "関係・要約の質問",
   bm25: "毎回", vector: "毎回（埋め込みモデルがあれば）", router: "毎回", crag: "事実・関係・比較の質問", rerank: "毎回" };
-const METHOD_ICON2 = { bm25: "🔤", vector: "🔎", graph: "🕸", decision: "🌲", summary: "📑", community: "🧩",
+const METHOD_ICON2 = { bm25: "🔤", vector: "🔎", graph: "🕸", lazy: "🦥", decision: "🌲", summary: "📑", community: "🧩",
   multi: "🔀", router: "🧭", crag: "↻", rerank: "⇅" };
 
 function ragCatalog() { return (state.config && state.config.rag_methods) || null; }
@@ -313,14 +323,14 @@ function estimate(methods, dynamic) {
   for (const m of cat ? cat.order : []) {
     if (!methods.includes(m)) continue;
     const info = cat.methods[m];
-    const n = info.llm === "budget" ? budget : Number(info.llm) || 0;
+    const n = info.llm === "budget" ? budget : info.llm === "lazy" ? (cat.lazy_calls || 4) : Number(info.llm) || 0;
     cost[m] = n;
-    if (n) parts.push(`${info.label} ${m === "decision" || m === "community" ? "最大 " : ""}${n}`);
+    if (n) parts.push(`${info.label} ${["decision", "community", "lazy"].includes(m) ? "最大 " : ""}${n}`);
     if (info.embed === 1) embed += 1;
   }
   if (dynamic) {
     const c = (m) => cost[m] || 0;
-    total += c("router") + c("rerank") + Math.max(c("decision") + c("crag"), c("community"), c("crag"));
+    total += c("router") + c("rerank") + Math.max(c("decision") + c("crag"), c("lazy") + c("crag"), c("community"), c("crag"));
   } else {
     total += Object.values(cost).reduce((a, b) => a + b, 0);
   }
@@ -329,6 +339,7 @@ function estimate(methods, dynamic) {
 
 function costText(m, info, cat) {
   if (info.llm === "budget") return `LLM 最大 ${cat.decision_budget + 1} 回`;
+  if (info.llm === "lazy") return `LLM 最大 ${cat.lazy_calls} 回（${cat.lazy_budget} 段落まで確認）`;
   if (info.llm) return m === "community" ? "LLM 最大 5 回（初回）" : `LLM ${info.llm} 回`;
   if (info.embed === 1) return "埋め込み 1 回";
   if (info.embed === "targets") return "埋め込み（対象ごと）";
@@ -361,7 +372,8 @@ function renderRagPanel() {
   const labels = methods.filter((m) => cat.retrievers.includes(m)).map((m) => cat.methods[m].label);
   $("#rag-summary").textContent = `${(cat.strategies[strategy] || {}).label || strategy}: ${labels.join("＋") || "（なし）"}`
     + `　LLM ${dynamic ? "最大 " : ""}${est.total} 回`;
-  $("#rag-presets").innerHTML = [["fast", "速さ優先"], ["hybrid", "全文＋埋め込みだけ"], ["graph", "GraphRAG 重視"], ["all", "全部"]]
+  $("#rag-presets").innerHTML = [["fast", "速さ優先"], ["hybrid", "全文＋埋め込みだけ"], ["graph", "GraphRAG 重視"],
+    ["lazy", "LazyGraphRAG 重視"], ["all", "全部"]]
     .map(([k, l]) => `<button class="btn small" data-preset="${k}">${l}</button>`).join("");
   const toCustom = $("#rag-to-custom");
   if (toCustom) toCustom.addEventListener("click", () => { $("#chat-strategy").value = "custom"; updateChat({ strategy: "custom" }); });
@@ -374,7 +386,7 @@ function renderRagPanel() {
     const k = el.dataset.preset;
     if (k === "fast") { updateChat({ strategy: "fast" }); return; }
     setMethods({ hybrid: ["bm25", "vector"], graph: ["bm25", "vector", "graph", "crag"],
-      all: cat.order.slice() }[k]);
+      lazy: ["bm25", "vector", "lazy"], all: cat.order.slice() }[k]);
   }));
 }
 
@@ -418,7 +430,7 @@ function refreshChatHead(flash) {
   $("#scope-bar").classList.toggle("narrow", !info.all);
   $("#q").placeholder = `${info.label}（${cloud ? info.public : info.docs} 文書）に質問 — Enter で送信、Shift+Enter で改行`;
   const gs = graphSummary(info.hits);
-  $("#strategy-note").textContent = (STRATEGY_NOTE[$("#chat-strategy").value] || "")
+  $("#strategy-note").textContent = strategyNote($("#chat-strategy").value)
     + (gs ? ` ／ この相談先のグラフ: ${gs}` : "");
   renderRagPanel();
   if (flash) {
@@ -632,7 +644,7 @@ function emptyChat() {
   return div;
 }
 
-const METHOD_ICON = { decision: "🌲", hybrid: "🔎", bm25: "🔤", graph: "🕸", multi: "🔀", summary: "📑",
+const METHOD_ICON = { decision: "🌲", hybrid: "🔎", bm25: "🔤", graph: "🕸", lazy: "🦥", multi: "🔀", summary: "📑",
   community: "🧩", crag: "↻", rerank: "⇅" };
 
 function methodsHtml(meta) {
@@ -1628,7 +1640,8 @@ function editDoc(id) {
   const st = state.status ? state.status.profiles : {};
   prof.innerHTML = `<option value="local">ローカル（${esc((st.local && st.local.model) || "未設定")}）</option>`
     + (d.sensitivity === "public" ? `<option value="cloud">クラウド（${esc((st.cloud && st.cloud.model) || "未設定")}）</option>` : "");
-  $("#rd-mode").value = (state.config && state.config.rag && state.config.rag.graph_mode) || "standard";
+  const ragCfg = (state.config && state.config.rag) || {};
+  $("#rd-mode").value = ragCfg.graph_method === "lazy" ? "terms" : (ragCfg.graph_mode || "standard");
   $("#rd-run").addEventListener("click", readWithLlm);
   $("#doc-modal").classList.remove("hidden");
   loadReadings();
@@ -2416,7 +2429,7 @@ function profileForm(name, p) {
 }
 
 const RAG_BOOLS = ["graph", "doc_summary", "router", "corrective", "rerank", "decision", "decision_choice"];
-const RAG_NUMS = ["top_k", "chunk_size", "max_graph_chunks", "decision_beam", "decision_budget"];
+const RAG_NUMS = ["top_k", "chunk_size", "max_graph_chunks", "decision_beam", "decision_budget", "lazy_budget"];
 const PROFILE_FIELDS = ["provider", "base_url", "model", "ingest_model", "api_version", "effort", "embed_model",
   "embed_provider", "embed_base_url", "max_tokens", "context_window", "timeout", "ingest_parallel", "proxy_url"];
 const WHISPER_FIELDS = ["provider", "location", "url", "model", "api_version", "timeout", "proxy_url"];
@@ -2481,6 +2494,8 @@ async function loadSettings() {
   }
   const gm = cfg.rag.graph_mode || "standard";
   $$('#graph-mode-cards input[name="graph_mode"]').forEach((el) => { el.checked = el.value === gm; });
+  const gmethod = cfg.rag.graph_method || "graphrag";
+  $$('#graph-method-cards input[name="graph_method"]').forEach((el) => { el.checked = el.value === gmethod; });
   syncModeCards();
   $("#r-decision_judge").value = cfg.rag.decision_judge || "llm";
   const da = cfg.decision_api;
@@ -2516,9 +2531,27 @@ async function loadSettings() {
 }
 
 function syncModeCards() {
-  $$("#graph-mode-cards .mode-card").forEach((el) => el.classList.toggle("on", el.querySelector("input").checked));
+  $$("#graph-mode-cards .mode-card, #graph-method-cards .mode-card")
+    .forEach((el) => el.classList.toggle("on", el.querySelector("input").checked));
+  // LazyGraphRAG: 新しく取り込む文書のグラフは語の共起（LLM なし）で作るので、作り方の選択は文書ごとの読み込みだけに効く
+  const lazy = !!$('#graph-method-cards input[value="lazy"]:checked');
+  $("#graph-mode-cards").classList.toggle("dim", lazy);
+  $("#graph-mode-label").textContent = lazy
+    ? "グラフの作り方（LazyGraphRAG では取り込み時は「語の共起」で作ります。ここの選択は「文書の情報」から読み込むときの既定）"
+    : "グラフの作り方（文書ごとに「文書の情報」から別の方式でも作れます）";
+  $("#lazy-box").classList.toggle("hidden", !lazy);
+  syncLazyNote();
 }
-$$('#graph-mode-cards input[name="graph_mode"]').forEach((el) => el.addEventListener("change", syncModeCards));
+function syncLazyNote() {
+  const n = Math.max(6, Math.min(120, Number($("#r-lazy_budget").value) || 24));
+  const calls = Math.ceil(n / 6);
+  $("#lazy-budget-note").textContent = `6 段落ずつまとめて確かめるので、1 問あたり LLM 最大 ${calls} 回`
+    + `（関係しそうなテーマから順に読み、役立たない段落は回答の資料から外します）`;
+  $("#lazy-cost").textContent = `取り込み: LLM 0 回 ／ 質問: 最大 ${calls} 回`;
+}
+$$('#graph-mode-cards input[name="graph_mode"], #graph-method-cards input[name="graph_method"]')
+  .forEach((el) => el.addEventListener("change", syncModeCards));
+$("#r-lazy_budget").addEventListener("input", syncLazyNote);
 
 async function saveSettings(quiet) {
   const profiles = {};
@@ -2535,6 +2568,8 @@ async function saveSettings(quiet) {
   for (const k of RAG_NUMS) rag[k] = Number($(`#r-${k}`).value);
   const gm = $('#graph-mode-cards input[name="graph_mode"]:checked');
   if (gm) rag.graph_mode = gm.value;
+  const gmethod = $('#graph-method-cards input[name="graph_method"]:checked');
+  if (gmethod) rag.graph_method = gmethod.value;
   const decision_api = { provider: $("#da-provider").value, timeout: Number($("#da-timeout").value) || 60 };
   for (const prov of JUDGE_PROVIDERS) {
     const sub = { use_proxy: $(`#da-${prov}-use_proxy`).checked };
