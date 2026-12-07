@@ -130,8 +130,20 @@ input.beam-input { width: 64px; }
 .cite { display: inline-block; font-size: 11px; background: #23324f; color: var(--accent);
   border-radius: 6px; padding: 0 5px; margin: 0 1px; cursor: pointer; vertical-align: 1px; }
 .cite:hover { background: var(--accent); color: #0b1220; }
-.sources { margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 8px; display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 6px; }
+.sources-box { margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 6px; }
+.sources { margin-top: 6px; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 6px; }
+.sources-box:not(.open) .sources, .sources-box:not(.open) .src-hint, .sources-box.open .src-chips { display: none; }
+.src-toggle { background: none; border: 0; padding: 2px 4px 2px 0; color: var(--text); font: inherit; font-size: 13px;
+  cursor: pointer; display: inline-flex; align-items: center; gap: 4px; border-radius: 6px; }
+.src-toggle:hover { color: var(--accent); }
+.src-toggle .chev { display: inline-block; width: 1em; color: var(--muted); transition: transform .15s; }
+.sources-box.open .src-toggle .chev { transform: rotate(90deg); }
+.src-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.source-chip { font-family: inherit; font-size: 11px; font-weight: 600; line-height: 1.6; background: #23324f; color: var(--accent); border: 0;
+  border-radius: 6px; padding: 1px 6px; cursor: pointer; }
+.source-chip:hover, .source-chip:focus-visible { background: var(--accent); color: #0b1220; }
+.source-chip.unused { opacity: .55; }
+.src-hint { font-size: 12px; }
 .source { border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; font-size: 12px;
   cursor: pointer; background: var(--card); }
 .source:hover { border-color: var(--accent); }
@@ -289,7 +301,6 @@ details.adv summary { cursor: pointer; color: var(--muted); font-size: 12px; mar
 .method.m-summary { border-color: #fcd34d; color: #fcd34d; }
 .method.m-answer { border-color: var(--accent2); color: var(--accent2); }
 .arrow { color: var(--muted); }
-.sources-head { margin-top: 10px; }
 .why-line { color: var(--accent); font-size: 11px; margin-top: 3px; }
 .why-tip { position: fixed; z-index: 60; background: #0b101c; border: 1px solid var(--accent); border-radius: 10px;
   padding: 10px 12px; font-size: 12px; width: min(420px, calc(100vw - 16px)); box-shadow: 0 8px 28px rgba(0,0,0,.55);
@@ -394,8 +405,9 @@ body.dragging-docs .folder { background: rgba(167,139,250,.06); }
 .emap-steps li.now { background: #22304d; color: #fff; }
 .emap-steps li.now::before { background: var(--accent); color: #0b1020; border-color: var(--accent); }
 .sources-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sources-head .emap-open { margin-left: auto; }
 @media (max-width: 760px) { .emap-qa { grid-template-columns: minmax(0, 1fr); } }
-@media (prefers-reduced-motion: reduce) { .em-edge, .em-node rect, .emap-a .sent { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .em-edge, .em-node rect, .emap-a .sent, .src-toggle .chev { transition: none; } }
 .scope-pick { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 8px; }
 .scope-col { min-width: 0; }
 .scope-list { max-height: 46vh; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 4px; }

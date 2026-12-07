@@ -593,7 +593,7 @@ function messageHtml(m, idx) {
     badges.push(`<span class="badge decision" title="文書の階層を判定モデルでたどって探しました（判定 ${meta.decision.calls} 回）">DecisionRAG${j ? "・" + esc(j) : ""}</span>`);
   }
   if (meta.elapsed) badges.push(`<span class="muted">${meta.elapsed}秒</span>`);
-  const sources = (meta.sources || []).map((s) => sourceHtml(s, idx)).join("");
+  const sources = sourcesHtml(m, idx);
   const trace = [];
   if (route.standalone && route.standalone !== (state.messages[idx - 1] || {}).content) {
     trace.push(`検索した質問: ${esc(route.standalone)}`);
@@ -622,11 +622,41 @@ function messageHtml(m, idx) {
     ${methodsHtml(meta)}
     <div class="answer">${renderMd(m.content)}</div>
     ${warns}
-    ${sources ? `<div class="sources-head muted"><span>出典（マウスを載せると採用の根拠・スコアを表示）</span>`
-      + `<button class="btn small emap-open" type="button" data-emap="${idx}" title="質問から根拠の文書・箇所を通って回答の文までを図で見る（線をたどるアニメーション）">根拠マップ</button></div>`
-      + `<div class="sources">${sources}</div>` : ""}
+    ${sources}
     ${trace.length ? `<details class="trace"><summary>検索の流れ</summary>${trace.map((t) => `<div>${t}</div>`).join("")}</details>` : ""}
   </div></div>`;
+}
+
+/* 出典カード: 最初はたたんで S1 などの印だけを並べる（印にもマウスを載せると採用の根拠、押すと出典を開く）。
+   開いた回答は、次の回答で一覧を描き直しても開いたまま（ページを開き直すと、またたたんだ状態から） */
+const sourcesOpen = new Set();
+
+function sourcesHtml(m, idx) {
+  const list = (m.meta || {}).sources || [];
+  if (!list.length) return "";
+  const key = m.id != null ? `m${m.id}` : `i${idx}`;
+  const open = sourcesOpen.has(key);
+  const cited = list.filter((s) => s.used !== false).length;
+  const count = `出典 ${list.length} 件${cited < list.length ? `（引用 ${cited}・引用なし ${list.length - cited}）` : ""}`;
+  const chips = list.map((s) => `<button class="source-chip ${s.used === false ? "unused" : ""}" type="button" data-ref="${esc(s.ref)}"`
+    + ` aria-label="${esc(s.ref)} ${esc(s.doc_title)}">${esc(s.ref)}</button>`).join("");
+  return `<div class="sources-box ${open ? "open" : ""}" data-key="${esc(key)}">
+    <div class="sources-head muted">
+      <button class="src-toggle" type="button" aria-expanded="${open}" aria-controls="src-${idx}"
+        title="出典カードを開く・たたむ"><span class="chev" aria-hidden="true">▸</span>${count}</button>
+      <span class="src-chips">${chips}</span>
+      <span class="src-hint">マウスを載せると採用の根拠・スコアを表示</span>
+      <button class="btn small emap-open" type="button" data-emap="${idx}" title="質問から根拠の文書・箇所を通って回答の文までを図で見る（線をたどるアニメーション）">根拠マップ</button>
+    </div>
+    <div class="sources" id="src-${idx}">${list.map((s) => sourceHtml(s, idx)).join("")}</div></div>`;
+}
+
+function toggleSources(btn) {
+  const box = btn.closest(".sources-box");
+  const open = !box.classList.contains("open");
+  box.classList.toggle("open", open);
+  btn.setAttribute("aria-expanded", String(open));
+  if (open) sourcesOpen.add(box.dataset.key); else sourcesOpen.delete(box.dataset.key);
 }
 
 function sourceHtml(s, idx) {
@@ -686,7 +716,8 @@ function hideWhy() { $("#why-tip").classList.add("hidden"); }
 
 function bindMessageEvents(root) {
   $$(".emap-open", root).forEach((b) => b.addEventListener("click", () => openEvidenceMap(Number(b.dataset.emap))));
-  $$(".cite, .source", root).forEach((el) => {
+  $$(".src-toggle", root).forEach((b) => b.addEventListener("click", () => toggleSources(b)));
+  $$(".cite, .source, .source-chip", root).forEach((el) => {
     el.addEventListener("click", () => {
       const s = sourceOf(el);
       hideWhy();
