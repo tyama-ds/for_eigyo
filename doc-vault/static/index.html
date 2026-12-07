@@ -17,6 +17,7 @@
   </div>
   <nav class="tabs" id="tabs">
     <button class="tab active" data-tab="chat">相談</button>
+    <button class="tab" data-tab="research" title="テーマを観点に分けて文書を調べ、出典付きの報告書にまとめます">調査</button>
     <button class="tab" data-tab="docs">文書</button>
     <button class="tab" data-tab="graph">グラフ</button>
     <button class="tab" data-tab="settings">設定</button>
@@ -87,6 +88,57 @@
         <div class="rec-bar hidden" id="rec-bar"><span class="rec-dot"></span><span id="rec-text">録音中 0:00</span>
           <span class="rec-level"><span id="rec-level"></span></span><span class="muted" id="rec-engine"></span></div>
         <div class="hint" id="chat-hint"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ 調査 ============================ -->
+  <section class="panel hidden" id="tab-research">
+    <div class="chat-layout">
+      <aside class="chat-list">
+        <button class="btn primary wide" id="rs-new">＋ 新しい調査</button>
+        <div id="rs-items"></div>
+      </aside>
+      <div class="chat-main rs-main">
+        <!-- 依頼 -->
+        <div class="rs-pane" id="rs-request">
+          <div class="rs-steps" aria-label="調査の流れ"><span class="on">① 依頼</span><span>② 計画の確認</span><span>③ 調査</span><span>④ 報告書</span></div>
+          <h2>何を調べますか</h2>
+          <p class="hint">テーマを観点に分け、観点ごとに文書を検索して事実を抜き出し、出典付きの報告書にまとめます。
+            抜き出した事実は、引用が資料の本文に<b>そのまま</b>あるものだけを使います。</p>
+          <label class="field-label" for="rs-theme">テーマ（必須）</label>
+          <textarea id="rs-theme" rows="3" placeholder="例: SkyEdge S-2 の品質問題の経緯と対策"></textarea>
+          <label class="field-label" for="rs-purpose">目的（任意・報告書を何に使うか）</label>
+          <input type="text" id="rs-purpose" placeholder="例: 北浜電機への説明資料の下調べ">
+          <label class="field-label">範囲</label>
+          <div class="scope-bar" title="この調査で検索する文書">
+            <span class="scope-label" id="rs-scope-label">📚 すべての文書</span>
+            <span class="scope-count" id="rs-scope-count"></span>
+            <button class="btn small" id="rs-scope-change" type="button">範囲を変える</button>
+          </div>
+          <label class="field-label">報告書の形</label>
+          <div class="mode-cards" id="rs-forms"></div>
+          <label class="field-label">深さ（観点の数と、LLM を呼ぶ回数の上限）</label>
+          <div class="mode-cards" id="rs-depths"></div>
+          <label class="field-label" for="rs-mode">モード</label>
+          <select id="rs-mode">
+            <option value="auto">自動（社外秘を含むならローカル）</option>
+            <option value="local">ローカルのみ</option>
+            <option value="cloud">クラウド（公開文書だけを調べる）</option>
+          </select>
+          <div class="rs-note" id="rs-note"></div>
+          <div class="row gap wrap top-space">
+            <button class="btn primary big" id="rs-plan" type="button">計画を作る</button>
+            <button class="btn" id="rs-quick" type="button" title="観点の計画を確かめずに、そのまま調査を始めます">確認せず始める</button>
+            <span class="hint" id="rs-msg"></span>
+          </div>
+        </div>
+        <!-- 計画の確認・進み具合・報告書 -->
+        <div class="rs-pane hidden" id="rs-view">
+          <div class="rs-steps" id="rs-steps" aria-label="調査の流れ"></div>
+          <div class="rs-head" id="rs-head"></div>
+          <div class="rs-body" id="rs-body"></div>
+        </div>
       </div>
     </div>
   </section>
@@ -340,6 +392,23 @@
     </div>
     <div class="settings-grid">
       <div class="card">
+        <h2>調査</h2>
+        <p class="hint">調査は、観点ごとの事実の抜き出し・節の執筆・要旨で LLM を呼びます。深さごとに呼ぶ回数の上限を決めます
+          （上限に近づくと、調べる段落を減らして必ず報告書まで作ります）。</p>
+        <label class="field-label" for="rc-depth">新しい調査の既定の深さ</label>
+        <select id="rc-depth">
+          <option value="shallow">浅い</option>
+          <option value="standard">標準</option>
+          <option value="deep">深い</option>
+        </select>
+        <div class="three">
+          <div><label class="field-label" for="rc-calls_shallow">浅い: 上限（回）</label><input type="number" id="rc-calls_shallow" min="4" max="200"></div>
+          <div><label class="field-label" for="rc-calls_standard">標準: 上限（回）</label><input type="number" id="rc-calls_standard" min="4" max="200"></div>
+          <div><label class="field-label" for="rc-calls_deep">深い: 上限（回）</label><input type="number" id="rc-calls_deep" min="4" max="200"></div>
+        </div>
+        <p class="hint" id="rc-note"></p>
+      </div>
+      <div class="card">
         <h2>音声入力（相談の文字起こし）</h2>
         <p class="hint">相談の 🎤 ボタンで、話した内容を質問欄に書き起こします。音声には質問の内容が入るため、
           <b>社内・ローカルの文字起こし（Whisper）を既定</b>にし、クラウドへ送るのは下の許可を ON にしたときだけです。</p>
@@ -405,7 +474,7 @@
 <!-- 相談先の選択 -->
 <div class="modal hidden" id="scope-modal">
   <div class="modal-box wide-box">
-    <h2>相談先を選ぶ <span class="muted">フォルダ（配下を含む）と文書を組み合わせて選べます。何も選ばなければすべての文書</span></h2>
+    <h2><span id="sp-title">相談先を選ぶ</span> <span class="muted">フォルダ（配下を含む）と文書を組み合わせて選べます。何も選ばなければすべての文書</span></h2>
     <div class="scope-pick">
       <div class="scope-col">
         <div class="pane-title">フォルダ</div>

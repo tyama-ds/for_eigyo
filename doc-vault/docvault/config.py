@@ -105,6 +105,13 @@ DEFAULT_CONFIG: dict = {
         "default_strategy": "auto",
         "custom_methods": ["bm25", "vector", "graph", "crag"],
     },
+    # 調査（research.py）: 既定の深さと、深さごとの LLM の呼び出し回数の上限（計画・事実の抜き出し・執筆の合計）
+    "research": {
+        "depth": "standard",
+        "calls_shallow": 10,
+        "calls_standard": 26,
+        "calls_deep": 42,
+    },
     # 相談の音声入力（文字起こし）。engine: auto=Whisper があればそれ、無ければブラウザの音声認識 /
     # whisper=Whisper 互換 API / browser=ブラウザの音声認識 / off=使わない
     # 音声には質問の内容が含まれるため、クラウドへ送るのは allow_cloud を ON にしたときだけ
@@ -119,6 +126,7 @@ DEFAULT_CONFIG: dict = {
 }
 
 GRAPH_MODES = ("standard", "fast", "terms")
+RESEARCH_DEPTHS = ("shallow", "standard", "deep")
 GRAPH_METHODS = ("graphrag", "lazy")
 # 相談の検索方式: auto=質問の種類で自動 / fast=速さ優先（全文＋埋め込み＋グラフ・LLM は回答だけ）/
 # custom=選んで使う / decision=DecisionRAG のみ / classic=従来型（DecisionRAG なし）
@@ -284,6 +292,16 @@ def save_config(update: dict) -> dict:
             for key in ("use_proxy", "allow_internal"):
                 if key in dst and key in src:
                     dst[key] = bool(src[key])
+    research = update.get("research") if isinstance(update, dict) else None
+    if isinstance(research, dict):
+        if research.get("depth") in RESEARCH_DEPTHS:
+            cfg["research"]["depth"] = research["depth"]
+        for depth in RESEARCH_DEPTHS:
+            key = f"calls_{depth}"
+            if key in research:
+                val = _clamp(research[key], 4, 200, int)
+                if val is not None:
+                    cfg["research"][key] = val
     speech = update.get("speech") if isinstance(update, dict) else None
     if isinstance(speech, dict):
         dst = cfg["speech"]

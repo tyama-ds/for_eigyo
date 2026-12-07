@@ -30,7 +30,7 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 from docvault import (__version__, config, db, decision_api, entitydict, folders, graph, rag,  # noqa: E402
-                      ragopts, readings, speech)
+                      ragopts, readings, research, speech)
 from docvault.extract import SUPPORTED  # noqa: E402
 from docvault.indexer import ALL_STAGES, INDEXER, register_upload, resume_pending  # noqa: E402
 from docvault.llm import LLM, LLMError  # noqa: E402
@@ -579,6 +579,72 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 chat["scope_info"] = folders.describe_scope(chat["scope"])
                 self._json({"chat": chat, "messages": db.chat_messages(parts[2])})
+        elif route == "/api/research":
+            self._json(research.list_all())
+        elif len(parts) == 3 and parts[:2] == ["api", "research"]:
+            d = research.detail(parts[2])
+            self._json(d if d else {"error": "調査が見つかりません"}, 200 if d else 404)
+        elif len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "export":
+            self._research_export(parts[2], (qs.get("format") or ["md"])[0])
+        else:
+            self.send_error(404)
+
+    def _research_export(self, rid: str, fmt: str) -> None:
+        if fmt != "md":
+            self._json({"error": "書き出せる形式は md（Markdown）です"}, 400)
+            return
+        try:
+            name, text = research.export_markdown(rid)
+        except LookupError as e:
+            self._json({"error": str(e)}, 404)
+            return
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/markdown; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(name)}")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _research_post(self, parts: list[str], body: dict) -> None:
+        """調査の操作: 依頼（計画を作る）・計画を直す（観点を飛ばす）・始める・止める・削除。"""
+        try:
+            if len(parts) == 2:
+                self._json({"research": research.create(body)})
+                return
+            rid, action = parts[2], parts[3]
+            if action == "plan":
+                r = research.edit_plan(rid, body)
+            elif action == "start":
+                r = research.start(rid)
+            elif action == "stop":
+                r = research.stop(rid)
+            elif action == "delete":
+                research.delete(rid)
+                self._json({"ok": True})
+                return
+            else:
+                self._json({"error": "不明な操作です"}, 400)
+                return
+            self._json({"research": r})
+        except LookupError as e:
+            self._json({"error": str(e)}, 404)
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+
+    # -- PUT（計画を直す）----------------------------------------------
+    def do_PUT(self) -> None:  # noqa: N802
+        route = urlparse(self.path).path
+        if not self._authorized():
+            self._json({"error": "アクセストークンが必要です"}, 401)
+            return
+        parts = [unquote(p) for p in route.strip("/").split("/")]
+        if len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "plan":
+            self._research_post(parts, self._body_json())
         else:
             self.send_error(404)
 
@@ -665,6 +731,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 r = {"error": "不明な操作です"}
             self._json(r, 400 if "error" in r else 200)
+        elif route == "/api/research" or (len(parts) == 4 and parts[:2] == ["api", "research"]):
+            self._research_post(parts, body)
         elif route == "/api/chats":
             mode = body.get("mode") if body.get("mode") in ("auto", "local", "cloud") \
                 else config.load_config()["policy"]["chat_mode"]
@@ -800,6 +868,9 @@ def startup() -> None:
     n = resume_pending()
     if n:
         print(f"  中断していた取り込みを続きから再開します（{n} 文書）")
+    n = research.resume()
+    if n:
+        print(f"  中断していた調査を続きから進めます（{n} 件）")
 
 
 class Server(ThreadingHTTPServer):
