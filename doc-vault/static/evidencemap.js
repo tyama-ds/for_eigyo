@@ -16,7 +16,7 @@
     "#fbbf24", "#60a5fa", "#4ade80", "#e879f9"];
   const OFF = "#55607a", ROUTE = "#a78bfa";
   const FONT = '"Noto Sans JP","Hiragino Sans","Yu Gothic UI","Meiryo",system-ui,sans-serif';
-  const ORDER = ["dec", "bm25", "vec", "hybrid", "graph", "summary", "community", "multi", "spread", "other"];
+  const ORDER = ["dec", "bm25", "vec", "hybrid", "graph", "lazy", "summary", "community", "multi", "spread", "other"];
   const PAD = 10;
 
   const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -47,6 +47,7 @@
     if (/^埋め込み/.test(n)) return { key: "vec", label: "埋め込み", how: "意味の近さ" };
     if (/^ハイブリッド/.test(n)) return { key: "hybrid", label: "全文＋埋め込み", how: "語の一致と意味の近さ" };
     if (/^GraphRAG/.test(n)) return { key: "graph", label: "GraphRAG", how: "関係をたどる" };
+    if (/^LazyGraphRAG/.test(n)) return { key: "lazy", label: "LazyGraphRAG", how: "テーマを調べ LLM が関連を確認" };
     if (/^要約/.test(n)) return { key: "summary", label: "文書要約", how: "要約との語の一致" };
     if (/^コミュニティ/.test(n)) return { key: "community", label: "コミュニティ要約", how: "テーマの要約" };
     const multi = n.match(/^マルチクエリ「(.*)」/);
@@ -71,6 +72,7 @@
         + (x.p != null ? ` ${Number(x.p).toFixed(2)}` : ""));
       return trail.slice(-3);
     }
+    if (route === "lazy") return t.lazy && t.lazy.theme ? [short(t.lazy.theme, 24)] : [];
     if (route === "multi") return [how.replace(/^対象/, "")];
     return [];
   }
@@ -274,6 +276,8 @@
           dec: v.length ? `DecisionRAG: ${v.join(" → ")} と 1 段ずつ判定してたどった（${g.rank} 位）` : `DecisionRAG で ${g.rank} 位`,
           summary: v.length ? `質問の「${v[0]}」が文書の要約と一致（${g.rank} 位）` : `文書要約で ${g.rank} 位`,
           community: `テーマの要約で ${g.rank} 位`,
+          lazy: v.length ? `LazyGraphRAG: テーマ「${v[0]}」の段落を LLM が読み、質問に役立つと判定（${g.rank} 位）`
+            : `LazyGraphRAG で ${g.rank} 位`,
         }[g.route] || `${g.label}${g.how ? `（${g.how}）` : ""}で ${g.rank} 位`;
         return { chains: [chain], text };
       });

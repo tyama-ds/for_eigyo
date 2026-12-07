@@ -231,7 +231,21 @@
       <div class="card">
         <h2>RAG の設定</h2>
         <label class="check"><input type="checkbox" id="r-graph"> 取り込み時にナレッジグラフを作る（GraphRAG / LightRAG 方式）</label>
-        <div class="field-label">グラフの作り方（文書ごとに「文書の情報」から別の方式でも作れます）</div>
+        <div class="field-label">GraphRAG の方式（LLM の負荷が大きいときは LazyGraphRAG）</div>
+        <div class="mode-cards" id="graph-method-cards">
+          <label class="mode-card"><input type="radio" name="graph_method" value="graphrag">
+            <b>GraphRAG</b><span class="mode-speed">取り込み: チャンクごとに LLM 1 回 ／ 質問: グラフをたどるだけ</span>
+            <span class="mode-desc">取り込み時に LLM がエンティティと関係を書き出す。関係の意味まで分かるが、文書が多いと取り込みに時間がかかる</span></label>
+          <label class="mode-card"><input type="radio" name="graph_method" value="lazy">
+            <b>LazyGraphRAG</b><span class="mode-speed" id="lazy-cost">取り込み: LLM 0 回 ／ 質問: 上限つきで数回</span>
+            <span class="mode-desc">取り込みは語の共起でグラフを作るだけ。質問のときに関係しそうなテーマから順に段落を読み、役立つかを LLM が確かめる（関係・要約の質問で使う）</span></label>
+        </div>
+        <div class="row gap" id="lazy-box">
+          <div><label class="field-label">LazyGraphRAG で確かめる段落の上限（1 回の質問あたり）</label>
+            <input type="number" id="r-lazy_budget" min="6" max="120"></div>
+          <div class="hint" id="lazy-budget-note"></div>
+        </div>
+        <div class="field-label" id="graph-mode-label">グラフの作り方（文書ごとに「文書の情報」から別の方式でも作れます）</div>
         <div class="mode-cards" id="graph-mode-cards">
           <label class="mode-card"><input type="radio" name="graph_mode" value="standard">
             <b>標準</b><span class="mode-speed">LLM: チャンクごとに 1 回（長い出力）</span>

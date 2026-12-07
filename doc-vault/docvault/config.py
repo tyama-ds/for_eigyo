@@ -96,6 +96,11 @@ DEFAULT_CONFIG: dict = {
         # グラフの作り方: standard=LLM でエンティティ・関係・説明を抽出 / fast=LLM に名前と関係の組だけ
         # 書かせる（説明なし。速い）/ terms=LLM を使わない語の共起グラフ（一瞬。関係の種類は分からない）
         "graph_mode": "standard",
+        # GraphRAG の方式: graphrag=取り込み時に上の graph_mode でグラフを作り、質問のエンティティから関係をたどる /
+        # lazy=LazyGraphRAG（取り込みは語の共起グラフだけで LLM 0 回。質問時に、関係のありそうなテーマの段落を
+        # LLM で確かめて使う。確かめる段落の上限が lazy_budget）
+        "graph_method": "graphrag",
+        "lazy_budget": 24,
         # 相談の既定の検索方式（相談ごとに変えられる）と、「選んで使う」の既定の組み合わせ
         "default_strategy": "auto",
         "custom_methods": ["bm25", "vector", "graph", "crag"],
@@ -114,10 +119,11 @@ DEFAULT_CONFIG: dict = {
 }
 
 GRAPH_MODES = ("standard", "fast", "terms")
+GRAPH_METHODS = ("graphrag", "lazy")
 # 相談の検索方式: auto=質問の種類で自動 / fast=速さ優先（全文＋埋め込み＋グラフ・LLM は回答だけ）/
 # custom=選んで使う / decision=DecisionRAG のみ / classic=従来型（DecisionRAG なし）
 STRATEGIES = ("auto", "fast", "custom", "decision", "classic")
-RAG_RETRIEVERS = ("bm25", "vector", "graph", "decision", "summary", "community", "multi")
+RAG_RETRIEVERS = ("bm25", "vector", "graph", "lazy", "decision", "summary", "community", "multi")
 RAG_HELPERS = ("router", "crag", "rerank")
 RAG_METHODS = RAG_RETRIEVERS + RAG_HELPERS
 
@@ -238,13 +244,15 @@ def save_config(update: dict) -> dict:
                 cfg["rag"][key] = bool(rag[key])
         for key, lo, hi in (("chunk_size", 300, 4000), ("top_k", 3, 30),
                             ("max_graph_chunks", 10, 5000), ("decision_beam", 1, 10),
-                            ("decision_budget", 2, 30)):
+                            ("decision_budget", 2, 30), ("lazy_budget", 6, 120)):
             if key in rag:
                 val = _clamp(rag[key], lo, hi, int)
                 if val is not None:
                     cfg["rag"][key] = val
         if rag.get("graph_mode") in GRAPH_MODES:
             cfg["rag"]["graph_mode"] = rag["graph_mode"]
+        if rag.get("graph_method") in GRAPH_METHODS:
+            cfg["rag"]["graph_method"] = rag["graph_method"]
         if rag.get("default_strategy") in STRATEGIES:
             cfg["rag"]["default_strategy"] = rag["default_strategy"]
         if isinstance(rag.get("custom_methods"), list):

@@ -456,6 +456,8 @@ body.dragging-docs .folder { background: rgba(167,139,250,.06); }
 .mode-card.on { border-color: var(--accent2); background: #1f1d36; }
 .mode-speed { color: var(--ok); font-size: 11px; }
 .mode-desc { color: var(--muted); font-size: 11px; }
+.mode-cards.dim { opacity: .55; }
+.method.m-lazy { border-color: #6ee7b7; color: #6ee7b7; border-style: dashed; }
 .wrap-any { overflow-wrap: anywhere; min-width: 0; }
 select.inline-select { max-width: 100%; }
 

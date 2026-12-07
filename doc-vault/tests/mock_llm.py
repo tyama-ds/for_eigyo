@@ -71,6 +71,8 @@ def respond(prompt: str) -> str:
         return decide(prompt)
     if task == "decide_choice":
         return decide_choice(prompt)
+    if task == "lazy_relevance":
+        return lazy_relevance(prompt)
     if task == "grade":
         return json.dumps({"sufficient": True, "missing": "", "query": ""})
     if task == "rerank":
@@ -86,6 +88,28 @@ def _grams(text: str) -> set[str]:
     for run in re.findall(r"[぀-ヿ㐀-鿿]+", text):
         out.update(run[i:i + 2] for i in range(len(run) - 1))
     return out
+
+
+LAZY_CALLS: list[int] = []         # LazyGraphRAG の関連の確認 1 回ごとの段落数（テストで上限を確かめる）
+
+
+def lazy_relevance(prompt: str) -> str:
+    """LazyGraphRAG の関連の確認: 質問と段落の文字バイグラムの重なりで 0〜3 点。役立つ文は重なりの多い文。
+
+    段落の本文に「無関係」を含むと 0 点（資料から外れることを確かめる）。"""
+    q = prompt.split("# 質問", 1)[-1].split("# 段落", 1)[0]
+    qg = _grams(q)
+    body = prompt.split("# 段落", 1)[-1].split("# 出力", 1)[0]
+    parts = re.findall(r"^\[(\d+)\] （[^）]*）(.*?)(?=^\[\d+\] （|\Z)", body, re.S | re.M)
+    LAZY_CALLS.append(len(parts))
+    out = []
+    for num, text in parts:
+        hit = len(qg & _grams(text)) / max(1, len(qg))
+        score = 0 if "無関係" in text else 3 if hit >= 0.5 else 2 if hit >= 0.3 else 1 if hit >= 0.15 else 0
+        sents = [x for x in re.split(r"(?<=[。！？])", text.strip()) if x.strip()]
+        best = max(sents, key=lambda x: len(qg & _grams(x)), default="")
+        out.append({"i": int(num), "score": score, "sentences": [best.strip()] if score else []})
+    return json.dumps({"results": out}, ensure_ascii=False)
 
 
 def decide(prompt: str) -> str:
