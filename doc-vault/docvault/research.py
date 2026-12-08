@@ -28,6 +28,11 @@ LLM の呼び出しの上限: 深さ（浅い・標準・深い）ごとに設�
 集め、残りの回数を観点に均等に割り当てる。上限で事実集めを打ち切っても、集めた事実で報告書を書く。執筆の分も
 足りなければ、LLM を使わずに事実の一覧で書く。中止したときも、集めた事実で（LLM を使わずに）報告書を作る。
 
+報告書の形（v0.15.0）: 概要のほかに比較表（対象 × 項目）と時系列（年表）。調べる部分は同じで、計画・抜き出す
+事実の形・報告書の組み立てだけを形ごとに変える（research_forms.py）。表のマスと年表の日付はプログラムで組み、
+LLM は節と要旨だけを書く。終わった調査は、観点 1 つの調べ直し・観点（対象・項目・出来事）を足した追調査が
+できる（job。その観点の分だけ回数を割り当て、ほかの観点の事実と節はそのまま使う）。
+
 社外秘: 範囲に社外秘の文書が 1 件でもあれば（自動）、計画・抜き出し・執筆をすべてローカル LLM で行う。
 クラウドモードでは公開文書だけを範囲にする。LLM クライアント（llm.py）も社外秘のクラウド送信を拒む。
 相談を優先する: 相談が回答を書いている間は、次の呼び出しを待つ。取り込みとは LLM の枠（設定の「取り込みで
@@ -36,6 +41,7 @@ LLM の呼び出しの上限: 深さ（浅い・標準・深い）ごとに設�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -46,6 +52,7 @@ import unicodedata
 from collections import deque
 
 from . import db, folders, rag, websearch
+from . import research_forms as forms
 from .config import RESEARCH_DEPTHS, load_config
 from .llm import LLM, LLMError
 from .retrieval import load_chunks
@@ -65,10 +72,10 @@ MAX_ASPECTS = 12
 PER_CHUNK = 3             # 1 段落から抜き出す事実の数の上限
 SECONDS_PER_CALL = {"local": 20, "cloud": 4}     # 時間の目安（1 回あたり）
 WEB_SECONDS = 10          # 「社内＋Web」の観点 1 つの検索とページの取得にかかる時間の目安
-FORMS = {   # 報告書の形。ready でない形は次の版で使えるようになる（依頼画面では見本だけ出す）
-    "overview": {"label": "概要", "desc": "要旨と観点ごとの節", "ready": True},
-    "compare": {"label": "比較表", "desc": "対象 × 項目の表", "ready": False, "since": "v0.15.0"},
-    "timeline": {"label": "時系列", "desc": "出来事を日付順に", "ready": False, "since": "v0.15.0"},
+FORMS = {   # 報告書の形。unit は計画の単位（観点・対象・出来事の種類）の呼び名
+    "overview": {"label": "概要", "desc": "要旨と観点ごとの節", "ready": True, "unit": "観点"},
+    "compare": {"label": "比較表", "desc": "対象 × 項目の表", "ready": True, "unit": "対象", "since": "v0.15.0"},
+    "timeline": {"label": "時系列", "desc": "出来事を日付順に", "ready": True, "unit": "出来事", "since": "v0.15.0"},
 }
 # テーマの言葉から向いている形を選ぶ（画面も同じ式を使う）
 FORM_HINTS = {"compare": r"比較|比べ|違い|差異|対比|\b[Vv][Ss]\b|ＶＳ",
@@ -77,7 +84,7 @@ STATUS_LABEL = {"planning": "計画を作成中", "plan": "計画待ち", "queue
                 "done": "完了", "stopped": "中止", "failed": "失敗"}
 ACTIVE = ("planning", "queued", "running")
 NO_SOURCE = "〔出典なし〕"
-CONFLICT = "〔食い違い〕"     # 社内資料と外部で値や日付が食い違う文の頭に付ける
+CONFLICT = forms.CONFLICT   # 資料によって値や日付が食い違う文・マスの頭に付ける
 SYSTEM_JSON = "指示された JSON だけを出力してください。"
 SYSTEM_WRITE = "あなたは社内文書の調査報告書を書く担当者です。与えられた事実だけを使い、日本語で簡潔に書きます。"
 
@@ -189,12 +196,21 @@ def web_calls(depth: str) -> int:
     return math.ceil(DEPTHS[depth]["web_chunks"] / BATCH)
 
 
-def calls_needed(depth: str, n_aspects: int, n_external: int = 0) -> int:
+def writing_calls(form: str, n_aspects: int) -> int:
+    """執筆に取り置く回数: 概要・比較表は節（観点・対象）ごと＋要旨、時系列は時期の分（PERIOD_RESERVE）＋要旨。"""
+    return forms.PERIOD_RESERVE + 1 if form == "timeline" else n_aspects + 1
+
+
+def aspect_calls(depth: str) -> int:
+    """観点 1 つの事実集め（抜き出し＋追加の検索）の回数。"""
+    d = DEPTHS[depth]
+    return math.ceil(d["chunks"] / BATCH) + d["followups"]
+
+
+def calls_needed(depth: str, n_aspects: int, n_external: int = 0, form: str = "overview") -> int:
     """深さと観点の数から、上限に当たらないときの呼び出し回数（計画 1・抜き出し・追加の検索・節・要旨 1）。
     n_external は外部の事実を調べる観点の数（「社内＋Web」の観点。URL・ファイルを渡したときはすべての観点）。"""
-    d = DEPTHS[depth]
-    return 1 + n_aspects * (math.ceil(d["chunks"] / BATCH) + d["followups"]) + n_aspects + 1 \
-        + n_external * web_calls(depth)
+    return 1 + n_aspects * aspect_calls(depth) + writing_calls(form, n_aspects) + n_external * web_calls(depth)
 
 
 def has_materials(external: dict, web_on: bool) -> bool:
@@ -230,7 +246,7 @@ def depth_catalog(cfg: dict) -> list[dict]:
 # ---------------------------------------------------------------- 保存
 
 JSON_FIELDS = {"scope": {}, "plan": {}, "sources": [], "stats": {}, "warnings": [], "body": {}, "origin": {},
-               "external": {}}
+               "external": {}, "job": {}}
 
 
 def _row(r) -> dict:
@@ -295,6 +311,10 @@ def facts_of(rid: str, *, verified: bool | None = True) -> list[dict]:
         except ValueError:
             d["why"] = {}
         d["verified"] = bool(d["verified"])
+        try:
+            d["data"] = json.loads(d.get("data") or "{}")
+        except ValueError:
+            d["data"] = {}
         out.append(d)
     return out
 
@@ -431,6 +451,108 @@ def generic_aspects(theme: str, n: int) -> list[dict]:
                           for title, q in GENERIC_ASPECTS[:n]])
 
 
+# ---------------------------------------------------------------- 形ごとの計画（比較表・時系列）
+
+def clean_items(items, limit: int = forms.ITEMS[1]) -> list[str]:
+    """比較表の項目（表の行）: 空・重複（表記の揺れも）を除く。"""
+    out: list[str] = []
+    for x in items if isinstance(items, list) else []:
+        s = re.sub(r"\s+", " ", str((x.get("name") or x.get("title")) if isinstance(x, dict) else x or "")).strip()[:30]
+        if s and not any(forms._loose(s) == forms._loose(y) for y in out):
+            out.append(s)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def target_question(name: str, items: list[str]) -> str:
+    return f"{name}の{'・'.join(items[:8])}は？" if items else f"{name}の特徴は？"
+
+
+def event_question(subject: str, title: str) -> str:
+    return f"{subject}について、{title}はいつ何があったか？"
+
+
+def compare_aspects(targets, items: list[str]) -> list[dict]:
+    """比較表の計画: 対象ごとに観点を 1 つ（見出しは対象の名前。質問は対象と項目から作る）。"""
+    raw: list[dict] = []
+    for t in targets if isinstance(targets, list) else []:
+        t = dict(t) if isinstance(t, dict) else {"name": t}
+        name = re.sub(r"\s+", " ", str(t.get("name") or t.get("title") or "")).strip()[:40]
+        if not name or any(forms._loose(name) == forms._loose(x["title"]) for x in raw):
+            continue
+        kw = [name] + [k for k in as_str_list(t.get("keywords") or [], limit=5, maxlen=40) if k != name]
+        raw.append({**t, "title": name, "question": target_question(name, items), "keywords": kw[:6]})
+    return clean_aspects(raw, limit=forms.TARGETS[1])
+
+
+_TARGET_TAIL = re.compile(r"(?:の|を|と|で)?(?:比較|違い|差異|対比|比べ|見比べ|について|に関して).*$")
+_TARGET_SPLIT = re.compile(r"\s*(?:と|、|，|,|／|/|\b[Vv][Ss]\.?\b|ＶＳ|対)\s*")
+
+
+def split_targets(theme: str) -> list[dict]:
+    """LLM を使えないときの比べる対象: テーマの「A と B の比較」「A vs B」から A・B を取り出す。"""
+    head = _TARGET_TAIL.sub("", (theme or "").strip())
+    names = [x.strip(" 　。、の") for x in _TARGET_SPLIT.split(head)]
+    names = [x for x in names if 1 <= len(x) <= 40]
+    return [{"name": x} for x in names[:forms.TARGETS[1]]] if len(names) >= 2 else []
+
+
+def n_items(depth: str) -> int:
+    return max(forms.ITEMS[0], min(forms.ITEMS[1], DEPTHS[depth]["aspects"]))
+
+
+def n_events(depth: str) -> int:
+    return max(2, min(forms.EVENTS[1], DEPTHS[depth]["aspects"] - 2))
+
+
+def plan_targets(r: dict) -> list[str]:
+    """比較表の対象（表の列）: 飛ばしていない観点の見出し。"""
+    return [a["title"] for a in r["plan"].get("aspects") or [] if not a.get("skip")]
+
+
+def _plan_prompt(r: dict, docs: str, n_docs: int, web_on: bool) -> str:
+    form = r["form"]
+    common = dict(theme=r["theme"], purpose=r["purpose"] or "（指定なし）", n_docs=n_docs, docs=docs,
+                  web_schema=(forms.WEB_SCHEMA if form != "overview" else PLAN_WEB_SCHEMA) if web_on else "",
+                  web_rules=PLAN_WEB_RULES if web_on else "")
+    if form == "compare":
+        return forms.PLAN_COMPARE.format(t_min=forms.TARGETS[0], t_max=forms.TARGETS[1], i_min=forms.ITEMS[0],
+                                         i_max=n_items(r["depth"]), **common)
+    if form == "timeline":
+        return forms.PLAN_TIMELINE.format(n=n_events(r["depth"]), **common)
+    f = FORMS[form]
+    return PLAN_PROMPT.format(form=f["label"], form_desc=f["desc"], n=DEPTHS[r["depth"]]["aspects"], **common)
+
+
+def _plan_from(r: dict, data: dict) -> tuple[list[dict], dict]:
+    """LLM の計画（JSON）を観点の並びと形ごとの項目（比較表の項目・年表の対象と期間）にする。"""
+    form, n = r["form"], DEPTHS[r["depth"]]["aspects"]
+    if form == "compare":
+        items = clean_items(data.get("items"), limit=n_items(r["depth"]))
+        targets = compare_aspects(data.get("targets"), items)
+        return (targets if len(targets) >= 2 else []), ({"items": items} if items else {})
+    if form == "timeline":
+        extra = {"subject": str(data.get("subject") or "").strip()[:60],
+                 "period": {"from": str(data.get("from") or "").strip()[:30], "to": str(data.get("to") or "").strip()[:30]}}
+        return clean_aspects(data.get("events"), limit=min(forms.EVENTS[1], n_events(r["depth"]) + 2)), extra
+    return clean_aspects(data.get("aspects"), limit=min(MAX_ASPECTS, n + 2)), {}
+
+
+def _plan_fallback(r: dict, extra: dict) -> tuple[list[dict], dict]:
+    """LLM を使えない・読み取れないときの計画（決まった観点・テーマから取り出した対象・決まった出来事）。"""
+    form = r["form"]
+    if form == "compare":
+        items = extra.get("items") or list(forms.GENERIC_ITEMS)[:n_items(r["depth"])]
+        return compare_aspects(split_targets(r["theme"]), items), {"items": items}
+    if form == "timeline":
+        subject = extra.get("subject") or r["theme"].replace("\n", " ")[:60]
+        events = [{"title": t, "question": q.format(t=subject)} for t, q in forms.GENERIC_EVENTS]
+        return clean_aspects(events), {"subject": subject,
+                                       "period": extra.get("period") or {"from": "", "to": ""}}
+    return generic_aspects(r["theme"], DEPTHS[r["depth"]]["aspects"]), {}
+
+
 def guess_form(theme: str) -> str:
     """テーマの言葉から向いている形（「比較」「違い」→ 比較表、「経緯」「推移」「いつ」→ 時系列、ほかは概要）。"""
     for form, pattern in FORM_HINTS.items():
@@ -550,49 +672,53 @@ def make_plan(rid: str) -> None:
     sens = data_sensitivity(allowed, doc_sens)
     llm = LLM(cfg)
     prof = choose_profile(llm, r["mode"], sens)
-    n = DEPTHS[r["depth"]]["aspects"]
     warnings: list[str] = []
-    title, aspects, calls = "", [], 0
+    title, aspects, extra, calls = "", [], {}, 0
     if not allowed:
         update(rid, status="failed", error="範囲に調べられる文書がありません")
         return
     web_on = websearch.enabled(cfg)
+    form = r["form"] if r["form"] in FORMS else "overview"
+    r["form"] = form
+    unit = FORMS[form]["unit"]
     if prof:
         docs, n_docs = _doc_lines(allowed)
-        form = FORMS[r["form"]]
-        prompt = PLAN_PROMPT.format(theme=r["theme"], purpose=r["purpose"] or "（指定なし）", form=form["label"],
-                                    form_desc=form["desc"], n_docs=n_docs, docs=docs, n=n,
-                                    web_schema=PLAN_WEB_SCHEMA if web_on else "",
-                                    web_rules=PLAN_WEB_RULES if web_on else "")
         caller = Caller(rid, cfg, prof, max(1, r["budget"]), 0, lambda: None)
         try:
-            data, info = caller.json(prompt, sensitivity=sens)
+            data, info = caller.json(_plan_prompt(r, docs, n_docs, web_on), sensitivity=sens)
             calls = caller.used
             if isinstance(data, dict):
                 title = str(data.get("title") or "").strip()[:40]
-                aspects = clean_aspects(data.get("aspects"), limit=min(MAX_ASPECTS, n + 2))
+                aspects, extra = _plan_from(r, data)
             if not aspects:
-                warnings.append("LLM の計画を読み取れなかったため、決まった観点で計画しました"
+                warnings.append(f"LLM の計画を読み取れなかったため、決まった{unit}で計画しました"
                                 + (f"（{info.get('reason')}）" if isinstance(info, dict) and info.get("reason") else ""))
         except LLMError as e:
             calls = caller.used
-            warnings.append(f"計画の作成に LLM を使えなかったため、決まった観点で計画しました: {e}")
+            warnings.append(f"計画の作成に LLM を使えなかったため、決まった{unit}で計画しました: {e}")
     else:
         warnings.append(no_llm_reason(llm, r["mode"], sens))
     if not aspects:
-        aspects = generic_aspects(r["theme"], n)
+        aspects, extra = _plan_fallback(r, extra)
+        if form == "compare" and len(aspects) < 2:
+            warnings.append("比べる対象を決められませんでした。計画の画面で対象を 2 つ以上入れてください")
     fill_queries(r["theme"], aspects, web_on)
     cur = get(rid)
     if not cur or cur["status"] != "planning":          # 計画の作成中に中止・削除された
         return
-    update(rid, title=title or r["title"], plan={"aspects": aspects}, calls=calls, sensitivity=sens,
+    update(rid, title=title or r["title"], plan={"aspects": aspects, **extra}, calls=calls, sensitivity=sens,
            profile=prof or "", status="plan", warnings=warnings,
            budget=total_budget(cfg, r["depth"], aspects, r["external"]))
     n_web = sum(1 for a in aspects if a.get("web"))
-    log(rid, "計画", f"観点 {len(aspects)} 件（{'LLM が提案' if title or calls else '決まった観点'}）"
+    log(rid, "計画", f"{unit} {len(aspects)} 件"
+        + (f"・項目 {len(extra.get('items') or [])} 件" if form == "compare" else "")
+        + f"（{'LLM が提案' if title or calls else '決まった' + unit}）"
         + (f"・社内＋Web {n_web} 件" if n_web else ""))
     if r["auto_start"]:
-        start(rid)
+        try:
+            start(rid)
+        except ValueError as e:                     # 比較表で対象が足りないなど: 計画の画面で直してもらう
+            log(rid, "開始", f"自動では始めませんでした: {e}")
 
 
 def fill_queries(theme: str, aspects: list[dict], web_on: bool) -> None:
@@ -606,7 +732,8 @@ def fill_queries(theme: str, aspects: list[dict], web_on: bool) -> None:
 
 
 def edit_plan(rid: str, body: dict) -> dict:
-    """計画を直す（計画待ちのとき）。調査中・順番待ちのときは「この観点を飛ばす」だけ受け付ける。"""
+    """計画を直す（計画待ちのとき）。調査中・順番待ちのときは「この観点を飛ばす」だけ受け付ける。
+    比較表は対象（観点）と項目、時系列は年表の対象・期間・拾う出来事の種類（観点）を直せる。"""
     r = get(rid)
     if not r:
         raise LookupError("調査が見つかりません")
@@ -618,19 +745,66 @@ def edit_plan(rid: str, body: dict) -> dict:
         for aid in ids:
             a = patch_aspect(rid, aid, skip=True)
             if a:
-                log(rid, "指示", f"観点「{a['title']}」を飛ばす")
+                log(rid, "指示", f"{FORMS.get(r['form'], FORMS['overview'])['unit']}「{a['title']}」を飛ばす")
         return get(rid)
     if r["status"] != "plan":
         raise ValueError("計画を直せるのは、調査を始める前（計画待ち）だけです")
     cfg = load_config()
+    form = r["form"] if r["form"] in FORMS else "overview"
     fields: dict = {}
-    aspects = r["plan"].get("aspects") or []
+    plan = dict(r["plan"])
+    aspects = plan.get("aspects") or []
+    changed = False
+    if form == "compare" and "items" in body:
+        items = clean_items(body.get("items"))
+        if not items:
+            raise ValueError("比べる項目を 1 つ以上入れてください")
+        plan["items"] = items
+        changed = True
+    if form == "timeline":
+        old_subject = plan.get("subject") or r["theme"][:60]
+        if isinstance(body.get("subject"), str):
+            plan["subject"] = body["subject"].strip()[:60]
+            changed = True
+            new_subject = plan["subject"] or r["theme"][:60]
+            for a in aspects:                   # 決まった形の質問は、対象に合わせて作り直す
+                if a.get("question") == event_question(old_subject, a["title"]):
+                    a["question"] = event_question(new_subject, a["title"])
+        if isinstance(body.get("period"), dict):
+            plan["period"] = {k: str(body["period"].get(k) or "").strip()[:30] for k in ("from", "to")}
+            changed = True
     if "aspects" in body:
-        aspects = clean_aspects(body.get("aspects"))
+        raw = body.get("aspects")
+        if form == "compare":
+            aspects = compare_aspects(raw, plan.get("items") or [])
+            if len(aspects) < 1:
+                raise ValueError("比べる対象を入れてください")
+        elif form == "timeline":
+            old = {a["id"]: a for a in aspects}
+            subject = plan.get("subject") or r["theme"][:60]
+            fixed = []
+            for a in raw if isinstance(raw, list) else []:
+                if not isinstance(a, dict):
+                    continue
+                a = dict(a)
+                o = old.get(str(a.get("id") or ""))
+                title = str(a.get("title") or "").strip()
+                if not str(a.get("question") or "").strip() or \
+                        (o and o["title"] != title and str(a.get("question") or "") == o["question"]):
+                    a["question"] = event_question(subject, title)
+                fixed.append(a)
+            aspects = clean_aspects(fixed, limit=forms.EVENTS[1])
+        else:
+            aspects = clean_aspects(raw)
         if not aspects:
-            raise ValueError("観点を 1 つ以上入れてください")
+            raise ValueError(f"{FORMS[form]['unit']}を 1 つ以上入れてください")
+        changed = True
+    elif form == "compare" and "items" in body:
+        aspects = compare_aspects(aspects, plan["items"])          # 質問を項目に合わせる
+    if changed:
         fill_queries(r["theme"], aspects, websearch.enabled(cfg))
-        fields["plan"] = {"aspects": aspects}
+        plan["aspects"] = aspects
+        fields["plan"] = plan
     if isinstance(body.get("title"), str) and body["title"].strip():
         fields["title"] = body["title"].strip()[:60]
     depth = r["depth"]
@@ -657,8 +831,14 @@ def start(rid: str) -> dict:
     llm = LLM(cfg)
     if not choose_profile(llm, r["mode"], sens):
         raise ValueError(no_llm_reason(llm, r["mode"], sens))
-    if not [a for a in r["plan"].get("aspects") or [] if not a.get("skip")]:
-        raise ValueError("調べる観点がありません")
+    active = [a for a in r["plan"].get("aspects") or [] if not a.get("skip")]
+    if r["form"] == "compare":
+        if len(active) < forms.TARGETS[0]:
+            raise ValueError(f"比べる対象を {forms.TARGETS[0]} つ以上入れてください")
+        if not r["plan"].get("items"):
+            raise ValueError("比べる項目を 1 つ以上入れてください")
+    if not active:
+        raise ValueError(f"調べる{FORMS.get(r['form'], FORMS['overview'])['unit']}がありません")
     update(rid, status="queued", queued_at=db.now(), error="",
            budget=total_budget(cfg, r["depth"], r["plan"].get("aspects") or [], r["external"]))
     log(rid, "開始", "順番待ちに入れました" if RUNNER.busy() else "調査を始めます")
@@ -675,6 +855,9 @@ def stop(rid: str) -> dict:
         log(rid, "指示", "中止（集めた事実で報告書を作ります）")
     elif r["status"] in ("queued", "planning", "plan"):
         RUNNER.dequeue(rid)
+        if r["status"] == "queued" and r.get("job"):       # 始まる前の調べ直し・追調査: 取りやめて元に戻す
+            _cancel_job(rid)
+            return get(rid)
         if r["status"] == "queued" and facts_of(rid):
             write_report(rid, None, stopped=True)        # 再起動の後に順番待ちだった調査
         update(rid, status="stopped", finished_at=db.now())
@@ -741,7 +924,40 @@ def _search(ctx: rag.Ctx, question: str, keywords: list[str], allowed, doc_sens)
     return rag.retrieve(ctx, plan, allowed, doc_sens)
 
 
-def _extract(caller: Caller, r: dict, a: dict, chunks: list[dict], known: list[str], follow: bool) -> dict:
+_REF_DATES: dict[str, tuple | None] = {}
+
+
+def doc_ref_date(doc_id: str) -> tuple | None:
+    """年の無い日付を補う、文書の日付（題名・冒頭・Web のページの公開日の順に探し、無ければ取り込んだ日）。"""
+    if doc_id in _REF_DATES:
+        return _REF_DATES[doc_id]
+    if len(_REF_DATES) > 5000:
+        _REF_DATES.clear()
+    doc = db.get_doc(doc_id) or {}
+    head = db.one("SELECT text FROM chunks WHERE doc_id=? ORDER BY ord LIMIT 1", (doc_id,))
+    e = websearch.external_docs([doc_id]).get(doc_id) or {}
+    ref = forms.ref_date(doc.get("title") or "", (head["text"] if head else "")[:400], e.get("published") or "")
+    if not ref and doc.get("created_at"):
+        t = time.localtime(float(doc["created_at"]))
+        ref = (t.tm_year, t.tm_mon)
+    _REF_DATES[doc_id] = ref
+    return ref
+
+
+def _value_ok(value: str, quote: str) -> bool:
+    """比較表の値の数値が、引用（本文にあると確かめた文）にあるか（1,200 と 1200 は同じとみなす）。"""
+    nums = lambda s: set(re.findall(r"\d+(?:\.\d+)?", forms.value_key(s)))     # noqa: E731
+    return nums(value) <= nums(quote)
+
+
+def _bullets(xs: list[str]) -> str:
+    return "\n".join(f"- {x}" for x in xs)
+
+
+def _extract(caller: Caller, r: dict, a: dict, chunks: list[dict], known: list[str], follow: bool,
+             items: list[str] | None = None) -> dict:
+    """段落から事実を抜き出す。形ごとに頼む形を変える: 概要は主張と引用、比較表は対象・項目・値・引用、
+    時系列は日付・出来事・引用（日付はプログラムで読み直す）。事実ごとの data に形ごとの値を入れる。"""
     # 外部のページ（公開）でも、これまでに分かったこと（社内の事実）を一緒に渡すので、調査の区分に従う
     sens = "internal" if r["sensitivity"] != "public" or any(c["sensitivity"] != "public" for c in chunks) \
         else "public"
@@ -750,8 +966,25 @@ def _extract(caller: Caller, r: dict, a: dict, chunks: list[dict], known: list[s
         known_block = "\n# これまでに分かったこと\n" + "\n".join(f"- {k[:160]}" for k in known[-12:]) + "\n"
     if follow:
         known_block += "（追加の検索の結果です）\n"
-    prompt = EXTRACT_PROMPT.format(theme=r["theme"], question=a["question"], known=known_block,
-                                   passages=_passages(chunks), per_chunk=PER_CHUNK)
+    form = r.get("form") if r.get("form") in FORMS else "overview"
+    per_chunk = forms.PER_CHUNK.get(form, PER_CHUNK)
+    targets: list[str] = []
+    item_names: list[str] = []
+    if form == "compare":
+        targets = plan_targets(r) or [a["title"]]
+        item_names = list(items or r["plan"].get("items") or [])
+        prompt = forms.EXTRACT_COMPARE.format(theme=r["theme"], targets=_bullets(targets), items=_bullets(item_names),
+                                              known=known_block, passages=_passages(chunks), per_chunk=per_chunk)
+    elif form == "timeline":
+        p = r["plan"].get("period") or {}
+        period = (f"\n# 期間\n{p.get('from') or '（始めの指定なし）'}〜{p.get('to') or '（終わりの指定なし）'}\n"
+                  if p.get("from") or p.get("to") else "")
+        prompt = forms.EXTRACT_TIMELINE.format(theme=r["theme"], subject=r["plan"].get("subject") or r["theme"],
+                                               question=a["question"], period=period, known=known_block,
+                                               passages=_passages(chunks), per_chunk=per_chunk)
+    else:
+        prompt = EXTRACT_PROMPT.format(theme=r["theme"], question=a["question"], known=known_block,
+                                       passages=_passages(chunks), per_chunk=per_chunk)
     out = {"facts": [], "missing": "", "query": "", "error": ""}
     try:
         data, info = caller.json(prompt, sensitivity=sens)
@@ -770,13 +1003,36 @@ def _extract(caller: Caller, r: dict, a: dict, chunks: list[dict], known: list[s
             i = int(row.get("i")) - 1
         except (TypeError, ValueError):
             continue
-        claim = str(row.get("claim") or "").strip()[:300]
         quote = str(row.get("quote") or "").strip().strip("「」")[:500]
-        if not (0 <= i < len(chunks)) or not claim or per.get(i, 0) >= PER_CHUNK:
+        if not (0 <= i < len(chunks)) or per.get(i, 0) >= per_chunk:
             continue
+        verified = quote_in(quote, chunks[i]["text"])
+        extra: dict = {}
+        if form == "compare":
+            t = forms.match_name(str(row.get("target") or ""), targets)
+            it = forms.match_name(str(row.get("item") or ""), item_names)
+            value = re.sub(r"\s+", " ", str(row.get("value") or "")).strip().strip("。")[:80]
+            if not (t and it and value):        # 一覧に無い対象・項目、値の無いマスは捨てる（推測で埋めない）
+                continue
+            claim = f"{t}の{it}: {value}"
+            extra = {"target": t, "item": it, "value": value}
+            verified = verified and _value_ok(value, quote)
+        elif form == "timeline":
+            claim = str(row.get("event") or row.get("claim") or "").strip()[:300]
+            said = str(row.get("date") or "").strip()[:40]
+            if not claim:
+                continue
+            d = forms.pick_date(quote, said, chunks[i]["text"], doc_ref_date(chunks[i]["doc_id"]))
+            # 資料での書き方: 引用・段落にそのまま出る書き方を残す（読み取りは全角半角をそろえた文で行う）
+            orig = said if said and (said in quote or said in chunks[i]["text"]) else (d or {}).get("text") or said
+            extra = {"date": d, "date_text": orig, "inferred": bool(d and d.get("inferred"))}
+        else:
+            claim = str(row.get("claim") or "").strip()[:300]
+            if not claim:
+                continue
         per[i] = per.get(i, 0) + 1
-        out["facts"].append({"chunk": chunks[i], "claim": claim, "quote": quote,
-                             "verified": quote_in(quote, chunks[i]["text"])})
+        out["facts"].append({"chunk": chunks[i], "claim": claim, "quote": quote, "verified": verified,
+                             "data": extra})
     out["missing"] = str(data.get("missing") or "").strip()[:300]
     out["query"] = str(data.get("query") or "").strip()[:200]
     return out
@@ -797,10 +1053,10 @@ def _save_facts(rid: str, aid: str, got: dict, rank: dict[str, int], why: dict, 
         rows.append((db.new_id("f"), rid, aid, f["claim"], f["quote"], ch["id"], ch["doc_id"],
                      round(1.0 / (1 + rank.get(ch["id"], 50)), 4), round_, int(f["verified"]),
                      json.dumps(why.get(ch["id"]) or {}, ensure_ascii=False),
-                     "web" if ch["doc_id"] in ext else "vault", t))
+                     "web" if ch["doc_id"] in ext else "vault", json.dumps(f.get("data") or {}, ensure_ascii=False), t))
     if rows:
         db.executemany("INSERT INTO research_facts(id,research_id,aspect,claim,quote,chunk_id,doc_id,score,round,"
-                       "verified,why,origin,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                       "verified,why,origin,data,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     return kept, dropped
 
 
@@ -867,6 +1123,129 @@ def research_aspect(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
         res["rounds"] = n + 1
         res["missing"] = got["missing"] if (got["missing"] or not got["error"]) else res["missing"]
         next_q = got["query"] if got["query"] and got["query"] != prev else ""
+    res["chunks"] = len(tested)
+    return res
+
+
+def _target_facts(rid: str, name: str, item: str | None = None) -> list[dict]:
+    return [f for f in facts_of(rid) if (f.get("data") or {}).get("target") == name
+            and (item is None or f["data"].get("item") == item)]
+
+
+def research_target(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: Caller, allowance: int, *,
+                    items: list[str], keep: bool = False, sent: set[str] | None = None, log_fn=log) -> dict:
+    """比較表の対象 1 つを調べる: 「対象 + 項目」の組ごとに検索して段落を集め（LLM なし）、対象・項目・値・引用を
+    抜き出す。抜き出しにはすべての対象を渡すので、同じ段落は調査の中で 1 回だけ LLM に渡す（sent）。
+    空の項目が残れば、その項目で追加の検索。keep=True（項目を足した追調査）は、これまでの事実を消さない。"""
+    depth = DEPTHS.get(r["depth"]) or DEPTHS["standard"]
+    if not keep:
+        db.write("DELETE FROM research_facts WHERE research_id=? AND aspect=?", (rid, a["id"]))   # 途中から再開したとき
+    sent = sent if sent is not None else set()
+    name = a["title"]
+    res = {"facts": 0, "dropped": 0, "chunks": 0, "calls": 0, "missing": "", "cut": False, "rounds": 0}
+    kw = [k for k in a.get("keywords") or [] if k != name][:3]
+    limit = min(depth["chunks"], BATCH * max(1, len(items))) if keep else depth["chunks"]
+    per_item = max(2, math.ceil(limit / max(1, len(items))))
+    rank: dict[str, int] = {}
+    why: dict[str, dict] = {}
+    pools: list[list[dict]] = []
+    via: set[str] = set()
+    for it in items:
+        ev = _search(ctx, f"{name}の{it}", [name, it] + kw, allowed, doc_sens)
+        pools.append(ev["passages"])
+        via.update(ev.get("via") or [])
+        for j, p in enumerate(ev["passages"]):
+            rank[p["id"]] = min(rank.get(p["id"], j), j)
+        for cid, w in (ev.get("why") or {}).items():
+            why.setdefault(cid, w)
+    cands: list[dict] = []
+    seen: set[str] = set()
+    for cap in (per_item, limit):                  # 項目ごとに上位から。余りは残りの段落で埋める
+        for pool in pools:
+            n = sum(1 for c in cands if c in pool)
+            for p in pool:
+                if len(cands) >= limit or n >= cap:
+                    break
+                if p["id"] in seen or p["id"] in sent:
+                    continue
+                seen.add(p["id"])
+                cands.append(p)
+                n += 1
+    skipped = len({p["id"] for pool in pools for p in pool if p["id"] in sent} - seen)
+    log_fn(rid, "検索", f"「{name}」: 項目 {len(items)} 件で段落 {len(cands)} 件（{' + '.join(sorted(via)) or '該当なし'}）"
+           + (f"・ほかの対象で読んだ段落 {skipped} 件は読み直さない" if skipped else ""))
+    known = [f["claim"] for f in _target_facts(rid, name)][-12:]
+    have = {(f["chunk_id"], f["data"].get("target"), f["data"].get("item"), forms.value_key(f["data"].get("value") or ""))
+            for f in facts_of(rid, verified=None) if (f.get("data") or {}).get("target")}
+    tested: set[str] = set()
+
+    def run_batch(batch: list[dict], round_: int, follow: bool) -> dict:
+        sent.update(c["id"] for c in batch)
+        got = _extract(caller, r, a, batch, known, follow, items=items)
+        res["calls"] += 1
+        tested.update(c["id"] for c in batch)
+        fresh = []
+        for f in got["facts"]:
+            d = f["data"]
+            k = (f["chunk"]["id"], d["target"], d["item"], forms.value_key(d["value"]))
+            if k not in have:                       # 同じ段落の同じ値（調べ直しで読み直した分）は入れない
+                have.add(k)
+                fresh.append(f)
+        got["facts"] = fresh
+        kept, dropped = _save_facts(rid, a["id"], got, rank, why, round_)
+        res["facts"] += kept
+        res["dropped"] += dropped
+        known.extend(f["claim"] for f in fresh if f["verified"] and f["data"]["target"] == name)
+        others = sum(1 for f in fresh if f["verified"] and f["data"]["target"] != name)
+        msg = f"「{name}」: 段落 {len(batch)} 件から値 {kept} 件" + (f"（うちほかの対象 {others} 件）" if others else "")
+        if dropped:
+            msg += f"（引用や値を本文で確かめられなかった {dropped} 件は捨てた）"
+        if got["error"]:
+            msg += f"・読み取れなかった: {got['error'][:80]}"
+        log_fn(rid, "追加の検索" if follow else "抜き出し", msg)
+        patch_aspect(rid, a["id"], facts=len(_target_facts(rid, name)), chunks=len(tested), calls=res["calls"])
+        return got
+
+    for i in range(0, len(cands), BATCH):
+        if res["calls"] >= allowance:
+            res["cut"] = True
+            break
+        run_batch(cands[i:i + BATCH], 0, False)
+
+    def empty_items() -> list[str]:
+        return [it for it in items if not _target_facts(rid, name, it)]
+
+    for n in range(depth["followups"]):
+        empty = empty_items()
+        if not empty:
+            break
+        if res["calls"] >= allowance:
+            res["cut"] = True
+            break
+        new: list[dict] = []
+        each = max(1, math.ceil(FOLLOW_CHUNKS / len(empty)))
+        for it in empty:
+            ev2 = _search(ctx, f"{name} {it} {' '.join(kw)}".strip(), [name, it], allowed, doc_sens)
+            got_n = 0
+            for p in ev2["passages"]:
+                if got_n >= each:
+                    break
+                if p["id"] in tested or p["id"] in sent or any(p["id"] == q["id"] for q in new):
+                    continue
+                rank.setdefault(p["id"], len(rank))
+                why.setdefault(p["id"], dict((ev2.get("why") or {}).get(p["id"]) or {}, followup=f"{name} {it}"[:80]))
+                new.append(p)
+                got_n += 1
+        new = new[:FOLLOW_CHUNKS]
+        if not new:
+            log_fn(rid, "追加の検索", f"「{name}」: 空の項目（{'・'.join(empty)}）で新しい段落は見つかりませんでした")
+            break
+        log_fn(rid, "追加の検索", f"「{name}」: まだ分からない項目「{'・'.join(empty)}」で検索")
+        run_batch(new, n + 1, True)
+        res["rounds"] = n + 1
+    empty = empty_items()
+    res["missing"] = ("・".join(f"「{x}」" for x in empty) + " は見つかりませんでした") if empty else ""
+    res["facts"] = len(_target_facts(rid, name))
     res["chunks"] = len(tested)
     return res
 
@@ -1067,7 +1446,7 @@ def _pick_chunks(doc_ids: list[str], a: dict, theme: str, n: int) -> list[dict]:
 
 
 def research_external(rid: str, r: dict, a: dict, cfg: dict, materials: list[str], caller: Caller, allowance: int,
-                      web_on: bool) -> dict:
+                      web_on: bool, items: list[str] | None = None) -> dict:
     """1 つの観点の外部の事実: 「社内＋Web」なら Web を検索してページを取り、依頼で渡した資料と合わせて、
     観点に合う段落から事実と引用を抜き出す（引用はページの本文で確かめる）。"""
     depth = DEPTHS.get(r["depth"]) or DEPTHS["standard"]
@@ -1086,7 +1465,7 @@ def research_external(rid: str, r: dict, a: dict, cfg: dict, materials: list[str
             notes.append("LLM の回数の上限のため、外部の資料の段落を減らしました")
             break
         batch = chunks[i:i + BATCH]
-        got = _extract(caller, r, a, batch, known, False)
+        got = _extract(caller, r, a, batch, known, False, items=items)
         res["calls"] += 1
         kept, dropped = _save_facts(rid, a["id"], got, rank, {}, 0)
         res["facts"] += kept
@@ -1215,15 +1594,35 @@ def _fmt_time(t) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(t))) if t else ""
 
 
-def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> dict:
+_KEY_TOKEN = re.compile(r"\[\[k:([^\]]+)\]\]")
+
+
+def _to_keys(text: str, key_of_ref: dict[str, str]) -> str:
+    """[S1] → [[k:段落の id]]（出典の番号が振り直されても、同じ出典を指せるように）。"""
+    return _REF.sub(lambda m: f"[[k:{key_of_ref[m.group(1)]}]]" if m.group(1) in key_of_ref else "", text or "")
+
+
+def _from_keys(text: str, refs: dict[str, str]) -> str:
+    return _KEY_TOKEN.sub(lambda m: f"[{refs[m.group(1)]}]" if m.group(1) in refs else "", text or "")
+
+
+def _sig(rows: list[dict]) -> str:
+    raw = json.dumps([[x["date"], x["text"], sorted(x["keys"])] for x in rows], ensure_ascii=False)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job: dict | None = None) -> dict:
     """集めた事実（引用を確かめた分）から報告書（節の並び body と Markdown）と出典の一覧を作る。
-    caller が None なら LLM を使わない。書けた節から保存するので、執筆中も画面で読める。"""
+    caller が None なら LLM を使わない。書けた節から保存するので、執筆中も画面で読める。
+    形ごとに組み立てを変える: 概要は観点ごとの節、比較表は表（プログラムで組む）と対象ごとの節、
+    時系列は年表（プログラムで組む）と時期ごとの流れ。job（調べ直し・追調査）のときは、job の観点の節と要旨だけを
+    書き直し、ほかの節はそのまま使う（出典の番号は振り直す）。"""
     r = get(rid)
+    form = r["form"] if r["form"] in FORMS else "overview"
     aspects = [a for a in r["plan"].get("aspects") or []]
     facts = facts_of(rid)
     order = {a["id"]: i for i, a in enumerate(aspects)}
     facts.sort(key=lambda f: (order.get(f["aspect"], 99), f["round"], -f["score"]))
-    by, moved = assign_facts(facts, aspects)
     refs: dict[str, str] = {}
     counter = {"S": 0, "W": 0}
     for f in facts:
@@ -1234,67 +1633,217 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
             refs[k] = f"{kind}{counter[kind]}"
     valid = set(refs.values())
     sens = "internal" if r["sensitivity"] != "public" else "public"
-    use_llm = caller is not None
+    use_llm = [caller is not None]
     notes: list[str] = []
     title_of = {a["id"]: a["title"] for a in aspects}
-    secs: list[dict] = []
+    job = job or {}
+    prev_secs = {x["key"]: x for x in (r["body"].get("sections") or [])} if job else {}
+    prev_ref_key = {s["ref"]: (s.get("key") or s.get("chunk_id")) for s in r["sources"]} if job else {}
+    redo = {a["id"] for a in aspects} if job.get("kind") == "item" else set(job.get("aspects") or [])
+    ref_of = refs.get
 
     def llm_ok(need: int) -> bool:
-        return use_llm and caller is not None and caller.left >= need
+        return use_llm[0] and caller is not None and caller.left >= need
 
-    for a in aspects:
-        fs = by.get(a["id"]) or []
-        if not fs:
-            found = any(f["aspect"] == a["id"] for f in facts)
-            if found and moved.get(a["id"]):
-                text = ("この観点で見つかった事実は" + "・".join(f"「{title_of.get(x, x)}」" for x in moved[a["id"]])
-                        + "の節にまとめました。")
-            elif a.get("status") == "skipped" or a.get("skip"):
-                text = "（この観点は飛ばしました）"
-            else:
-                text = "資料からは分かりませんでした。"
-            secs.append(_section(a["id"], a["title"], "aspect", text, aspect=a["id"], question=a["question"], facts=0))
-            continue
-        text = ""
-        fs = sorted(fs, key=lambda f: f.get("origin") == "web")          # 社内の事実を先に（外部は補い）
-        if llm_ok(2):                                  # この節と要旨の分
-            lines = "\n".join(f"- [{refs[fact_key(f)]}] {f['claim']}（引用: 「{f['quote'][:120]}」）"
-                              for f in fs[:24])
-            web_rules = SECTION_WEB_RULES if any(f.get("origin") == "web" for f in fs[:24]) else ""
-            try:
-                text = caller.text(SECTION_PROMPT.format(title=a["title"], theme=r["theme"], question=a["question"],
-                                                         facts=lines, web_rules=web_rules), sensitivity=sens)
-            except (LLMError, Budget) as e:
-                notes.append(f"節「{a['title']}」は LLM で書けなかったため事実の一覧にしました: {e}")
-            except Stopped:
-                use_llm = False
-        text = re.sub(r"^#+\s.*$", "", text or "", flags=re.M).strip()
-        if not text:
-            text = _fact_list(fs, refs)
-        secs.append(_section(a["id"], a["title"], "aspect", mark_unsourced(clean_refs(text, valid)),
-                             aspect=a["id"], question=a["question"], facts=len(fs),
-                             web_facts=sum(1 for f in fs if f.get("origin") == "web")))
-        update(rid, body={"sections": secs, "draft": True})
-        log(rid, "執筆", f"節「{a['title']}」（事実 {len(fs)} 件）")
-
-    with_facts = [x for x in secs if _cited(x["text"])]
-    summary = ""
-    if with_facts and llm_ok(1):
-        body = "\n\n".join(f"## {x['heading']}\n{x['text'][:1200]}" for x in with_facts)
+    def llm_text(prompt: str, need: int, fail: str) -> str:
+        if not llm_ok(need):
+            return ""
         try:
-            summary = caller.text(SUMMARY_PROMPT.format(theme=r["theme"], sections=body), sensitivity=sens)
-        except (LLMError, Budget, Stopped) as e:
-            notes.append(f"要旨は LLM で書けませんでした: {e}")
-    summary = re.sub(r"^#+\s.*$", "", summary or "", flags=re.M).strip()
-    if not summary:
-        why = "中止したため" if stopped else "LLM の回数の上限のため" if caller is not None else "LLM を使わずに作ったため"
-        firsts = [re.split(r"(?<=。)|\n", x["text"].strip().lstrip("-・ "), maxsplit=1)[0] for x in with_facts[:4]]
-        summary = (f"（{why}、要旨は各節の冒頭から作りました）\n" + "\n".join(f"- {s}" for s in firsts if s)) \
-            if firsts else "資料から、このテーマに答える事実は見つかりませんでした。"
-    summary = mark_unsourced(clean_refs(summary, valid))
+            text = caller.text(prompt, sensitivity=sens)
+        except (LLMError, Budget) as e:
+            notes.append(f"{fail}: {e}")
+            return ""
+        except Stopped:
+            use_llm[0] = False
+            return ""
+        return re.sub(r"^#+\s.*$", "", text or "", flags=re.M).strip()
+
+    def reuse(key: str) -> dict | None:
+        """前の報告書の節を使い回す（出典の番号を今の番号に直す）。"""
+        x = prev_secs.get(key)
+        if not x or x.get("kind") in ("table", "timeline", "missing"):
+            return None
+        y = dict(x, busy=False, error="")
+        for f in ("text", "original"):
+            if y.get(f):
+                y[f] = _from_keys(_to_keys(y[f], prev_ref_key), refs)
+        return y
+
+    secs: list[dict] = []
+
+    def draft(sec: dict) -> None:
+        secs.append(sec)
+        if not job:                 # 調べ直しの間は、前の報告書を見せたままにする
+            update(rid, body={"sections": secs, "draft": True})
+
+    def aspect_notes() -> list[str]:
+        out = []
+        for a in aspects:
+            has = any(f["aspect"] == a["id"] for f in facts)
+            if a.get("skip") and not has:
+                out.append(f"「{a['title']}」: 飛ばしました")
+            elif form != "compare" and not has:
+                out.append(f"「{a['title']}」: 資料に答える記述が見つかりませんでした")
+            elif form != "compare" and a.get("missing"):
+                out.append(f"「{a['title']}」: {a['missing']}")
+            if a.get("cut"):
+                out.append(f"「{a['title']}」: LLM の回数の上限のため、調べる段落を減らしました")
+            if a.get("web_note"):
+                out.append(f"「{a['title']}」: {a['web_note']}"
+                           + ("。社内の資料だけで書きました" if a.get("web") and not a.get("web_facts") else ""))
+        return out
+
+    # ---- 概要: 観点ごとの節
+    def build_overview() -> tuple[list[str], dict, object]:
+        by, moved = assign_facts(facts, aspects)
+        for a in aspects:
+            if job and a["id"] not in redo:
+                y = reuse(a["id"])
+                if y:
+                    secs.append(y)
+                    continue
+            fs = by.get(a["id"]) or []
+            if not fs:
+                found = any(f["aspect"] == a["id"] for f in facts)
+                if found and moved.get(a["id"]):
+                    text = ("この観点で見つかった事実は" + "・".join(f"「{title_of.get(x, x)}」" for x in moved[a["id"]])
+                            + "の節にまとめました。")
+                elif a.get("status") == "skipped" or a.get("skip"):
+                    text = "（この観点は飛ばしました）"
+                else:
+                    text = "資料からは分かりませんでした。"
+                secs.append(_section(a["id"], a["title"], "aspect", text, aspect=a["id"], question=a["question"],
+                                     facts=0))
+                continue
+            fs = sorted(fs, key=lambda f: f.get("origin") == "web")          # 社内の事実を先に（外部は補い）
+            lines = "\n".join(f"- [{refs[fact_key(f)]}] {f['claim']}（引用: 「{f['quote'][:120]}」）" for f in fs[:24])
+            web_rules = SECTION_WEB_RULES if any(f.get("origin") == "web" for f in fs[:24]) else ""
+            text = llm_text(SECTION_PROMPT.format(title=a["title"], theme=r["theme"], question=a["question"],
+                                                  facts=lines, web_rules=web_rules), 2,       # この節と要旨の分
+                            f"節「{a['title']}」は LLM で書けなかったため事実の一覧にしました")
+            if not text:
+                text = _fact_list(fs, refs)
+            draft(_section(a["id"], a["title"], "aspect", mark_unsourced(clean_refs(text, valid)),
+                           aspect=a["id"], question=a["question"], facts=len(fs),
+                           web_facts=sum(1 for f in fs if f.get("origin") == "web")))
+            log(rid, "執筆", f"節「{a['title']}」（事実 {len(fs)} 件）")
+        kept = sum(len(v) for v in by.values())
+        return aspect_notes(), {"merged": len(facts) - kept}, \
+            lambda body: SUMMARY_PROMPT.format(theme=r["theme"], sections=body)
+
+    # ---- 比較表: 表（プログラムで組む）と対象ごとの節
+    def build_compare() -> tuple[list[str], dict, object]:
+        cols = [a for a in aspects if not a.get("skip")
+                or any((f.get("data") or {}).get("target") == a["title"] for f in facts)]
+        names = [a["title"] for a in cols]
+        items = list(r["plan"].get("items") or [])
+        cells = forms.build_cells(names, items, facts, fact_key)
+        table = forms.table_markdown(names, items, cells, ref_of) if names and items else "（比べる対象・項目がありません）"
+        n_empty = sum(1 for it in items for t in names if not cells[it][t]["values"])
+        n_conf = sum(1 for it in items for t in names if cells[it][t]["conflict"])
+        draft(_section("table", "比較表", "table", table, targets=names, items=items))
+        for a in cols:
+            if job and a["id"] not in redo:
+                y = reuse(a["id"])
+                if y:
+                    secs.append(y)
+                    continue
+            fs = [f for f in facts if (f.get("data") or {}).get("target") == a["title"]]
+            fs.sort(key=lambda f: (f.get("origin") == "web",
+                                   items.index(f["data"]["item"]) if f["data"].get("item") in items else 99))
+            if not fs:
+                text = "（この対象は飛ばしました）" if a.get("skip") else "資料からは分かりませんでした。"
+                secs.append(_section(a["id"], a["title"], "aspect", text, aspect=a["id"], question=a["question"],
+                                     facts=0, target=a["title"]))
+                continue
+            lines = "\n".join(f"- [{refs[fact_key(f)]}] 項目「{f['data']['item']}」: {f['data']['value']}"
+                              f"（引用: 「{f['quote'][:120]}」）" for f in fs[:24])
+            text = llm_text(forms.TARGET_PROMPT.format(target=a["title"], theme=r["theme"], items="・".join(items),
+                                                       facts=lines), 2,
+                            f"節「{a['title']}」は LLM で書けなかったため値の一覧にしました")
+            if not text:
+                text = "\n".join(f"- {f['data']['item']}: {f['data']['value']} [{refs[fact_key(f)]}]" for f in fs[:24])
+            draft(_section(a["id"], a["title"], "aspect", mark_unsourced(clean_refs(text, valid)),
+                           aspect=a["id"], question=a["question"], facts=len(fs), target=a["title"],
+                           web_facts=sum(1 for f in fs if f.get("origin") == "web")))
+            log(rid, "執筆", f"節「{a['title']}」（値 {len(fs)} 件）")
+        missing = forms.empty_notes(names, items, cells) + aspect_notes()
+        if n_conf:
+            missing.append(f"資料によって値が食い違うマスが {n_conf} か所あります（両方の値と出典を載せ、「食い違い」の印を付けました）")
+        stats = {"cells": len(names) * len(items), "empty_cells": n_empty, "conflict_cells": n_conf}
+        return missing, stats, lambda body: forms.SUMMARY_COMPARE.format(theme=r["theme"], table=table, sections=body)
+
+    # ---- 時系列: 年表（プログラムで組む）と時期ごとの流れ
+    def build_timeline() -> tuple[list[str], dict, object]:
+        period = r["plan"].get("period") or {}
+        pf, pt = forms.period_bounds(period)
+        events_all, undated = forms.build_events(facts, fact_key)
+        events = [e for e in events_all if forms.in_period(e["date"], pf, pt)]
+        outside = len(events_all) - len(events)
+        max_p = forms.PERIODS_MAX if caller is None else \
+            max(forms.PERIOD_RESERVE, min(forms.PERIODS_MAX, caller.left - 1))
+        periods = forms.group_periods(events, max_p)
+        table = forms.timeline_markdown(events, ref_of) if events else "（日付の分かる出来事は見つかりませんでした）"
+        draft(_section("timeline", "年表", "timeline", table, events=len(events)))
+        for p in periods:
+            rows = [{"date": forms.date_label(e["date"]), "sort": list(forms.date_sort(e["date"])), "text": e["text"],
+                     "orig": e["orig"], "inferred": e["inferred"], "conflict": e["conflict"],
+                     "conflict_with": e["conflict_with"], "keys": e["keys"]} for e in p["events"]]
+            sig = _sig(rows)
+            y = reuse(p["key"]) if job else None
+            if y and y.get("sig") == sig:
+                y.update(rows=rows, heading=p["label"])
+                secs.append(y)
+                continue
+            lines = "\n".join("- " + forms.event_line(e, ref_of) for e in p["events"])
+            text = llm_text(forms.PERIOD_PROMPT.format(label=p["label"], theme=r["theme"], events=lines), 2,
+                            f"時期「{p['label']}」は LLM で書けなかったため出来事の一覧にしました")
+            if not text:
+                text = lines
+            draft(_section(p["key"], p["label"], "period", mark_unsourced(clean_refs(text, valid)), period=p["key"],
+                           rows=rows, sig=sig, facts=len(p["events"])))
+            log(rid, "執筆", f"時期「{p['label']}」（出来事 {len(p['events'])} 件）")
+        missing = []
+        if undated:
+            missing.append(f"日付を読めなかった事実 {len(undated)} 件は年表に載せていません: "
+                           + "・".join(f"「{f['claim'][:30]}」" for f in undated[:3]) + (" ほか" if len(undated) > 3 else ""))
+        if outside:
+            missing.append(f"期間（{period.get('from') or '始め'}〜{period.get('to') or '終わり'}）の外の出来事 {outside} 件は"
+                           "年表に載せていません")
+        conflicts = sum(1 for e in events if e["conflict"])
+        if conflicts:
+            missing.append(f"資料によって日付が食い違う出来事が {conflicts} 件あります（両方の日付を載せ、「食い違い」の印を付けました）")
+        inferred = sum(1 for e in events if e["inferred"])
+        if inferred:
+            missing.append(f"年の書かれていない日付 {inferred} 件は、文書の日付から年を補い「推定」の印を付けました")
+        missing += aspect_notes()
+        dated = len(facts) - len(undated)
+        stats = {"events": len(events), "periods": len(periods), "inferred": inferred, "date_conflicts": conflicts,
+                 "undated": len(undated), "outside": outside, "merged": max(0, dated - len(events_all))}
+        return missing, stats, lambda body: forms.SUMMARY_TIMELINE.format(theme=r["theme"], sections=body)
+
+    builder = {"compare": build_compare, "timeline": build_timeline}.get(form, build_overview)
+    missing, form_stats, summary_prompt = builder()
+
+    with_facts = [x for x in secs if x["kind"] in ("aspect", "period") and _cited(x["text"])]
+    summary_heading = "違いの要旨" if form == "compare" else "要旨"
+    prev_sum = reuse("summary") if job else None
+    if prev_sum and (prev_sum.get("edited") or caller is None):     # 人が直した要旨・LLM なしの調べ直しは残す
+        summary_sec = dict(prev_sum, heading=summary_heading)
+    else:
+        summary = ""
+        if with_facts:
+            body = "\n\n".join(f"## {x['heading']}\n{x['text'][:1200]}" for x in with_facts)
+            summary = llm_text(summary_prompt(body), 1, "要旨は LLM で書けませんでした")
+        if not summary:
+            why = "中止したため" if stopped else "LLM の回数の上限のため" if caller is not None else "LLM を使わずに作ったため"
+            firsts = [re.split(r"(?<=。)|\n", x["text"].strip().lstrip("-・ "), maxsplit=1)[0] for x in with_facts[:4]]
+            summary = (f"（{why}、要旨は各節の冒頭から作りました）\n" + "\n".join(f"- {s}" for s in firsts if s)) \
+                if firsts else "資料から、このテーマに答える事実は見つかりませんでした。"
+        summary_sec = _section("summary", summary_heading, "summary", mark_unsourced(clean_refs(summary, valid)))
 
     # 出典の番号を、報告書で引用した順（要旨 → 節）に振り直す（社内 S・外部 W それぞれ）。引用していない出典は後ろへ
-    seen = list(dict.fromkeys(_REF.findall("\n".join([summary] + [x["text"] for x in secs]))))
+    seen = list(dict.fromkeys(_REF.findall("\n".join([summary_sec["text"]] + [x["text"] for x in secs]))))
     order_refs = seen + [x for x in refs.values() if x not in seen]
     renum: dict[str, str] = {}
     counter = {"S": 0, "W": 0}
@@ -1304,24 +1853,15 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
 
     def apply(text: str) -> str:
         return _REF.sub(lambda m: f"[{renum.get(m.group(1), m.group(1))}]", text)
-    summary = apply(summary)
-    for x in secs:
+    for x in [summary_sec] + secs:
         x["text"] = apply(x["text"])
+        if x.get("original"):
+            x["original"] = apply(x["original"])
     refs = {k: renum[ref] for k, ref in sorted(refs.items(), key=lambda kv: _ref_sort(renum[kv[1]]))}
+    for x in secs:
+        for row in x.get("rows") or []:
+            row["refs"] = [refs[k] for k in row["keys"] if k in refs]
 
-    missing = []
-    for a in aspects:
-        if a.get("skip") and not any(f["aspect"] == a["id"] for f in facts):
-            missing.append(f"「{a['title']}」: 飛ばしました")
-        elif not any(f["aspect"] == a["id"] for f in facts):
-            missing.append(f"「{a['title']}」: 資料に答える記述が見つかりませんでした")
-        elif a.get("missing"):
-            missing.append(f"「{a['title']}」: {a['missing']}")
-        if a.get("cut"):
-            missing.append(f"「{a['title']}」: LLM の回数の上限のため、調べる段落を減らしました")
-        if a.get("web_note"):
-            missing.append(f"「{a['title']}」: {a['web_note']}"
-                           + ("。社内の資料だけで書きました" if a.get("web") and not a.get("web_facts") else ""))
     missing += list((r.get("external") or {}).get("notes") or [])
 
     chunks = load_chunks([k for k in refs if not k.startswith("web:")])
@@ -1352,21 +1892,23 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
     # 社外秘の段落を読んだ調査は、引用した出典が公開だけでも社外秘として扱う（「分からなかったこと」などは読んだ段落から書くため）
     report_sens = "internal" if r["sensitivity"] != "public" or any(s["sensitivity"] != "public" for s in sources) \
         else "public"
-    body = {"sections": [_section("summary", "要旨", "summary", summary)] + secs
+    body = {"sections": [summary_sec] + secs
             + [_section("missing", "資料で分からなかったこと", "missing",
                         "\n".join(f"- {m}" for m in missing) or "- （なし）")],
+            "form": form,
             "meta": {"calls": caller.used if caller is not None else r["calls"],
-                     "at": time.strftime("%Y-%m-%d %H:%M"), "stopped": stopped}}
-    kept = sum(len(v) for v in by.values())
+                     "at": time.strftime("%Y-%m-%d %H:%M"), "stopped": stopped,
+                     **({"job": job.get("label") or ""} if job else {})}}
     out = sent_of(rid)
-    stats = {"facts": len(facts), "dropped": len(facts_of(rid, verified=False)), "merged": len(facts) - kept,
+    stats = {"facts": len(facts), "dropped": len(facts_of(rid, verified=False)), "merged": 0,
              "sources": len(sources), "docs": len({s["doc_id"] for s in sources}),
-             "chunks": sum(int(a.get("chunks") or 0) for a in aspects), "rewrites": 0,
+             "chunks": sum(int(a.get("chunks") or 0) for a in aspects),
+             "rewrites": int((r.get("stats") or {}).get("rewrites") or 0) if job else 0,
              "web_facts": sum(1 for f in facts if f.get("origin") == "web"),
              "web_sources": sum(1 for s in sources if s.get("kind") == "web"),
              "sent_queries": sum(1 for x in out if x["kind"] == "search"),
              "sent_urls": sum(1 for x in out if x["kind"] == "fetch"),
-             "blocked": sum(1 for x in out if x["kind"] == "blocked")}
+             "blocked": sum(1 for x in out if x["kind"] == "blocked"), **form_stats}
     r.update(body=body, sources=sources, stats=stats, sensitivity=report_sens)
     _recompose(r)
     update(rid, report=r["report"], body=body, sources=sources, stats=r["stats"], sensitivity=report_sens,
@@ -1426,6 +1968,14 @@ def header_lines(r: dict) -> list[str]:
         out.append(f"目的: {r['purpose']}")
     if (r.get("origin") or {}).get("kind") == "chat":
         out.append(f"相談「{r['origin'].get('title', '')}」から始めた調査です")
+    plan = r.get("plan") or {}
+    if r.get("form") == "compare":
+        out.append(f"形: 比較表（対象 {len(plan_targets(r))}・項目 {len(plan.get('items') or [])}）")
+    elif r.get("form") == "timeline":
+        per = plan.get("period") or {}
+        out.append(f"形: 時系列（{plan.get('subject') or r['theme'][:40]}"
+                   + (f"・期間 {per.get('from') or '…'}〜{per.get('to') or '…'}" if per.get("from") or per.get("to") else "")
+                   + "）")
     out.append(f"範囲: {scope['full']}（{scope['docs']} 文書）・深さ: {DEPTHS[r['depth']]['label']}"
                f"・LLM {meta.get('calls', r['calls'])}/{r['budget']} 回・{meta.get('at', '')}".rstrip("・"))
     st = r.get("stats") or {}
@@ -1611,18 +2161,32 @@ def revert_section(rid: str, key: str) -> dict:
 
 
 def _material(r: dict, x: dict) -> str:
-    """書き直しに使う材料: 観点の節はその節の事実（いまの出典番号で）、要旨は各節の本文。"""
+    """書き直しに使う材料: 観点・対象の節はその節の事実（いまの出典番号で）、時期の節はその時期の出来事、
+    要旨は各節の本文（比較表は表も）。"""
+    secs = r["body"]["sections"]
     if x["kind"] == "summary":
-        return "\n\n".join(f"## {y['heading']}\n{y['text'][:1200]}" for y in r["body"]["sections"]
-                           if y["kind"] == "aspect" and _cited(y["text"]))
+        parts = [f"## 比較表\n{y['text'][:3000]}" for y in secs if y["kind"] == "table"]
+        parts += [f"## {y['heading']}\n{y['text'][:1200]}" for y in secs
+                  if y["kind"] in ("aspect", "period") and _cited(y["text"])]
+        return "\n\n".join(parts)
+    ref_of = {s.get("key") or s["chunk_id"]: s["ref"] for s in r["sources"]}
+    if x["kind"] == "period":
+        return "\n".join(f"- {row['date']}{forms.INFERRED if row.get('inferred') else ''}: {row['text'].rstrip('。')}。"
+                         + "".join(f"[{ref_of[k]}]" for k in row.get("keys") or [] if k in ref_of)
+                         for row in x.get("rows") or [])
     if x["kind"] != "aspect" or not x.get("aspect"):
         return ""
+    if r["form"] == "compare":
+        name = x.get("target") or x["heading"]
+        fs = sorted([f for f in facts_of(r["id"]) if (f.get("data") or {}).get("target") == name],
+                    key=lambda f: f.get("origin") == "web")
+        return "\n".join(f"- [{ref_of[fact_key(f)]}] 項目「{f['data']['item']}」: {f['data']['value']}"
+                         f"（引用: 「{f['quote'][:120]}」）" for f in fs[:24] if fact_key(f) in ref_of)
     aspects = r["plan"].get("aspects") or []
     by, _ = assign_facts(facts_of(r["id"]), aspects)
-    ref_of = {s.get("key") or s["chunk_id"]: s["ref"] for s in r["sources"]}
     fs = sorted(by.get(x["aspect"]) or [], key=lambda f: f.get("origin") == "web")
     return "\n".join(f"- [{ref_of[fact_key(f)]}] {f['claim']}（引用: 「{f['quote'][:120]}」）"
-                      for f in fs[:24] if fact_key(f) in ref_of)
+                     for f in fs[:24] if fact_key(f) in ref_of)
 
 
 def rewrite_section(rid: str, key: str, instruction: str, *, wait: bool = False) -> dict:
@@ -1634,6 +2198,8 @@ def rewrite_section(rid: str, key: str, instruction: str, *, wait: bool = False)
         x = _find(r, key)
         if x.get("busy"):
             raise ValueError("この節は書き直しの途中です")
+        if x["kind"] in ("table", "timeline", "missing"):
+            raise ValueError("この節はプログラムで組んだため、LLM では書き直せません（「直す」で手直しはできます）")
         material = _material(r, x)
         if not material:
             raise ValueError("この節には書き直しに使える事実がありません")
@@ -1764,30 +2330,43 @@ def run(rid: str, runner: "Runner") -> None:
     sens = data_sensitivity(allowed, doc_sens)
     llm = LLM(cfg)
     prof = choose_profile(llm, r["mode"], sens)
+    job = r.get("job") or {}
     if not allowed or not prof:
-        update(rid, status="failed", finished_at=db.now(),
-               error="範囲に調べられる文書がありません" if not allowed else no_llm_reason(llm, r["mode"], sens))
+        err = "範囲に調べられる文書がありません" if not allowed else no_llm_reason(llm, r["mode"], sens)
+        if job:                                  # 調べ直しができないだけ: 報告書はそのまま
+            _cancel_job(rid, note=f"{job.get('label') or '調べ直し'}をできませんでした: {err}")
+        else:
+            update(rid, status="failed", finished_at=db.now(), error=err)
         return
+    form = r["form"] if r["form"] in FORMS else "overview"
+    ids = set(job.get("aspects") or []) if job else None
+    budget = int(job.get("base") or 0) + int(job.get("allot") or 0) if job else r["budget"]
     resumed = r["status"] == "running"
     update(rid, status="running", started_at=r["started_at"] or db.now(), profile=prof, sensitivity=sens)
-    log(rid, "再開" if resumed else "開始",
-        f"{'ローカル' if prof == 'local' else 'クラウド'} LLM・上限 {r['budget']} 回（使用済み {r['calls']} 回）"
+    log(rid, "再開" if resumed else "調べ直し" if job else "開始",
+        (f"{job.get('label')}・この分の上限 {job.get('allot')} 回・" if job else "")
+        + f"{'ローカル' if prof == 'local' else 'クラウド'} LLM・上限 {budget} 回（使用済み {r['calls']} 回）"
         + ("・社外秘を含むためローカルだけで処理" if sens != "public" else ""))
 
     def check() -> None:
         if runner.stop_requested(rid):
             raise Stopped()
 
-    caller = Caller(rid, cfg, prof, r["budget"], r["calls"], check)
+    caller = Caller(rid, cfg, prof, budget, r["calls"], check)
     ctx = _search_ctx(r, cfg, sens)
     stopped = False
     warnings = list(r["warnings"])
     web_on = websearch.enabled(cfg)
     ext_per = web_calls(r["depth"]) if r["depth"] in DEPTHS else 1
+    items = list(r["plan"].get("items") or [])
+    job_items = [job["item"]] if job.get("kind") == "item" and job.get("item") else None
+    sent_chunks: set[str] = set()         # 比較表: 調査の中で LLM に渡した段落（同じ段落は 1 回だけ）
     try:
         materials = prepare_materials(rid, r, cfg, web_on, check)
         aspects = r["plan"].get("aspects") or []
         for idx, a0 in enumerate(aspects):
+            if ids is not None and a0["id"] not in ids:
+                continue
             plan_now = get(rid)["plan"].get("aspects") or []
             a = next((x for x in plan_now if x["id"] == a0["id"]), a0)
             if a.get("status") in ("done", "skipped"):
@@ -1795,8 +2374,10 @@ def run(rid: str, runner: "Runner") -> None:
             if a.get("skip"):
                 patch_aspect(rid, a["id"], status="skipped")
                 continue
-            rest = [x for x in plan_now[idx:] if not x.get("skip") and x.get("status") not in ("done", "skipped")]
-            writing = sum(1 for x in plan_now if not x.get("skip")) + 1        # 節ごと＋要旨
+            rest = [x for x in plan_now[idx:] if (ids is None or x["id"] in ids) and not x.get("skip")
+                    and x.get("status") not in ("done", "skipped")]
+            n_active = sum(1 for x in plan_now if not x.get("skip"))
+            writing = writing_calls(form, len(ids) if job and job.get("kind") != "item" else n_active)
             ext_of = {x["id"]: (web_on and bool(x.get("web"))) or bool(materials) for x in rest}
             ext_rest = ext_per * sum(1 for v in ext_of.values() if v)        # 外部の事実の分（観点ごと）
             free = caller.left - writing - ext_rest
@@ -1813,18 +2394,22 @@ def run(rid: str, runner: "Runner") -> None:
             caller.check = check_aspect
             caller.patient.check = check_aspect
             try:
-                res = research_aspect(rid, r, a, ctx, allowed, doc_sens, caller, allowance)
+                if form == "compare":
+                    res = research_target(rid, r, a, ctx, allowed, doc_sens, caller, allowance,
+                                          items=job_items or items, keep=bool(job_items), sent=sent_chunks)
+                else:
+                    res = research_aspect(rid, r, a, ctx, allowed, doc_sens, caller, allowance)
                 if ext_of.get(a["id"]):
                     ext_allow = min(ext_per, max(0, caller.left - writing - (ext_rest - ext_per)))
                     if ext_allow > 0:
-                        got = research_external(rid, r, a, cfg, materials, caller, ext_allow, web_on)
+                        got = research_external(rid, r, a, cfg, materials, caller, ext_allow, web_on, items=job_items)
                         res["facts"] = res.get("facts", 0) + got["facts"]
                         res["calls"] = res.get("calls", 0) + got["calls"]
                     else:
                         patch_aspect(rid, a["id"], web_note="LLM の回数の上限のため、外部の事実は調べませんでした")
             except Skipped:
                 patch_aspect(rid, a["id"], status="skipped")
-                log(rid, "指示", f"観点「{a['title']}」を飛ばしました")
+                log(rid, "指示", f"{FORMS[form]['unit']}「{a['title']}」を飛ばしました")
                 continue
             except Budget:
                 res = {"facts": len([f for f in facts_of(rid) if f["aspect"] == a["id"]]), "cut": True,
@@ -1832,6 +2417,8 @@ def run(rid: str, runner: "Runner") -> None:
             finally:
                 caller.check = check
                 caller.patient.check = check
+            if form == "compare":
+                res["facts"] = len(_target_facts(rid, a["title"]))
             patch_aspect(rid, a["id"], status="done", facts=res["facts"], chunks=res["chunks"],
                          missing=res["missing"], cut=bool(res["cut"]), calls=res.get("calls", 0))
         for w in ctx.warnings:
@@ -1841,17 +2428,174 @@ def run(rid: str, runner: "Runner") -> None:
         stopped = True
         for a in get(rid)["plan"].get("aspects") or []:
             if a.get("status") == "running":
-                patch_aspect(rid, a["id"], status="stopped")
-        log(rid, "中止", "調査を中止しました（集めた事実で報告書を作ります）")
+                patch_aspect(rid, a["id"], status="stopped" if not job else "done")
+        log(rid, "中止", f"{job.get('label') or '調査'}を中止しました（集めた事実で報告書を作ります）")
     if warnings != r["warnings"]:
         update(rid, warnings=warnings)
     if not stopped:
         log(rid, "執筆", f"報告書を書きます（残り {caller.left} 回）")
+    if job:
+        write_report(rid, None if stopped else caller, job=job)
+        done = get(rid)
+        w = list(done["warnings"])
+        if stopped:
+            w.append(f"{job.get('label') or '調べ直し'}は途中で中止しました（集めた事実で節を作りました）")
+        update(rid, status="done", job={}, finished_at=db.now(), warnings=list(dict.fromkeys(w)))
+        log(rid, "完了", f"{job.get('label') or '調べ直し'}: 事実 {done['stats'].get('facts', 0)} 件・"
+            f"LLM {caller.used - int(job.get('base') or 0)} 回（上限 {job.get('allot')} 回）")
+        return
     write_report(rid, None if stopped else caller, stopped=stopped)
     done = get(rid)
     update(rid, status="stopped" if stopped else "done", finished_at=db.now())
     log(rid, "完了" if not stopped else "中止",
         f"事実 {done['stats'].get('facts', 0)} 件・出典 {done['stats'].get('sources', 0)} 件・LLM {caller.used} 回")
+
+
+# ---------------------------------------------------------------- 調べ直し・追調査（終わった調査に足す）
+
+def _job_ready(rid: str) -> dict:
+    r = get(rid)
+    if not r:
+        raise LookupError("調査が見つかりません")
+    if r["status"] in ACTIVE:
+        raise ValueError("調査中・順番待ちのあいだは調べ直せません")
+    if not r["report"]:
+        raise ValueError("報告書ができてから調べ直せます")
+    r = ensure_body(r)
+    if not r["body"].get("sections"):
+        raise ValueError("この報告書は古い形式のため調べ直せません")
+    if any(x.get("busy") for x in r["body"]["sections"]):
+        raise ValueError("節の書き直しの途中です。終わってから調べ直してください")
+    return r
+
+
+def job_allot(r: dict, ids: list[str], kind: str, web_on: bool) -> int:
+    """調べ直し・追調査に割り当てる回数: job の観点の事実集め（項目を足すときは 1 回＋追加の検索）と外部の事実の分、
+    執筆（job の節＋要旨。項目を足すときはすべての対象の節＋要旨、時系列は時期の分＋要旨）。"""
+    depth = r["depth"] if r["depth"] in DEPTHS else "standard"
+    per = 0
+    for a in r["plan"].get("aspects") or []:
+        if a["id"] in ids:
+            per += (1 + DEPTHS[depth]["followups"]) if kind == "item" else aspect_calls(depth)
+            per += web_calls(depth) if needs_external(dict(a, skip=False), r["external"], web_on) else 0
+    n_active = sum(1 for a in r["plan"].get("aspects") or [] if not a.get("skip"))
+    return per + writing_calls(r["form"], n_active if kind == "item" else len(ids))
+
+
+def _start_job(r: dict, kind: str, ids: list[str], label: str, item: str = "") -> dict:
+    """job を登録して順番待ちに入れる（r["plan"] は呼ぶ側で直したもの）。"""
+    cfg = load_config()
+    allowed, doc_sens = scope_docs(r["scope"], r["mode"])
+    sens = data_sensitivity(allowed, doc_sens)
+    llm = LLM(cfg)
+    if not choose_profile(llm, r["mode"], sens):
+        raise ValueError(no_llm_reason(llm, r["mode"], sens))
+    allot = job_allot(r, ids, kind, websearch.enabled(cfg))
+    job = {"kind": kind, "aspects": ids, "item": item, "allot": allot, "base": int(r["calls"]), "label": label,
+           "at": db.now(), "prev": {a["id"]: a.get("status") for a in r["plan"].get("aspects") or [] if a["id"] in ids}}
+    for a in r["plan"].get("aspects") or []:
+        if a["id"] in ids:
+            a.update(status="waiting", skip=False, cut=False, web_note="")
+            if kind != "item":
+                a.update(missing="")
+    update(r["id"], plan=r["plan"], job=job, status="queued", queued_at=db.now(), error="",
+           budget=max(int(r["budget"]), int(r["calls"]) + allot))
+    return job
+
+
+def _cancel_job(rid: str, note: str = "") -> None:
+    """始まる前の job を取りやめる: 足した観点・項目を外し、観点の状態を戻す（報告書はそのまま）。"""
+    with db._write_lock:
+        r = get(rid)
+        job = r.get("job") or {}
+        plan = r["plan"]
+        if job.get("kind") == "add":
+            plan["aspects"] = [a for a in plan.get("aspects") or [] if a["id"] not in set(job.get("aspects") or [])]
+        elif job.get("kind") == "item" and job.get("item"):
+            plan["items"] = [x for x in plan.get("items") or [] if x != job["item"]]
+            for a in plan.get("aspects") or []:
+                a["question"] = target_question(a["title"], plan["items"])
+        prev = job.get("prev") or {}
+        for a in plan.get("aspects") or []:
+            if a["id"] in prev:
+                a["status"] = prev[a["id"]] or "done"
+        warnings = list(r["warnings"]) + ([note] if note else [])
+        update(rid, plan=plan, job={}, status="done", finished_at=db.now(), warnings=warnings)
+    log(rid, "中止", note or f"{job.get('label') or '調べ直し'}を取りやめました（報告書はそのままです）")
+
+
+def rerun_aspect(rid: str, aid: str) -> dict:
+    """観点 1 つ（比較表は対象 1 つ・時系列は出来事の種類 1 つ）を調べ直す。その観点の事実を集め直し、
+    その節と要旨だけを書き直す（ほかの観点の事実と節はそのまま）。回数はその観点の分だけ割り当てる。"""
+    with db._write_lock:
+        r = _job_ready(rid)
+        a = next((x for x in r["plan"].get("aspects") or [] if x["id"] == aid), None)
+        if not a:
+            raise LookupError(f"{FORMS.get(r['form'], FORMS['overview'])['unit']}が見つかりません")
+        job = _start_job(r, "rerun", [aid], f"「{a['title']}」の調べ直し")
+    log(rid, "調べ直し", f"「{a['title']}」を調べ直します（この分の上限 {job['allot']} 回）")
+    RUNNER.enqueue(rid)
+    return get(rid)
+
+
+def add_aspect(rid: str, body: dict) -> dict:
+    """終わった調査に観点を足して、その観点だけを調べる（追調査）。比較表は対象（列）か項目（行）、
+    時系列は拾う出来事の種類を足す。項目を足したときは、すべての対象でその項目だけを調べる。"""
+    with db._write_lock:
+        r = _job_ready(rid)
+        form = r["form"] if r["form"] in FORMS else "overview"
+        unit = FORMS[form]["unit"]
+        plan = r["plan"]
+        aspects = plan.setdefault("aspects", [])
+        cfg = load_config()
+        if form == "compare" and str(body.get("item") or "").strip():
+            got = clean_items([body["item"]])
+            items = plan.setdefault("items", [])
+            if not got:
+                raise ValueError("項目を入れてください")
+            item = got[0]
+            if any(forms._loose(item) == forms._loose(x) for x in items):
+                raise ValueError(f"項目「{item}」はもうあります（調べ直すときは対象の「調べ直す」を使ってください）")
+            if len(items) >= forms.ITEMS[1]:
+                raise ValueError(f"項目は {forms.ITEMS[1]} 個までです")
+            items.append(item)
+            for a in aspects:
+                a["question"] = target_question(a["title"], items)
+            ids = [a["id"] for a in aspects if not a.get("skip")]
+            if not ids:
+                raise ValueError("調べる対象がありません")
+            job = _start_job(r, "item", ids, f"項目「{item}」の追調査", item=item)
+            title = item
+        else:
+            title = re.sub(r"\s+", " ", str(body.get("title") or "")).strip()[:40]
+            if not title:
+                raise ValueError(f"足す{unit}を入れてください")
+            if any(forms._loose(title) == forms._loose(a["title"]) for a in aspects):
+                raise ValueError(f"「{title}」はもうあります（調べ直すときは「調べ直す」を使ってください）")
+            question = str(body.get("question") or "").strip()[:300]
+            if form == "compare":
+                if sum(1 for a in aspects if not a.get("skip")) >= forms.TARGETS[1]:
+                    raise ValueError(f"比べる対象は {forms.TARGETS[1]} つまでです")
+                raw = {"title": title, "question": target_question(title, plan.get("items") or []), "keywords": [title]}
+            elif form == "timeline":
+                if len(aspects) >= forms.EVENTS[1]:
+                    raise ValueError(f"拾う出来事の種類は {forms.EVENTS[1]} つまでです")
+                raw = {"title": title, "question": question or event_question(plan.get("subject") or r["theme"][:60],
+                                                                               title)}
+            else:
+                if len(aspects) >= MAX_ASPECTS:
+                    raise ValueError(f"観点は {MAX_ASPECTS} 個までです")
+                raw = {"title": title, "question": question or f"{r['theme'][:80]}について、{title}は？"}
+            raw.update(keywords=raw.get("keywords") or as_str_list(body.get("keywords") or [], limit=6, maxlen=40),
+                       web=bool(body.get("web")))
+            new = _clean_aspect(raw, len(aspects), {a["id"] for a in aspects})
+            fill_queries(r["theme"], [new], websearch.enabled(cfg))
+            aspects.append(new)
+            job = _start_job(r, "add", [new["id"]], f"「{title}」の追調査")
+    log(rid, "追調査", f"{'項目' if job['kind'] == 'item' else unit}「{title}」を足して調べます"
+        f"（この分の上限 {job['allot']} 回）")
+    RUNNER.enqueue(rid)
+    return get(rid)
 
 
 class Runner:
@@ -1919,9 +2663,19 @@ class Runner:
             except Exception as e:  # noqa: BLE001 - ワーカーは止めない
                 traceback.print_exc()
                 try:
-                    if facts_of(rid):
-                        write_report(rid, None, stopped=True)
-                    update(rid, status="failed", error=f"内部エラー: {e}", finished_at=db.now())
+                    job = (get(rid) or {}).get("job") or {}
+                    if job:             # 調べ直しの失敗: 前の報告書を残す
+                        try:
+                            write_report(rid, None, job=job)
+                        except Exception:  # noqa: BLE001
+                            traceback.print_exc()
+                        cur = get(rid)
+                        update(rid, status="done", job={}, finished_at=db.now(),
+                               warnings=list(cur["warnings"]) + [f"{job.get('label') or '調べ直し'}は内部エラーで止まりました: {e}"])
+                    else:
+                        if facts_of(rid):
+                            write_report(rid, None, stopped=True)
+                        update(rid, status="failed", error=f"内部エラー: {e}", finished_at=db.now())
                 except Exception:  # noqa: BLE001
                     traceback.print_exc()
             finally:
@@ -1956,15 +2710,16 @@ def resume() -> int:
 # ---------------------------------------------------------------- 画面・API 向け
 
 def progress_of(r: dict) -> float:
-    """一覧の小さな進み具合の棒（0〜1）: 観点の調査で 85%、節の執筆で残り。"""
+    """一覧の小さな進み具合の棒（0〜1）: 観点の調査で 85%、節の執筆で残り。調べ直しは job の観点だけで数える。"""
     if r["status"] in ("done", "stopped", "failed"):
         return 1.0
     if r["status"] != "running":
         return 0.03 if r["status"] == "planning" else 0.06
-    aspects = [a for a in r["plan"].get("aspects") or [] if not a.get("skip")] or [None]
+    ids = set((r.get("job") or {}).get("aspects") or [])
+    aspects = [a for a in r["plan"].get("aspects") or [] if not a.get("skip") and (not ids or a["id"] in ids)] or [None]
     done = sum(1 for a in aspects if a and a.get("status") in ("done", "skipped"))
     drafts = len(r["body"].get("sections") or []) if r["body"].get("draft") else 0
-    return round(min(0.99, 0.08 + 0.77 * done / len(aspects) + 0.15 * drafts / len(aspects)), 3)
+    return round(min(0.99, 0.08 + 0.77 * done / len(aspects) + 0.15 * min(1, drafts / len(aspects))), 3)
 
 
 def status_brief() -> dict:
@@ -1982,6 +2737,8 @@ def summary_row(r: dict) -> dict:
             "status_label": r["status_label"], "depth": r["depth"], "mode": r["mode"], "form": r["form"],
             "sensitivity": r["sensitivity"], "calls": r["calls"], "budget": r["budget"],
             "aspects": len(aspects), "aspects_done": sum(1 for a in aspects if a.get("status") in ("done", "skipped")),
+            "unit": FORMS.get(r["form"], FORMS["overview"])["unit"], "job": (r.get("job") or {}).get("label", ""),
+            "items": len(r["plan"].get("items") or []),
             "progress": progress_of(r), "origin": (r.get("origin") or {}).get("kind", ""),
             "writing": bool(r["body"].get("draft")) and r["status"] == "running",
             "created_at": r["created_at"], "updated_at": r["updated_at"], "finished_at": r["finished_at"]}
@@ -1993,6 +2750,8 @@ def list_all() -> dict:
     wc = websearch.settings(cfg)
     return {"research": rows, "depths": depth_catalog(cfg), "default_depth": cfg["research"]["depth"],
             "forms": FORMS, "form_hints": FORM_HINTS, "runner": RUNNER.status(),
+            "form_limits": {"targets": forms.TARGETS, "items": forms.ITEMS, "events": forms.EVENTS},
+            "event_suggest": forms.EVENT_SUGGEST, "generic_items": forms.GENERIC_ITEMS,
             "web": {"enabled": bool(wc.get("enabled")), "engine": wc.get("engine"), "max_urls": websearch.MAX_URLS,
                     "folder": websearch.FOLDER}}
 
@@ -2006,8 +2765,12 @@ def detail(rid: str) -> dict | None:
     web_on = websearch.enabled(cfg)
     aspects = [a for a in r["plan"].get("aspects") or [] if not a.get("skip")]
     r["scope_info"] = folders.describe_scope(r["scope"])
-    r["needed"] = calls_needed(r["depth"], len(aspects),
-                               sum(1 for a in aspects if needs_external(a, r["external"], web_on)))
+    r["needed"] = int(r["job"]["allot"]) if r.get("job") else \
+        calls_needed(r["depth"], len(aspects), sum(1 for a in aspects if needs_external(a, r["external"], web_on)),
+                     r["form"])
+    r["unit"] = FORMS.get(r["form"], FORMS["overview"])["unit"]
+    r["form_limits"] = {"targets": forms.TARGETS, "items": forms.ITEMS, "events": forms.EVENTS}
+    r["aspect_calls"] = aspect_calls(r["depth"]) if r["depth"] in DEPTHS else 0
     wc = websearch.settings(cfg)
     r["web"] = {"enabled": web_on, "engine": wc.get("engine"), "web_calls": web_calls(r["depth"]),
                 "pages": DEPTHS[r["depth"]]["web_pages"], "queries": DEPTHS[r["depth"]]["web_queries"],
@@ -2024,13 +2787,20 @@ def detail(rid: str) -> dict | None:
     r["queue_position"] = (RUNNER.status()["queue"].index(rid) + 1) if rid in RUNNER.status()["queue"] else 0
     facts = facts_of(rid, verified=None)
     chunks = load_chunks(list({f["chunk_id"] for f in facts}))
-    by, _ = assign_facts([f for f in facts if f["verified"]], r["plan"].get("aspects") or [])
-    used = {f["id"] for fs in by.values() for f in fs}       # 重なった事実は、点数の高い観点の節でだけ使う
+    if r["form"] == "overview":
+        by, _ = assign_facts([f for f in facts if f["verified"]], r["plan"].get("aspects") or [])
+        used = {f["id"] for fs in by.values() for f in fs}       # 重なった事実は、点数の高い観点の節でだけ使う
+    else:
+        used = {f["id"] for f in facts}
+    aid_of = {a["title"]: a["id"] for a in r["plan"].get("aspects") or []}
     ext = websearch.external_docs({f["doc_id"] for f in facts if f.get("origin") == "web"})
     return {"research": r, "log": logs(rid), "sent": sent_of(rid),
             "facts": [{"id": f["id"], "aspect": f["aspect"], "claim": f["claim"], "quote": f["quote"],
                        "verified": f["verified"], "dup": f["verified"] and f["id"] not in used,
                        "round": f["round"], "chunk_id": f["chunk_id"], "origin": f.get("origin") or "vault",
+                       "data": f.get("data") or {},
+                       "group": aid_of.get((f.get("data") or {}).get("target"), f["aspect"])
+                       if r["form"] == "compare" else f["aspect"],
                        "url": (ext.get(f["doc_id"]) or {}).get("final_url") or (ext.get(f["doc_id"]) or {}).get("url", ""),
                        "site": (ext.get(f["doc_id"]) or {}).get("site", ""),
                        "doc_id": f["doc_id"], "doc_title": (chunks.get(f["chunk_id"]) or {}).get("doc_title", ""),
@@ -2124,3 +2894,74 @@ def export_docx(rid: str) -> tuple[str, bytes]:
                     (s["locator"] if s["locator"] != s["doc_title"] else "")] for s in unused],
                   widths=[10, 50, 40])
     return _file_name(r, ".docx"), doc.save()
+
+
+_CELL_REFS = re.compile(r"\s*\[([SW]\d+)\]")
+
+
+def _split_cell(text: str) -> tuple[str, str, bool, bool]:
+    """表のマスの文を (値, 出典, 食い違いか, 空か) に分ける（人が手直しした表も読む）。"""
+    text = (text or "").strip()
+    conflict = text.startswith(CONFLICT)
+    refs = list(dict.fromkeys(_CELL_REFS.findall(text)))
+    value = _CELL_REFS.sub("", text).strip()
+    value = value.replace(" ／ ", "\n").replace("／", "\n")
+    return value, ", ".join(refs), conflict, value in ("", forms.EMPTY_CELL)
+
+
+def export_xlsx(rid: str) -> tuple[str, bytes]:
+    """(ファイル名, Excel の中身)。比較表の報告書だけ。シート「比較表」（マスの右に出典の列・〔食い違い〕は橙・
+    資料に記載なしは灰・見出し行を固定・下に違いの要旨）と「出典」（番号・種類・資料・箇所や URL・取得日・引用）。
+    社外秘の資料を使った報告書は、各ページの上とファイル名に社外秘の印を入れる。"""
+    from . import xlsx_writer as xw
+    r = _ready(rid)
+    if r["form"] != "compare":
+        raise ValueError("Excel で書き出せるのは比較表の報告書だけです")
+    secs = r["body"].get("sections") or []
+    table = next((x for x in secs if x["kind"] == "table"), None)
+    rows = forms.parse_table(table["text"]) if table else []
+    if len(rows) < 2:
+        raise ValueError("比較表が見つかりません")
+    internal = r["sensitivity"] != "public"
+    wb = xw.Workbook(header="【社外秘】社外へ出さないでください" if internal else "")
+    sh = wb.sheet("比較表")
+    head, body = rows[0], rows[1:]
+    targets = head[1:]
+    sh.row([r["title"] or r["theme"][:40]], xw.TITLE)
+    for line in header_lines(r):
+        sh.row([line], xw.NOTE)
+    if internal:
+        sh.row(["【社外秘】この表は社外秘の資料を含みます。社外へ出さないでください。"], xw.SECRET)
+    sh.row(["〔食い違い〕（橙）は資料によって値が違うマス、「資料に記載なし」（灰）は資料に無いマスです。"
+            "出典の番号はシート「出典」にあります。"], xw.NOTE)
+    sh.blank()
+    sh.row([head[0] or "項目"] + [x for t in targets for x in (t, f"{t} の出典")], xw.HEAD)
+    sh.freeze_row = len(sh.rows)
+    for row in body:
+        values, styles = [row[0]], [xw.HEAD]
+        for i in range(len(targets)):
+            value, refs, conflict, empty = _split_cell(row[i + 1] if i + 1 < len(row) else "")
+            values += [value or forms.EMPTY_CELL, refs]
+            styles += [xw.CONFLICT if conflict else xw.EMPTY if empty else xw.CELL, xw.CELL]
+        sh.row(values, styles=styles)
+    summary = next((x for x in secs if x["kind"] == "summary"), None)
+    if summary:
+        sh.blank()
+        sh.row([summary["heading"]], xw.HEAD)
+        for line in [x for x in summary["text"].split("\n") if x.strip()]:
+            sh.row([line.strip()], xw.NORMAL)
+    sh.widths = [18] + [w for _ in targets for w in (30, 10)]
+    src = wb.sheet("出典")
+    src.row(["出典"], xw.TITLE)
+    src.blank()
+    src.row(["番号", "種類", "資料", "箇所・URL", "取得日", "引用", "本文で引用"], xw.HEAD)
+    src.freeze_row = len(src.rows)
+    for s in sorted(r["sources"], key=lambda s: (not s.get("used"), _ref_sort(s["ref"]))):
+        web = s.get("kind") == "web"
+        kind = ("外部（依頼で渡したファイル）" if s.get("file") else f"外部（{s.get('site_type_label') or 'Web'}）") if web \
+            else "社内資料"
+        where = (s.get("url") or s.get("site") or "") if web else (s["locator"] if s["locator"] != s["doc_title"] else "")
+        src.row([s["ref"], kind, s["doc_title"], where, s.get("fetched") or "" if web else "",
+                 "\n".join(f"「{q}」" for q in s.get("quotes") or []), "はい" if s.get("used") else "いいえ"], xw.CELL)
+    src.widths = [7, 18, 32, 32, 12, 60, 10]
+    return _file_name(r, ".xlsx"), wb.save()

@@ -235,6 +235,7 @@ CREATE TABLE IF NOT EXISTS research (
   body TEXT NOT NULL DEFAULT '{}',
   origin TEXT NOT NULL DEFAULT '{}',
   external TEXT NOT NULL DEFAULT '{}',
+  job TEXT NOT NULL DEFAULT '{}',
   sources TEXT NOT NULL DEFAULT '[]',
   stats TEXT NOT NULL DEFAULT '{}',
   warnings TEXT NOT NULL DEFAULT '[]',
@@ -260,6 +261,7 @@ CREATE TABLE IF NOT EXISTS research_facts (
   verified INTEGER NOT NULL DEFAULT 1,
   why TEXT NOT NULL DEFAULT '{}',
   origin TEXT NOT NULL DEFAULT 'vault',
+  data TEXT NOT NULL DEFAULT '{}',
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rf_research ON research_facts(research_id, aspect);
@@ -362,8 +364,13 @@ def _migrate(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE research ADD COLUMN origin TEXT NOT NULL DEFAULT '{}'")
     if "external" not in rcols:          # v0.14.0: 依頼で渡した URL・ファイル
         c.execute("ALTER TABLE research ADD COLUMN external TEXT NOT NULL DEFAULT '{}'")
-    if "origin" not in {r[1] for r in c.execute("PRAGMA table_info(research_facts)")}:   # vault / web
+    if "job" not in rcols:               # v0.15.0: 調べ直し・追調査（終わった調査で一部の観点だけ調べる）
+        c.execute("ALTER TABLE research ADD COLUMN job TEXT NOT NULL DEFAULT '{}'")
+    fcols = {r[1] for r in c.execute("PRAGMA table_info(research_facts)")}
+    if "origin" not in fcols:            # vault / web
         c.execute("ALTER TABLE research_facts ADD COLUMN origin TEXT NOT NULL DEFAULT 'vault'")
+    if "data" not in fcols:              # v0.15.0: 形ごとの中身（比較表: 対象・項目・値、時系列: 日付）
+        c.execute("ALTER TABLE research_facts ADD COLUMN data TEXT NOT NULL DEFAULT '{}'")
     c.execute("CREATE INDEX IF NOT EXISTS idx_em_reading ON entity_mentions(reading_id)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_rm_reading ON relation_mentions(reading_id)")
     if not c.execute("SELECT 1 FROM meta WHERE key='readings_v1'").fetchone():

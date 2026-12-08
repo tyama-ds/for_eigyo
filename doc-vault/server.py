@@ -596,13 +596,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def _research_export(self, rid: str, fmt: str) -> None:
-        if fmt not in ("md", "docx"):
-            self._json({"error": "書き出せる形式は docx（Word）と md（Markdown）です"}, 400)
+        if fmt not in ("md", "docx", "xlsx"):
+            self._json({"error": "書き出せる形式は docx（Word）・xlsx（Excel。比較表だけ）・md（Markdown）です"}, 400)
             return
         try:
             if fmt == "docx":
                 name, body = research.export_docx(rid)
                 ctype = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            elif fmt == "xlsx":
+                name, body = research.export_xlsx(rid)
+                ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             else:
                 name, text = research.export_markdown(rid)
                 body, ctype = text.encode("utf-8"), "text/markdown; charset=utf-8"
@@ -622,7 +625,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _research_post(self, parts: list[str], body: dict) -> None:
         """調査の操作: 依頼（計画を作る）・計画を直す（観点を飛ばす）・始める・止める・削除・名前を変える・
-        報告書について相談する・節を直す（PUT /sections/{key}）・戻す（/revert）・書き直す（/rewrite）。"""
+        報告書について相談する・節を直す（PUT /sections/{key}）・戻す（/revert）・書き直す（/rewrite）・
+        観点を足して追調査（/aspects）・観点 1 つを調べ直す（/aspects/{id}/rerun）。"""
         try:
             if len(parts) == 2:
                 self._json({"research": research.create(body)})
@@ -636,6 +640,16 @@ class Handler(BaseHTTPRequestHandler):
                     research.revert_section(rid, key)
                 elif len(parts) == 5 and "text" in body:
                     research.edit_section(rid, key, str(body.get("text") or ""))
+                else:
+                    self._json({"error": "不明な操作です"}, 400)
+                    return
+                self._json({"research": research.detail(rid)["research"]})
+                return
+            if action == "aspects" and len(parts) in (4, 6):
+                if len(parts) == 6 and parts[5] == "rerun":
+                    research.rerun_aspect(rid, parts[4])
+                elif len(parts) == 4:
+                    research.add_aspect(rid, body)
                 else:
                     self._json({"error": "不明な操作です"}, 400)
                     return

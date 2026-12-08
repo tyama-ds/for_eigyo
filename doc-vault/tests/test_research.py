@@ -96,8 +96,10 @@ class TestParts(unittest.TestCase):
         self.assertEqual(research.guess_form("熱処理炉の不具合の経緯"), "timeline")
         self.assertEqual(research.guess_form("新製品はいつ出荷されたか"), "timeline")
         self.assertEqual(research.guess_form("いつもの点検の手順"), "overview")
-        self.assertEqual(research.usable_form("compare"), "overview")      # 比較表・時系列は v0.14.0 から
+        self.assertEqual(research.usable_form("compare"), "compare")       # 比較表・時系列は v0.15.0 から
+        self.assertEqual(research.usable_form("timeline"), "timeline")
         self.assertEqual(research.usable_form("overview"), "overview")
+        self.assertEqual(research.usable_form("mindmap"), "overview")
 
     def test_assign_facts_uses_each_fact_once(self):
         def fact(fid, aspect, chunk, claim, quote, score):
