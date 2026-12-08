@@ -718,3 +718,67 @@ select.inline-select { max-width: 100%; }
   .rs-sum-open { margin-left: 0; }
   .kbd-hint { display: none; }
 }
+
+/* 外部の事実（Web）: 出典 W1 は緑みの色・食い違いの印・サイトの種類・外へ送ったもの */
+.cite.web, .source .ref.web { background: #12352f; color: #5eead4; }
+.cite.web:hover { background: #5eead4; color: #0b1220; }
+.source.web { border-style: dashed; }
+.source.web:hover { border-color: #5eead4; }
+.conflict { font-size: 11px; font-weight: 600; color: #fca5a5; background: #3a1d24; border: 1px solid #f87171; border-radius: 6px;
+  padding: 0 5px; margin-right: 3px; vertical-align: 1px; }
+.rs-site { display: inline-block; font-size: 10px; border: 1px solid var(--border); border-radius: 6px; padding: 0 5px; color: var(--muted);
+  vertical-align: 1px; white-space: nowrap; }
+.rs-site.st-gov { color: #93c5fd; border-color: #3b5b8f; }
+.rs-site.st-standards { color: #c4b5fd; border-color: #5b4b9a; }
+.rs-site.st-company { color: #86efac; border-color: #2f6b47; }
+.rs-site.st-news { color: #fcd34d; border-color: #7a5d12; }
+.rs-src-h { font-size: 13px; margin: 10px 0 2px; color: var(--muted); }
+.rs-src-list li { overflow-wrap: anywhere; }
+.rs-url { font-size: 12px; display: block; margin: 1px 0 2px 34px; overflow-wrap: anywhere; }
+.viewer-ext { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; padding: 6px 14px; font-size: 12px;
+  border-bottom: 1px solid var(--border); background: #12302b; }
+.rs-f-web { font-size: 11px; color: #5eead4; border: 1px solid #2a6b60; border-radius: 8px; padding: 0 6px; }
+.rs-asp-web { font-size: 12px; margin: -2px 0 4px; }
+.rs-asp-wb { font-size: 12px; }
+.rs-sent summary { font-weight: 600; }
+.rs-sent-table th { text-align: left; color: var(--muted); font-weight: 500; font-size: 11px; }
+.rs-sent-table tr.not-sent td { color: var(--muted); }
+.rs-sent-v { overflow-wrap: anywhere; }
+/* 依頼: 外部の資料 */
+.rs-ext { display: flex; flex-direction: column; gap: 6px; }
+.rs-ext #rs-urls { width: 100%; resize: vertical; font-size: 13px; }
+.rs-ext-files { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+.rs-ext-files:empty { display: none; }
+.rs-ext-files li { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 3px 8px; border: 1px solid var(--border); border-radius: 8px; }
+.rs-ext-files li.bad { border-color: var(--ng); }
+.rs-ext-files li.bad .muted { color: var(--ng); }
+.rs-x { margin-left: auto; background: none; border: 1px solid transparent; color: var(--muted); border-radius: 6px; cursor: pointer; padding: 0 6px; }
+.rs-x:hover, .rs-x:focus-visible { color: var(--ng); border-color: var(--ng); }
+.rs-web-est { color: #5eead4 !important; }
+/* 計画: 社内だけ／社内＋Web・検索語・送らない語 */
+.rs-card-web { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; margin-top: 3px; }
+.rs-webseg .seg { padding: 2px 10px; font-size: 12px; }
+.rs-webseg .seg.on[data-webset$=":1"] { background: #5eead4; }
+.rs-wqs { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.rs-wq { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid #2a6b60; color: #a7f3d0; overflow-wrap: anywhere; }
+.rs-wq.blocked { border-color: var(--ng); color: #fca5a5; background: #3a1d24; text-decoration: line-through; text-decoration-color: rgba(248, 113, 113, .6); }
+.rs-allow { font-size: 11px; background: none; border: 1px dashed var(--ng); color: #fca5a5; border-radius: 999px; padding: 1px 8px; cursor: pointer; }
+.rs-allow:hover, .rs-allow:focus-visible { background: #3a1d24; }
+.rs-guard-note { margin: 6px 0; padding: 7px 10px; border: 1px solid var(--ng); border-radius: 8px; background: #2a1820; font-size: 13px; }
+.rs-plan-ext:empty { display: none; }
+.rs-plan-ext .hint { margin: 4px 0; }
+.rs-mats { margin: 6px 0; font-size: 13px; }
+.rs-mats summary { cursor: pointer; color: var(--muted); }
+.rs-mats ul { margin: 4px 0; padding-left: 18px; }
+.rs-mats li { overflow-wrap: anywhere; }
+.rs-e-web { display: flex; flex-direction: column; gap: 3px; margin-top: 2px; }
+.rs-e-wq { width: 100%; font-size: 13px; resize: vertical; }
+/* 設定: 外部の事実（Web） */
+.rw-on { font-weight: 600; }
+.rw-body { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.rw-body.dim { opacity: .55; }
+.rw-body #rw-proxy_url, .rw-body #rw-allow_terms { width: 100%; }
+.rw-test input { flex: 1; min-width: 0; }
+.rw-test-result { font-size: 13px; }
+.rw-hit { font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; }
+#web-card.flash { animation: scopeflash 1.6s ease-out; }

@@ -30,7 +30,7 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 from docvault import (__version__, config, db, decision_api, entitydict, folders, graph, rag,  # noqa: E402
-                      ragopts, readings, research, speech)
+                      ragopts, readings, research, speech, websearch)
 from docvault.extract import SUPPORTED  # noqa: E402
 from docvault.indexer import ALL_STAGES, INDEXER, register_upload, resume_pending  # noqa: E402
 from docvault.llm import LLM, LLMError  # noqa: E402
@@ -649,8 +649,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if action == "rename":
                 r = research.rename(rid, str(body.get("title") or ""))
-            elif action == "plan":
-                r = research.edit_plan(rid, body)
+            elif action == "plan":         # 計画の画面: 送らない検索語の印（guard）も返す
+                research.edit_plan(rid, body)
+                r = research.detail(rid)["research"]
             elif action == "start":
                 r = research.start(rid)
             elif action == "stop":
@@ -764,6 +765,19 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 r = {"error": "不明な操作です"}
             self._json(r, 400 if "error" in r else 200)
+        elif route == "/api/research/web/test":
+            # 設定画面の「試しに検索する」: 入れた検索語 1 つだけを送る（画面の未保存の値で試せる）
+            cfg = config.load_config()
+            web = body.get("web") if isinstance(body.get("web"), dict) else {}
+            if web:
+                cfg = dict(cfg, research=dict(cfg["research"], web=dict(cfg["research"]["web"], **{
+                    k: v for k, v in web.items() if k in ("engine", "searxng_url", "searxng_direct",
+                                                          "use_proxy", "proxy_url")})))
+            query = str(body.get("query") or "").strip()[:200]
+            if not query:
+                self._json({"error": "検索語を入れてください"}, 400)
+            else:
+                self._json(websearch.try_search(cfg, query))
         elif route == "/api/research" or (len(parts) in (4, 5, 6) and parts[:2] == ["api", "research"]):
             self._research_post(parts, body)
         elif route == "/api/chats":

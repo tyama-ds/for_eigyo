@@ -13,6 +13,12 @@
      引用の確認: 引用が段落の本文にあるかを文字列で確かめ、無い事実は捨てる（作り話を報告書に入れない）
      追加の検索: まだ分からないことがあり、深さの回数が残っていれば、次の検索文で上をもう一度
 
+外部の事実（v0.14.0）: 「社内＋Web」の観点は、社内の資料を調べた後に Web を検索してページを取り（websearch.py。
+外へ出るのは検索語と URL だけ）、「外部資料」フォルダに保存したページから同じように事実と引用を抜き出して、
+引用をページの本文で確かめる。依頼で渡した URL・ファイルは、すべての観点の材料にする。外部の出典は W1 のように
+社内（S1）と分けて番号を振り、節は社内の事実を先に書いて外部の事実で補う。食い違えば両方を書いて〔食い違い〕の印。
+社外秘の文書にしか出ない語を含む検索語は送らない。検索できなくても社内の資料だけで報告書まで作る。
+
 執筆: 観点ごとの節（LLM 1 回ずつ）と要旨（1 回）。各文に出典の印 [S1] を付けさせ、印の無い文には
 「〔出典なし〕」を付ける。同じ事実が複数の観点で見つかったら、点数の高い観点の節でだけ使う（要旨は除く）。
 報告書は節の並び（body: 要旨・観点ごとの節・資料で分からなかったこと）で持ち、画面・Markdown・Word はここから作る。
@@ -39,26 +45,30 @@ import traceback
 import unicodedata
 from collections import deque
 
-from . import db, folders, rag
+from . import db, folders, rag, websearch
 from .config import RESEARCH_DEPTHS, load_config
 from .llm import LLM, LLMError
 from .retrieval import load_chunks
 from .textutil import as_str_list
 
-DEPTHS: dict[str, dict] = {
-    "shallow": {"label": "浅い", "aspects": 4, "chunks": 6, "followups": 0},
-    "standard": {"label": "標準", "aspects": 6, "chunks": 12, "followups": 1},
-    "deep": {"label": "深い", "aspects": 8, "chunks": 12, "followups": 2},
+DEPTHS: dict[str, dict] = {   # web_*: 「社内＋Web」の観点で取るページ・読む段落・送る検索語の数
+    "shallow": {"label": "浅い", "aspects": 4, "chunks": 6, "followups": 0,
+                "web_pages": 3, "web_chunks": 6, "web_queries": 1},
+    "standard": {"label": "標準", "aspects": 6, "chunks": 12, "followups": 1,
+                 "web_pages": 5, "web_chunks": 6, "web_queries": 2},
+    "deep": {"label": "深い", "aspects": 8, "chunks": 12, "followups": 2,
+             "web_pages": 5, "web_chunks": 12, "web_queries": 2},
 }
 BATCH = 6                 # 事実の抜き出し 1 回で渡す段落の数
 FOLLOW_CHUNKS = 6         # 追加の検索 1 回で確かめる段落の数
 MAX_ASPECTS = 12
 PER_CHUNK = 3             # 1 段落から抜き出す事実の数の上限
 SECONDS_PER_CALL = {"local": 20, "cloud": 4}     # 時間の目安（1 回あたり）
+WEB_SECONDS = 10          # 「社内＋Web」の観点 1 つの検索とページの取得にかかる時間の目安
 FORMS = {   # 報告書の形。ready でない形は次の版で使えるようになる（依頼画面では見本だけ出す）
     "overview": {"label": "概要", "desc": "要旨と観点ごとの節", "ready": True},
-    "compare": {"label": "比較表", "desc": "対象 × 項目の表", "ready": False, "since": "v0.14.0"},
-    "timeline": {"label": "時系列", "desc": "出来事を日付順に", "ready": False, "since": "v0.14.0"},
+    "compare": {"label": "比較表", "desc": "対象 × 項目の表", "ready": False, "since": "v0.15.0"},
+    "timeline": {"label": "時系列", "desc": "出来事を日付順に", "ready": False, "since": "v0.15.0"},
 }
 # テーマの言葉から向いている形を選ぶ（画面も同じ式を使う）
 FORM_HINTS = {"compare": r"比較|比べ|違い|差異|対比|\b[Vv][Ss]\b|ＶＳ",
@@ -67,6 +77,7 @@ STATUS_LABEL = {"planning": "計画を作成中", "plan": "計画待ち", "queue
                 "done": "完了", "stopped": "中止", "failed": "失敗"}
 ACTIVE = ("planning", "queued", "running")
 NO_SOURCE = "〔出典なし〕"
+CONFLICT = "〔食い違い〕"     # 社内資料と外部で値や日付が食い違う文の頭に付ける
 SYSTEM_JSON = "指示された JSON だけを出力してください。"
 SYSTEM_WRITE = "あなたは社内文書の調査報告書を書く担当者です。与えられた事実だけを使い、日本語で簡潔に書きます。"
 
@@ -83,9 +94,15 @@ PLAN_PROMPT = """[TASK:research_plan]
 
 # 出力
 次の JSON だけを出力してください。観点は {n} 個。
-{{"title": "調査の題名（25 字以内）", "aspects": [{{"title": "報告書の節の見出し（15 字以内）", "question": "文書で調べる質問", "keywords": ["検索語（固有名詞・型番・専門用語）"]}}]}}
+{{"title": "調査の題名（25 字以内）", "aspects": [{{"title": "報告書の節の見出し（15 字以内）", "question": "文書で調べる質問", "keywords": ["検索語（固有名詞・型番・専門用語）"]{web_schema}}}]}}
 - 観点は互いに重ならないように、テーマ全体を覆うように分けます
-- question は単独で意味の通る質問にします（「それ」などの代名詞を使わない）"""
+- question は単独で意味の通る質問にします（「それ」などの代名詞を使わない）{web_rules}"""
+
+PLAN_WEB_SCHEMA = ', "web": true, "web_queries": ["Web で調べる検索語"]'
+PLAN_WEB_RULES = """
+- web は、社外の情報（市場・競合・規格・法規・技術動向・公的な統計など）が要る観点だけ true にします
+- web_queries は Web 検索に使う検索語（1〜2 個）。テーマと観点の質問の言葉だけで作り、上の文書の題名・要約にある
+  固有名詞（顧客名・社内の型番・案件名・人名など）は入れません。web が false なら空にします"""
 
 EXTRACT_PROMPT = """[TASK:research_extract]
 調査の観点（質問）に答える事実を、次の段落から抜き出してください。
@@ -114,13 +131,17 @@ SECTION_PROMPT = """[TASK:research_section]
 # この節で答える問い
 {question}
 
-# 事実（先頭の [S1] などが出典の番号）
+# 事実（先頭の [S1] などが出典の番号。S は社内資料、W は外部（Web のページなど））
 {facts}
 
 # 書き方
 - 3〜8 文。経緯や一覧は箇条書きにしてもよい。見出しは付けない
-- 各文の末尾に、根拠にした事実の出典番号を [S1] のように付ける（複数可）
-- 事実に無いことは書かない。事実どうしが食い違うときは両方を書く"""
+- 各文の末尾に、根拠にした事実の出典番号を [S1] や [W1] のように付ける（複数可）
+- 事実に無いことは書かない。事実どうしが食い違うときは両方を書く{web_rules}"""
+
+SECTION_WEB_RULES = """
+- 社内資料（S）の事実を先に書き、外部（W）の事実はそれを補う形で後に書く
+- 社内資料と外部で数値・日付などが食い違うときは、両方を書き、その文の頭に〔食い違い〕を付ける"""
 
 SUMMARY_PROMPT = """[TASK:research_summary]
 次の調査報告書の各節を読み、報告書の冒頭に置く要旨を書いてください。
@@ -133,7 +154,7 @@ SUMMARY_PROMPT = """[TASK:research_summary]
 
 # 書き方
 - 3〜5 文。テーマへの答えになる要点を先に書く。見出しは付けない
-- 各文の末尾に、節に付いている出典番号を [S1] のように残す
+- 各文の末尾に、節に付いている出典番号を [S1] や [W1] のように残す
 - 節に書かれていないことは書かない"""
 
 GENERIC_ASPECTS = [
@@ -163,10 +184,32 @@ def budget_for(cfg: dict, depth: str) -> int:
     return int(cfg.get("research", {}).get(f"calls_{depth}") or 26)
 
 
-def calls_needed(depth: str, n_aspects: int) -> int:
-    """深さと観点の数から、上限に当たらないときの呼び出し回数（計画 1・抜き出し・追加の検索・節・要旨 1）。"""
+def web_calls(depth: str) -> int:
+    """外部の事実を調べる観点 1 つで増える呼び出しの回数（ページの段落からの抜き出し）。"""
+    return math.ceil(DEPTHS[depth]["web_chunks"] / BATCH)
+
+
+def calls_needed(depth: str, n_aspects: int, n_external: int = 0) -> int:
+    """深さと観点の数から、上限に当たらないときの呼び出し回数（計画 1・抜き出し・追加の検索・節・要旨 1）。
+    n_external は外部の事実を調べる観点の数（「社内＋Web」の観点。URL・ファイルを渡したときはすべての観点）。"""
     d = DEPTHS[depth]
-    return 1 + n_aspects * (math.ceil(d["chunks"] / BATCH) + d["followups"]) + n_aspects + 1
+    return 1 + n_aspects * (math.ceil(d["chunks"] / BATCH) + d["followups"]) + n_aspects + 1 \
+        + n_external * web_calls(depth)
+
+
+def has_materials(external: dict, web_on: bool) -> bool:
+    ext = external or {}
+    return bool(ext.get("doc_ids") or (web_on and ext.get("urls")))
+
+
+def needs_external(a: dict, external: dict, web_on: bool) -> bool:
+    return not a.get("skip") and ((web_on and bool(a.get("web"))) or has_materials(external, web_on))
+
+
+def total_budget(cfg: dict, depth: str, aspects: list[dict], external: dict) -> int:
+    """深さの上限に、外部の事実の分（観点ごとの抜き出し）を足した上限。"""
+    web_on = websearch.enabled(cfg)
+    return budget_for(cfg, depth) + sum(1 for a in aspects if needs_external(a, external, web_on)) * web_calls(depth)
 
 
 def depth_catalog(cfg: dict) -> list[dict]:
@@ -174,15 +217,20 @@ def depth_catalog(cfg: dict) -> list[dict]:
     for key in RESEARCH_DEPTHS:
         d = DEPTHS[key]
         calls = budget_for(cfg, key)
+        extra = d["aspects"] * web_calls(key)        # すべての観点で Web を使ったときに増える回数
         out.append({"id": key, "label": d["label"], "aspects": d["aspects"], "chunks": d["chunks"],
-                    "followups": d["followups"], "calls": calls,
-                    "minutes": {p: max(1, round(calls * s / 60)) for p, s in SECONDS_PER_CALL.items()}})
+                    "followups": d["followups"], "calls": calls, "web_calls": extra, "web_per": web_calls(key),
+                    "web_pages": d["web_pages"],
+                    "minutes": {p: max(1, round(calls * s / 60)) for p, s in SECONDS_PER_CALL.items()},
+                    "web_minutes": {p: max(1, round((extra * s + d["aspects"] * WEB_SECONDS) / 60))
+                                    for p, s in SECONDS_PER_CALL.items()}})
     return out
 
 
 # ---------------------------------------------------------------- 保存
 
-JSON_FIELDS = {"scope": {}, "plan": {}, "sources": [], "stats": {}, "warnings": [], "body": {}, "origin": {}}
+JSON_FIELDS = {"scope": {}, "plan": {}, "sources": [], "stats": {}, "warnings": [], "body": {}, "origin": {},
+               "external": {}}
 
 
 def _row(r) -> dict:
@@ -216,6 +264,18 @@ def update(rid: str, **fields) -> None:
 def log(rid: str, stage: str, text: str) -> None:
     db.write("INSERT INTO research_log(research_id,at,stage,text) VALUES(?,?,?,?)",
              (rid, db.now(), stage, text[:500]))
+
+
+def sent(rid: str, kind: str, aspect: str, value: str, *, engine: str = "", ok: bool = True, note: str = "") -> None:
+    """外へ送ったもの（kind: search=検索語・fetch=URL）と、送らなかったもの（blocked=社外秘の語を含む検索語・
+    skipped=社内のアドレスの URL）を記録する。報告書の画面の「外へ送ったもの」で見られる。"""
+    db.write("INSERT INTO research_sent(research_id,at,kind,aspect,value,engine,ok,note) VALUES(?,?,?,?,?,?,?,?)",
+             (rid, db.now(), kind, aspect, value[:500], engine, int(bool(ok)), note[:300]))
+
+
+def sent_of(rid: str) -> list[dict]:
+    return [dict(r, ok=bool(r["ok"])) for r in db.query(
+        "SELECT at,kind,aspect,value,engine,ok,note FROM research_sent WHERE research_id=? ORDER BY at, rowid", (rid,))]
 
 
 def logs(rid: str, limit: int = 300) -> list[dict]:
@@ -345,8 +405,10 @@ def _clean_aspect(a: dict, n: int, used_ids: set[str]) -> dict | None:
     if not re.fullmatch(r"a\d{1,3}", aid) or aid in used_ids:
         aid = next(f"a{i}" for i in range(1, 1000) if f"a{i}" not in used_ids)
     used_ids.add(aid)
+    web = a.get("web") is True or str(a.get("web")).lower() == "true"
     return {"id": aid, "title": title or question[:20], "question": question,
             "keywords": as_str_list(a.get("keywords") or [], limit=6, maxlen=40),
+            "web": web, "web_queries": as_str_list(a.get("web_queries") or [], limit=3, maxlen=80) if web else [],
             "status": "waiting", "skip": False}
 
 
@@ -404,19 +466,56 @@ def create(body: dict) -> dict:
     allowed, doc_sens = scope_docs(scope, mode)
     if not allowed:
         raise ValueError("範囲に調べられる文書がありません（文書を取り込むか、範囲・モードを見直してください）")
+    external = clean_external(body.get("external"), cfg)
     rid = db.new_id("r")
     t = db.now()
     origin = _origin(body)
     db.write("INSERT INTO research(id,title,theme,purpose,scope,form,depth,mode,status,budget,sensitivity,"
-             "auto_start,origin,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             "auto_start,origin,external,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
              (rid, theme.replace("\n", " ")[:40], theme, str(body.get("purpose") or "").strip()[:300],
               json.dumps(scope, ensure_ascii=False), form, depth, mode, "planning", budget_for(cfg, depth),
               data_sensitivity(allowed, doc_sens), int(bool(body.get("auto_start"))),
-              json.dumps(origin, ensure_ascii=False), t, t))
+              json.dumps(origin, ensure_ascii=False), json.dumps(external, ensure_ascii=False), t, t))
     log(rid, "依頼", f"テーマ「{theme[:80]}」・{DEPTHS[depth]['label']}・範囲 {len(allowed)} 文書"
-        + (f"・相談「{origin['title'][:30]}」から" if origin else ""))
+        + (f"・相談「{origin['title'][:30]}」から" if origin else "")
+        + (f"・指定資料（URL {len(external['urls'])} 件・ファイル {len(external['doc_ids'])} 件）"
+           if external["urls"] or external["doc_ids"] else ""))
     _start_planning(rid)
     return get(rid)
+
+
+def clean_external(value, cfg: dict, old: dict | None = None) -> dict:
+    """依頼で渡した URL（最大 10 件）・ファイル（取り込み済みの文書）。URL は Web を入れたときだけ受け付ける。"""
+    value = value if isinstance(value, dict) else {}
+    old = dict(old or {})
+    urls: list[str] = []
+    for u in value.get("urls") or [] if isinstance(value.get("urls"), list) else []:
+        u = str(u or "").strip()
+        if not u:
+            continue
+        try:
+            u = websearch.check_url(u)
+        except websearch.WebError as e:
+            raise ValueError(str(e)) from e
+        if u not in urls:
+            urls.append(u)
+    if len(urls) > websearch.MAX_URLS:
+        raise ValueError(f"URL は {websearch.MAX_URLS} 件までです")
+    if urls and not websearch.enabled(cfg):
+        raise ValueError("URL を使うには、設定 › 調査 › 外部の事実 で Web 検索を入れてください")
+    ids = []
+    for d in value.get("doc_ids") or [] if isinstance(value.get("doc_ids"), list) else []:
+        d = str(d or "")
+        doc = db.get_doc(d) if d and d not in ids else None
+        if not doc:
+            continue
+        if doc.get("sensitivity") != "public":      # 外部の資料は公開の文書だけ（社外秘は範囲に入れて調べる）
+            raise ValueError(f"「{doc['title'][:40]}」は社外秘の文書のため、外部の資料には使えません。"
+                             "社外秘の資料は調べる範囲に入れてください")
+        websearch.register_file(d)
+        ids.append(d)
+    return {"urls": urls, "doc_ids": ids[:20], "fetched": dict(old.get("fetched") or {}),
+            "notes": list(old.get("notes") or [])}
 
 
 def _start_planning(rid: str) -> None:
@@ -457,11 +556,14 @@ def make_plan(rid: str) -> None:
     if not allowed:
         update(rid, status="failed", error="範囲に調べられる文書がありません")
         return
+    web_on = websearch.enabled(cfg)
     if prof:
         docs, n_docs = _doc_lines(allowed)
         form = FORMS[r["form"]]
         prompt = PLAN_PROMPT.format(theme=r["theme"], purpose=r["purpose"] or "（指定なし）", form=form["label"],
-                                    form_desc=form["desc"], n_docs=n_docs, docs=docs, n=n)
+                                    form_desc=form["desc"], n_docs=n_docs, docs=docs, n=n,
+                                    web_schema=PLAN_WEB_SCHEMA if web_on else "",
+                                    web_rules=PLAN_WEB_RULES if web_on else "")
         caller = Caller(rid, cfg, prof, max(1, r["budget"]), 0, lambda: None)
         try:
             data, info = caller.json(prompt, sensitivity=sens)
@@ -479,14 +581,28 @@ def make_plan(rid: str) -> None:
         warnings.append(no_llm_reason(llm, r["mode"], sens))
     if not aspects:
         aspects = generic_aspects(r["theme"], n)
+    fill_queries(r["theme"], aspects, web_on)
     cur = get(rid)
     if not cur or cur["status"] != "planning":          # 計画の作成中に中止・削除された
         return
     update(rid, title=title or r["title"], plan={"aspects": aspects}, calls=calls, sensitivity=sens,
-           profile=prof or "", status="plan", warnings=warnings)
-    log(rid, "計画", f"観点 {len(aspects)} 件（{'LLM が提案' if title or calls else '決まった観点'}）")
+           profile=prof or "", status="plan", warnings=warnings,
+           budget=total_budget(cfg, r["depth"], aspects, r["external"]))
+    n_web = sum(1 for a in aspects if a.get("web"))
+    log(rid, "計画", f"観点 {len(aspects)} 件（{'LLM が提案' if title or calls else '決まった観点'}）"
+        + (f"・社内＋Web {n_web} 件" if n_web else ""))
     if r["auto_start"]:
         start(rid)
+
+
+def fill_queries(theme: str, aspects: list[dict], web_on: bool) -> None:
+    """「社内＋Web」の観点に検索語が無ければ、観点の質問から作る。Web を切ってあれば「社内だけ」にする。"""
+    for a in aspects:
+        if not web_on:
+            a["web"], a["web_queries"] = False, []
+        elif a.get("web") and not a.get("web_queries"):
+            q = websearch.fallback_query(theme, a)
+            a["web_queries"] = [q] if q else []
 
 
 def edit_plan(rid: str, body: dict) -> dict:
@@ -506,18 +622,25 @@ def edit_plan(rid: str, body: dict) -> dict:
         return get(rid)
     if r["status"] != "plan":
         raise ValueError("計画を直せるのは、調査を始める前（計画待ち）だけです")
+    cfg = load_config()
     fields: dict = {}
+    aspects = r["plan"].get("aspects") or []
     if "aspects" in body:
         aspects = clean_aspects(body.get("aspects"))
         if not aspects:
             raise ValueError("観点を 1 つ以上入れてください")
+        fill_queries(r["theme"], aspects, websearch.enabled(cfg))
         fields["plan"] = {"aspects": aspects}
     if isinstance(body.get("title"), str) and body["title"].strip():
         fields["title"] = body["title"].strip()[:60]
+    depth = r["depth"]
     if body.get("depth") in DEPTHS:
-        fields["depth"] = body["depth"]
-        fields["budget"] = budget_for(load_config(), body["depth"])
+        fields["depth"] = depth = body["depth"]
+    external = r["external"]
+    if isinstance(body.get("external"), dict):
+        fields["external"] = external = clean_external(body["external"], cfg, r["external"])
     if fields:
+        fields["budget"] = total_budget(cfg, depth, aspects, external)
         update(rid, **fields)
     return get(rid)
 
@@ -536,7 +659,8 @@ def start(rid: str) -> dict:
         raise ValueError(no_llm_reason(llm, r["mode"], sens))
     if not [a for a in r["plan"].get("aspects") or [] if not a.get("skip")]:
         raise ValueError("調べる観点がありません")
-    update(rid, status="queued", queued_at=db.now(), budget=budget_for(cfg, r["depth"]), error="")
+    update(rid, status="queued", queued_at=db.now(), error="",
+           budget=total_budget(cfg, r["depth"], r["plan"].get("aspects") or [], r["external"]))
     log(rid, "開始", "順番待ちに入れました" if RUNNER.busy() else "調査を始めます")
     RUNNER.enqueue(rid)
     return get(rid)
@@ -568,6 +692,7 @@ def delete(rid: str) -> None:
         raise ValueError("調査中・順番待ちの調査は削除できません（先に中止してください）")
     db.write_many([("DELETE FROM research_facts WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_log WHERE research_id=?", (rid,)),
+                   ("DELETE FROM research_sent WHERE research_id=?", (rid,)),
                    ("DELETE FROM research WHERE id=?", (rid,))])
 
 
@@ -617,7 +742,9 @@ def _search(ctx: rag.Ctx, question: str, keywords: list[str], allowed, doc_sens)
 
 
 def _extract(caller: Caller, r: dict, a: dict, chunks: list[dict], known: list[str], follow: bool) -> dict:
-    sens = "internal" if any(c["sensitivity"] != "public" for c in chunks) else "public"
+    # 外部のページ（公開）でも、これまでに分かったこと（社内の事実）を一緒に渡すので、調査の区分に従う
+    sens = "internal" if r["sensitivity"] != "public" or any(c["sensitivity"] != "public" for c in chunks) \
+        else "public"
     known_block = ""
     if known:
         known_block = "\n# これまでに分かったこと\n" + "\n".join(f"- {k[:160]}" for k in known[-12:]) + "\n"
@@ -656,9 +783,11 @@ def _extract(caller: Caller, r: dict, a: dict, chunks: list[dict], known: list[s
 
 
 def _save_facts(rid: str, aid: str, got: dict, rank: dict[str, int], why: dict, round_: int) -> tuple[int, int]:
+    """事実を保存する。外部資料（保存した Web のページ・依頼で渡したファイル）の事実は origin=web（出典の印は W）。"""
     rows = []
     kept = dropped = 0
     t = db.now()
+    ext = websearch.external_docs({f["chunk"]["doc_id"] for f in got["facts"]}) if got["facts"] else {}
     for f in got["facts"]:
         ch = f["chunk"]
         if f["verified"]:
@@ -667,10 +796,11 @@ def _save_facts(rid: str, aid: str, got: dict, rank: dict[str, int], why: dict, 
             dropped += 1
         rows.append((db.new_id("f"), rid, aid, f["claim"], f["quote"], ch["id"], ch["doc_id"],
                      round(1.0 / (1 + rank.get(ch["id"], 50)), 4), round_, int(f["verified"]),
-                     json.dumps(why.get(ch["id"]) or {}, ensure_ascii=False), t))
+                     json.dumps(why.get(ch["id"]) or {}, ensure_ascii=False),
+                     "web" if ch["doc_id"] in ext else "vault", t))
     if rows:
         db.executemany("INSERT INTO research_facts(id,research_id,aspect,claim,quote,chunk_id,doc_id,score,round,"
-                       "verified,why,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                       "verified,why,origin,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     return kept, dropped
 
 
@@ -741,19 +871,256 @@ def research_aspect(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
     return res
 
 
+# ---------------------------------------------------------------- 外部の事実（Web のページ・依頼で渡した資料）
+
+def _wait_ready(doc_id: str, check, timeout: float = 180.0) -> bool:
+    """依頼で渡したファイルのテキスト抽出が済むのを待つ。"""
+    start = time.time()
+    while time.time() - start < timeout:
+        doc = db.get_doc(doc_id)
+        if not doc or doc["status"] == "error":
+            return False
+        if doc["status"] == "ready" and doc["chars"]:
+            return True
+        check()
+        time.sleep(0.5)
+    return False
+
+
+def prepare_materials(rid: str, r: dict, cfg: dict, web_on: bool, check) -> list[str]:
+    """依頼で渡した URL を取り（保存済みなら取り直さない）、ファイルと合わせて材料の文書を返す。
+    取れなかった URL・読めなかったファイルは external.notes に残す（「資料で分からなかったこと」に出す）。"""
+    ext = dict(r["external"] or {})
+    if not (ext.get("urls") or ext.get("doc_ids")):
+        return []
+    fetched = dict(ext.get("fetched") or {})
+    notes: list[str] = []
+    docs: list[str] = []
+    for d in ext.get("doc_ids") or []:
+        if (db.get_doc(d) or {}).get("sensitivity", "public") != "public":     # 依頼の後で社外秘に変えた資料
+            notes.append(f"ファイル「{db.get_doc(d)['title'][:40]}」: 社外秘に変わったため使いませんでした")
+            continue
+        if _wait_ready(d, check):
+            docs.append(d)
+        else:
+            doc = db.get_doc(d)
+            notes.append(f"ファイル「{(doc or {}).get('title', d)[:40]}」: 読めませんでした"
+                         + (f"（{doc['error'][:60]}）" if doc and doc.get("error") else ""))
+    for url in ext.get("urls") or []:
+        check()
+        if fetched.get(url) and db.get_doc(fetched[url]):
+            docs.append(fetched[url])
+            continue
+        saved = websearch.find_saved(url)
+        if saved:
+            fetched[url] = saved["doc_id"]
+            docs.append(saved["doc_id"])
+            log(rid, "指定資料", f"保存済みのページを使います: {saved['title'][:40]}")
+            continue
+        if not web_on:
+            notes.append(f"URL「{url[:60]}」: Web を切ってあるため取りませんでした")
+            continue
+        try:
+            got = websearch.fetch(cfg, url)
+        except websearch.WebError as e:
+            sent(rid, "fetch", "", url, ok=False, note=str(e))
+            notes.append(f"URL「{url[:60]}」: {e}")
+            continue
+        try:
+            page = websearch.save_page(got)
+        except websearch.WebError as e:
+            sent(rid, "fetch", "", url, note=f"指定の URL。取れたが保存しなかった: {e}")
+            notes.append(f"URL「{url[:60]}」: {e}")
+            continue
+        sent(rid, "fetch", "", url, note=f"指定の URL: {page['title'][:60]}")
+        fetched[url] = page["doc_id"]
+        docs.append(page["doc_id"])
+        log(rid, "指定資料", f"ページを取って保存しました: {page['title'][:40]}（{page['site']}）")
+    ext.update(fetched=fetched, notes=notes)
+    update(rid, external=ext)
+    r["external"] = ext
+    return list(dict.fromkeys(docs))
+
+
+def _web_pages(rid: str, r: dict, a: dict, cfg: dict, depth: dict, check, notes: list[str]) -> list[str]:
+    """観点の検索語で Web を検索し、上位のページを取って保存する（同じ URL は取り直さない）。保存した文書の一覧。"""
+    wc = websearch.settings(cfg)
+    engine = wc.get("engine") or "duckduckgo"
+    queries = [q for q in a.get("web_queries") or [] if q.strip()][:depth["web_queries"]] \
+        or [websearch.fallback_query(r["theme"], a)]
+    sets = websearch.term_sets()
+    lists: list[list[dict]] = []
+    for q in queries:
+        check()
+        bad = websearch.blocked_in(q, cfg, sets)
+        if bad:
+            sent(rid, "blocked", a["id"], q, ok=False, note="社外秘の文書にしか出ない語: " + "・".join(bad))
+            log(rid, "Web 検索", f"「{a['title']}」: 検索語「{q[:40]}」は送りませんでした（社外秘の文書にしか出ない語"
+                f"「{'・'.join(bad)}」を含む）")
+            notes.append(f"検索語「{q[:40]}」は社外秘の文書にしか出ない語を含むため送りませんでした")
+            continue
+        try:
+            rows = websearch.search(cfg, q, depth["web_pages"] * 2)
+        except websearch.WebError as e:
+            sent(rid, "search", a["id"], q, engine=engine, ok=False, note=str(e))
+            log(rid, "Web 検索", f"「{a['title']}」: 「{q[:40]}」で検索できませんでした: {str(e)[:100]}")
+            notes.append(f"Web を検索できませんでした（{str(e)[:80]}）")
+            continue
+        sent(rid, "search", a["id"], q, engine=engine, note=f"{len(rows)} 件")
+        log(rid, "Web 検索", f"「{a['title']}」: 「{q[:40]}」で {len(rows)} 件")
+        lists.append(rows)
+    urls: list[str] = []
+    for i in range(max((len(x) for x in lists), default=0)):     # 検索語ごとの上位を交互に
+        for rows in lists:
+            if i < len(rows) and rows[i]["url"] not in urls:
+                urls.append(rows[i]["url"])
+    docs: list[str] = []
+    todo: list[str] = []
+    for url in urls:
+        saved = websearch.find_saved(url)
+        if saved:
+            docs.append(saved["doc_id"])
+        else:
+            try:
+                todo.append(websearch.check_url(url))
+            except websearch.WebError as e:
+                sent(rid, "skipped", a["id"], url, ok=False, note=str(e))
+        if len(docs) + len(todo) >= depth["web_pages"] * 2:
+            break
+    got_pages: dict[str, dict | Exception] = {}
+    if todo and len(docs) < depth["web_pages"]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def get_one(u):
+            try:
+                return u, websearch.fetch(cfg, u)
+            except websearch.WebError as e:
+                return u, e
+        check()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for u, res in pool.map(get_one, todo[:depth["web_pages"] * 2]):
+                got_pages[u] = res
+    saved_n = 0
+    for u in todo:
+        if len(docs) >= depth["web_pages"]:
+            break
+        res = got_pages.get(u)
+        if res is None:
+            continue
+        if isinstance(res, Exception):
+            sent(rid, "fetch", a["id"], u, ok=False, note=str(res))
+            continue
+        try:
+            page = websearch.save_page(res)
+        except websearch.WebError as e:
+            sent(rid, "fetch", a["id"], u, note=f"取れたが保存しなかった: {e}")
+            log(rid, "ページ取得", f"「{a['title']}」: {u[:60]} を読めませんでした: {str(e)[:80]}")
+            continue
+        sent(rid, "fetch", a["id"], u, note=page["title"][:80])
+        docs.append(page["doc_id"])
+        saved_n += 1
+    docs = list(dict.fromkeys(docs))[:depth["web_pages"]]
+    if lists:
+        log(rid, "ページ取得", f"「{a['title']}」: ページ {len(docs)} 件（新しく取った {saved_n} 件・保存済み "
+            f"{len(docs) - saved_n} 件）")
+    if lists and not docs:
+        notes.append("Web で使えるページが見つかりませんでした")
+    return docs
+
+
+def _pick_chunks(doc_ids: list[str], a: dict, theme: str, n: int) -> list[dict]:
+    """外部の資料の段落から、観点に合うものを選ぶ（BM25。1 つの資料から偏らないように上限を付ける）。"""
+    from .textutil import BM25Index
+    idx = BM25Index()
+    owner: dict[str, str] = {}
+    for d in doc_ids:
+        if (db.get_doc(d) or {}).get("sensitivity") != "public":     # 外部の資料は公開の文書だけ
+            continue
+        for c in db.doc_chunks(d):
+            idx.add(c["id"], f"{c.get('heading') or ''} {c['text']}")
+            owner[c["id"]] = d
+    if not owner:
+        return []
+    query = " ".join([a["question"], a.get("title") or "", " ".join(a.get("keywords") or []),
+                      " ".join(a.get("web_queries") or []), theme[:80]])
+    per = max(2, math.ceil(n / max(1, len(doc_ids))))
+    count: dict[str, int] = {}
+    ids: list[str] = []
+    for cid, _ in idx.search(query, k=400):
+        if count.get(owner[cid], 0) >= per:
+            continue
+        count[owner[cid]] = count.get(owner[cid], 0) + 1
+        ids.append(cid)
+        if len(ids) >= n:
+            break
+    chunks = load_chunks(ids)
+    ext = websearch.external_docs(doc_ids)
+    out = []
+    for cid in ids:
+        c = chunks.get(cid)
+        if not c:
+            continue
+        e = ext.get(c["doc_id"]) or {}
+        label = f"Web・{e['site']}" if e.get("kind") == "web" else "依頼で渡した資料"
+        out.append(dict(c, locator=label, rank=len(out)))
+    return out
+
+
+def research_external(rid: str, r: dict, a: dict, cfg: dict, materials: list[str], caller: Caller, allowance: int,
+                      web_on: bool) -> dict:
+    """1 つの観点の外部の事実: 「社内＋Web」なら Web を検索してページを取り、依頼で渡した資料と合わせて、
+    観点に合う段落から事実と引用を抜き出す（引用はページの本文で確かめる）。"""
+    depth = DEPTHS.get(r["depth"]) or DEPTHS["standard"]
+    res = {"facts": 0, "dropped": 0, "pages": 0, "calls": 0, "note": ""}
+    notes: list[str] = []
+    docs: list[str] = []
+    if web_on and a.get("web"):
+        docs = _web_pages(rid, r, a, cfg, depth, caller.check, notes)
+    res["pages"] = len(docs)
+    pool = list(dict.fromkeys(docs + list(materials)))
+    chunks = _pick_chunks(pool, a, r["theme"], depth["web_chunks"]) if pool else []
+    known = [f["claim"] for f in facts_of(rid) if f["aspect"] == a["id"]][-12:]
+    rank = {c["id"]: 10 + c["rank"] for c in chunks}
+    for i in range(0, len(chunks), BATCH):
+        if res["calls"] >= allowance:
+            notes.append("LLM の回数の上限のため、外部の資料の段落を減らしました")
+            break
+        batch = chunks[i:i + BATCH]
+        got = _extract(caller, r, a, batch, known, False)
+        res["calls"] += 1
+        kept, dropped = _save_facts(rid, a["id"], got, rank, {}, 0)
+        res["facts"] += kept
+        res["dropped"] += dropped
+        known.extend(f["claim"] for f in got["facts"] if f["verified"])
+        msg = f"「{a['title']}」: 外部の資料の段落 {len(batch)} 件から事実 {kept} 件"
+        if dropped:
+            msg += f"（引用をページで確かめられなかった {dropped} 件は捨てた）"
+        if got["error"]:
+            msg += f"・読み取れなかった: {got['error'][:80]}"
+        log(rid, "外部の事実", msg)
+    res["note"] = "。".join(dict.fromkeys(notes))
+    patch_aspect(rid, a["id"], web_pages=res["pages"], web_facts=res["facts"], web_note=res["note"])
+    return res
+
+
 # ---------------------------------------------------------------- 執筆
 
-_REF_LIST = re.compile(r"\[(S\d+(?:\s*[,、，]\s*S?\d+)+)\]")
-_SENT = re.compile(r"[^。！？!?]*[。！？!?](?:\s*\[S\d+\])*|[^。！？!?]+$")
+_REF_LIST = re.compile(r"\[([SW]\d+(?:\s*[,、，]\s*[SW]?\d+)+)\]")
+_REF = re.compile(r"\[([SW]\d+)\]")
+_SENT = re.compile(r"[^。！？!?]*[。！？!?](?:\s*\[[SW]\d+\])*|[^。！？!?]+$")
 
 
 def clean_refs(text: str, valid: set[str]) -> str:
-    """[S1, S2] → [S1][S2]。存在しない出典番号は消す。"""
+    """[S1, S2] → [S1][S2]（[W1, 2] → [W1][W2]）。存在しない出典番号は消す。S は社内資料、W は外部。"""
     def split(m):
         refs = [x.strip() for x in re.split(r"[,、，]", m.group(1))]
-        return "".join(f"[{x if x.startswith('S') else 'S' + x}]" for x in refs)
+        out, prefix = [], "S"
+        for x in refs:
+            prefix = x[0] if x[0] in "SW" else prefix
+            out.append(f"[{x if x[0] in 'SW' else prefix + x}]")
+        return "".join(out)
     text = _REF_LIST.sub(split, text or "")
-    return re.sub(r"\s?\[(S\d+)\]", lambda m: m.group(0) if m.group(1) in valid else "", text)
+    return re.sub(r"\s?\[([SW]\d+)\]", lambda m: m.group(0) if m.group(1) in valid else "", text)
 
 
 def mark_unsourced(text: str) -> str:
@@ -770,22 +1137,35 @@ def mark_unsourced(text: str) -> str:
         body = s[len(prefix):]
         parts = []
         for sent in _SENT.findall(body):
-            if len(sent.strip()) >= 12 and not re.search(r"\[S\d+\]", sent) and NO_SOURCE not in sent:
+            if len(sent.strip()) >= 12 and not _REF.search(sent) and NO_SOURCE not in sent:
                 sent = sent.rstrip() + NO_SOURCE
             parts.append(sent)
         out.append(lead + prefix + "".join(parts))
     return "\n".join(out)
 
 
+def fact_key(f: dict) -> str:
+    """出典の単位: 社内資料は段落（S1）、外部は資料（ページ・ファイル）ごと（W1）。"""
+    return f"web:{f['doc_id']}" if f.get("origin") == "web" else f["chunk_id"]
+
+
 def _fact_list(facts: list[dict], refs: dict[str, str]) -> str:
-    return "\n".join(f"- {f['claim']} [{refs[f['chunk_id']]}]" for f in facts[:20])
+    return "\n".join(f"- {f['claim']} [{refs[fact_key(f)]}]" for f in facts[:20])
 
 
 def _cited(text: str) -> set[str]:
-    return set(re.findall(r"\[(S\d+)\]", text or ""))
+    return set(_REF.findall(text or ""))
+
+
+def _ref_sort(ref: str) -> tuple:
+    return (ref[0] != "S", int(ref[1:]))
 
 
 def _source_line(s: dict) -> str:
+    if s.get("kind") == "web":
+        where = "・".join(x for x in (s.get("site"), s.get("site_type_label"),
+                                      f"取得日 {s['fetched']}" if s.get("fetched") else "") if x)
+        return f"- [{s['ref']}] {s['doc_title']}（{where}）" + (f" {s['url']}" if s.get("url") else "")
     loc = s["locator"] if s["locator"] and s["locator"] != s["doc_title"] else ""
     return f"- [{s['ref']}] {s['doc_title']} {loc}".rstrip()
 
@@ -845,9 +1225,13 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
     facts.sort(key=lambda f: (order.get(f["aspect"], 99), f["round"], -f["score"]))
     by, moved = assign_facts(facts, aspects)
     refs: dict[str, str] = {}
+    counter = {"S": 0, "W": 0}
     for f in facts:
-        if f["chunk_id"] not in refs:
-            refs[f["chunk_id"]] = f"S{len(refs) + 1}"
+        k = fact_key(f)
+        if k not in refs:
+            kind = "W" if f.get("origin") == "web" else "S"
+            counter[kind] += 1
+            refs[k] = f"{kind}{counter[kind]}"
     valid = set(refs.values())
     sens = "internal" if r["sensitivity"] != "public" else "public"
     use_llm = caller is not None
@@ -872,12 +1256,14 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
             secs.append(_section(a["id"], a["title"], "aspect", text, aspect=a["id"], question=a["question"], facts=0))
             continue
         text = ""
+        fs = sorted(fs, key=lambda f: f.get("origin") == "web")          # 社内の事実を先に（外部は補い）
         if llm_ok(2):                                  # この節と要旨の分
-            lines = "\n".join(f"- [{refs[f['chunk_id']]}] {f['claim']}（引用: 「{f['quote'][:120]}」）"
+            lines = "\n".join(f"- [{refs[fact_key(f)]}] {f['claim']}（引用: 「{f['quote'][:120]}」）"
                               for f in fs[:24])
+            web_rules = SECTION_WEB_RULES if any(f.get("origin") == "web" for f in fs[:24]) else ""
             try:
-                text = caller.text(SECTION_PROMPT.format(title=a["title"], theme=r["theme"],
-                                                         question=a["question"], facts=lines), sensitivity=sens)
+                text = caller.text(SECTION_PROMPT.format(title=a["title"], theme=r["theme"], question=a["question"],
+                                                         facts=lines, web_rules=web_rules), sensitivity=sens)
             except (LLMError, Budget) as e:
                 notes.append(f"節「{a['title']}」は LLM で書けなかったため事実の一覧にしました: {e}")
             except Stopped:
@@ -886,7 +1272,8 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
         if not text:
             text = _fact_list(fs, refs)
         secs.append(_section(a["id"], a["title"], "aspect", mark_unsourced(clean_refs(text, valid)),
-                             aspect=a["id"], question=a["question"], facts=len(fs)))
+                             aspect=a["id"], question=a["question"], facts=len(fs),
+                             web_facts=sum(1 for f in fs if f.get("origin") == "web")))
         update(rid, body={"sections": secs, "draft": True})
         log(rid, "執筆", f"節「{a['title']}」（事実 {len(fs)} 件）")
 
@@ -906,17 +1293,21 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
             if firsts else "資料から、このテーマに答える事実は見つかりませんでした。"
     summary = mark_unsourced(clean_refs(summary, valid))
 
-    # 出典の番号を、報告書で引用した順（要旨 → 節）に振り直す。引用していない出典は後ろへ
-    seen = list(dict.fromkeys(re.findall(r"\[(S\d+)\]", "\n".join([summary] + [x["text"] for x in secs]))))
+    # 出典の番号を、報告書で引用した順（要旨 → 節）に振り直す（社内 S・外部 W それぞれ）。引用していない出典は後ろへ
+    seen = list(dict.fromkeys(_REF.findall("\n".join([summary] + [x["text"] for x in secs]))))
     order_refs = seen + [x for x in refs.values() if x not in seen]
-    renum = {old: f"S{i}" for i, old in enumerate(order_refs, 1)}
+    renum: dict[str, str] = {}
+    counter = {"S": 0, "W": 0}
+    for old in order_refs:
+        counter[old[0]] += 1
+        renum[old] = f"{old[0]}{counter[old[0]]}"
 
     def apply(text: str) -> str:
-        return re.sub(r"\[(S\d+)\]", lambda m: f"[{renum.get(m.group(1), m.group(1))}]", text)
+        return _REF.sub(lambda m: f"[{renum.get(m.group(1), m.group(1))}]", text)
     summary = apply(summary)
     for x in secs:
         x["text"] = apply(x["text"])
-    refs = {cid: renum[ref] for cid, ref in sorted(refs.items(), key=lambda kv: int(renum[kv[1]][1:]))}
+    refs = {k: renum[ref] for k, ref in sorted(refs.items(), key=lambda kv: _ref_sort(renum[kv[1]]))}
 
     missing = []
     for a in aspects:
@@ -928,18 +1319,28 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
             missing.append(f"「{a['title']}」: {a['missing']}")
         if a.get("cut"):
             missing.append(f"「{a['title']}」: LLM の回数の上限のため、調べる段落を減らしました")
+        if a.get("web_note"):
+            missing.append(f"「{a['title']}」: {a['web_note']}"
+                           + ("。社内の資料だけで書きました" if a.get("web") and not a.get("web_facts") else ""))
+    missing += list((r.get("external") or {}).get("notes") or [])
 
-    chunks = load_chunks(list(refs))
+    chunks = load_chunks([k for k in refs if not k.startswith("web:")])
+    ext = websearch.external_docs({f["doc_id"] for f in facts if f.get("origin") == "web"})
     folder_of = {d["id"]: d["folder"] for d in db.list_docs()}
+    title_of_doc = {d["id"]: d["title"] for d in db.list_docs()}
     sources = []
     for cid, ref in refs.items():
+        if cid.startswith("web:"):
+            sources.append(_web_source(cid, ref, [f for f in facts if fact_key(f) == cid], ext, title_of_doc,
+                                       title_of, r))
+            continue
         ch = chunks.get(cid)
-        fs = [f for f in facts if f["chunk_id"] == cid]
+        fs = [f for f in facts if f["chunk_id"] == cid and f.get("origin") != "web"]
         why = dict(fs[0]["why"] or {}) if fs else {}
         why.update(position=int(ref[1:]), research=True,
                    facts=list(dict.fromkeys(f["claim"][:120] for f in fs))[:4],
                    aspects=sorted({title_of.get(f["aspect"], "") for f in fs} - {""}))
-        sources.append({"ref": ref, "kind": "chunk", "chunk_id": cid,
+        sources.append({"ref": ref, "key": cid, "kind": "chunk", "chunk_id": cid,
                         "doc_id": ch["doc_id"] if ch else fs[0]["doc_id"],
                         "doc_title": ch["doc_title"] if ch else "（削除された文書）",
                         "locator": ch["locator"] if ch else "", "page": ch["page"] if ch else None,
@@ -957,14 +1358,41 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
             "meta": {"calls": caller.used if caller is not None else r["calls"],
                      "at": time.strftime("%Y-%m-%d %H:%M"), "stopped": stopped}}
     kept = sum(len(v) for v in by.values())
+    out = sent_of(rid)
     stats = {"facts": len(facts), "dropped": len(facts_of(rid, verified=False)), "merged": len(facts) - kept,
              "sources": len(sources), "docs": len({s["doc_id"] for s in sources}),
-             "chunks": sum(int(a.get("chunks") or 0) for a in aspects), "rewrites": 0}
+             "chunks": sum(int(a.get("chunks") or 0) for a in aspects), "rewrites": 0,
+             "web_facts": sum(1 for f in facts if f.get("origin") == "web"),
+             "web_sources": sum(1 for s in sources if s.get("kind") == "web"),
+             "sent_queries": sum(1 for x in out if x["kind"] == "search"),
+             "sent_urls": sum(1 for x in out if x["kind"] == "fetch"),
+             "blocked": sum(1 for x in out if x["kind"] == "blocked")}
     r.update(body=body, sources=sources, stats=stats, sensitivity=report_sens)
     _recompose(r)
     update(rid, report=r["report"], body=body, sources=sources, stats=r["stats"], sensitivity=report_sens,
            warnings=list(dict.fromkeys(r["warnings"] + notes)))
     return get(rid)
+
+
+def _web_source(key: str, ref: str, fs: list[dict], ext: dict, title_of_doc: dict, title_of: dict, r: dict) -> dict:
+    """外部の出典（ページ・依頼で渡したファイル）: URL・サイト・サイトの種類・取得日・引用。"""
+    doc_id = key[4:]
+    e = ext.get(doc_id) or {}
+    mats = set((r.get("external") or {}).get("doc_ids") or []) | set(((r.get("external") or {}).get("fetched")
+                                                                         or {}).values())
+    ch = load_chunks([fs[0]["chunk_id"]]).get(fs[0]["chunk_id"]) if fs else None
+    return {"ref": ref, "key": key, "kind": "web", "chunk_id": fs[0]["chunk_id"] if fs else "", "doc_id": doc_id,
+            "doc_title": title_of_doc.get(doc_id) or e.get("title") or "（削除された資料）",
+            "locator": "", "page": None, "ext": "", "folder": websearch.FOLDER,
+            "url": e.get("final_url") or e.get("url") or "", "site": e.get("site") or "",
+            "site_type": e.get("site_type") or "other", "site_type_label": e.get("site_type_label") or
+            websearch.SITE_TYPES["other"], "fetched": e.get("fetched") or "", "published": e.get("published") or "",
+            "material": doc_id in mats, "file": e.get("kind") == "file",
+            "snippet": ((ch or {}).get("text") or (fs[0]["quote"] if fs else ""))[:300],
+            "quotes": list(dict.fromkeys(f["quote"][:200] for f in fs))[:4], "sensitivity": "public",
+            "used": False, "why": {"research": True, "web": True, "position": int(ref[1:]),
+                                   "facts": list(dict.fromkeys(f["claim"][:120] for f in fs))[:4],
+                                   "aspects": sorted({title_of.get(f["aspect"], "") for f in fs} - {""})}}
 
 
 # ---------------------------------------------------------------- 報告書の組み立て（画面・Markdown・Word 共通）
@@ -976,6 +1404,7 @@ def _recompose(r: dict) -> dict:
     for s in r["sources"]:
         s["used"] = s["ref"] in cited
     r["stats"] = dict(r["stats"], unsourced=sum(x["text"].count(NO_SOURCE) for x in secs),
+                      conflicts=sum(x["text"].count(CONFLICT) for x in secs),
                       edited=sum(1 for x in secs if x.get("edited") or x.get("rewritten")))
     r["report"] = compose_markdown(r)
     return r
@@ -999,9 +1428,26 @@ def header_lines(r: dict) -> list[str]:
         out.append(f"相談「{r['origin'].get('title', '')}」から始めた調査です")
     out.append(f"範囲: {scope['full']}（{scope['docs']} 文書）・深さ: {DEPTHS[r['depth']]['label']}"
                f"・LLM {meta.get('calls', r['calls'])}/{r['budget']} 回・{meta.get('at', '')}".rstrip("・"))
+    st = r.get("stats") or {}
+    ext = r.get("external") or {}
+    if ext.get("urls") or ext.get("doc_ids"):
+        out.append(f"依頼で渡した資料: URL {len(ext.get('urls') or [])} 件・ファイル {len(ext.get('doc_ids') or [])} 件")
+    if st.get("sent_queries") or st.get("sent_urls"):
+        out.append(f"外部: 検索語 {st.get('sent_queries', 0)} 件・URL {st.get('sent_urls', 0)} 件を外へ送りました"
+                   "（社内文書の本文は送っていません）"
+                   + (f"。社外秘の語を含む検索語 {st['blocked']} 件は送りませんでした" if st.get("blocked") else ""))
     if meta.get("stopped"):
         out.append("途中で中止したため、集めた事実だけで作った報告書です")
     return out
+
+
+def _source_groups(sources: list[dict], used: bool) -> list[tuple[str, list[dict]]]:
+    """出典を「社内資料」と「外部」に分ける（外部が無ければ 1 つのまま）。"""
+    xs = [s for s in sources if bool(s.get("used")) == used]
+    web = [s for s in xs if s.get("kind") == "web"]
+    if not web:
+        return [("", xs)]
+    return [(name, g) for name, g in (("社内資料", [s for s in xs if s.get("kind") != "web"]), ("外部", web)) if g]
 
 
 def compose_markdown(r: dict) -> str:
@@ -1012,10 +1458,19 @@ def compose_markdown(r: dict) -> str:
     changed = [x for x in secs if x.get("edited") or x.get("rewritten")]
     if changed:
         parts += ["", "## 手直しした節"] + [_change_line(x) for x in changed]
-    parts += ["", "## 出典"] + ([_source_line(s) for s in r["sources"] if s["used"]] or ["- （なし）"])
-    unused = [_source_line(s) for s in r["sources"] if not s["used"]]
-    if unused:
-        parts += ["", "### 事実を抜き出したが本文で引用していない資料"] + unused
+    parts += ["", "## 出典"]
+    groups = _source_groups(r["sources"], True)
+    if not any(g for _, g in groups):
+        parts.append("- （なし）")
+    for name, g in groups:
+        if name:
+            parts += ["", f"### {name}"]
+        parts += [_source_line(s) for s in g]
+    unused = _source_groups(r["sources"], False)
+    if any(g for _, g in unused):
+        parts += ["", "### 事実を抜き出したが本文で引用していない資料"]
+        for name, g in unused:
+            parts += [_source_line(s) for s in g]
     return "\n".join(parts).strip() + "\n"
 
 
@@ -1084,11 +1539,12 @@ REWRITE_PROMPT = """[TASK:research_rewrite]
 # いまの本文
 {text}
 
-# 使える材料（先頭の [S1] などが出典の番号）
+# 使える材料（先頭の [S1] などが出典の番号。S は社内資料、W は外部）
 {material}
 
 # 書き方
-- 材料にあることだけを書く。各文の末尾に、根拠にした材料の出典番号を [S1] のように付ける（複数可）
+- 材料にあることだけを書く。各文の末尾に、根拠にした材料の出典番号を [S1] や [W1] のように付ける（複数可）
+- 社内資料と外部で食い違う文の頭の〔食い違い〕の印は残す
 - 見出しは付けない。指示に無いところは、いまの本文の内容を保つ"""
 
 
@@ -1163,9 +1619,10 @@ def _material(r: dict, x: dict) -> str:
         return ""
     aspects = r["plan"].get("aspects") or []
     by, _ = assign_facts(facts_of(r["id"]), aspects)
-    ref_of = {s["chunk_id"]: s["ref"] for s in r["sources"]}
-    return "\n".join(f"- [{ref_of[f['chunk_id']]}] {f['claim']}（引用: 「{f['quote'][:120]}」）"
-                     for f in (by.get(x["aspect"]) or [])[:24] if f["chunk_id"] in ref_of)
+    ref_of = {s.get("key") or s["chunk_id"]: s["ref"] for s in r["sources"]}
+    fs = sorted(by.get(x["aspect"]) or [], key=lambda f: f.get("origin") == "web")
+    return "\n".join(f"- [{ref_of[fact_key(f)]}] {f['claim']}（引用: 「{f['quote'][:120]}」）"
+                      for f in fs[:24] if fact_key(f) in ref_of)
 
 
 def rewrite_section(rid: str, key: str, instruction: str, *, wait: bool = False) -> dict:
@@ -1325,7 +1782,10 @@ def run(rid: str, runner: "Runner") -> None:
     ctx = _search_ctx(r, cfg, sens)
     stopped = False
     warnings = list(r["warnings"])
+    web_on = websearch.enabled(cfg)
+    ext_per = web_calls(r["depth"]) if r["depth"] in DEPTHS else 1
     try:
+        materials = prepare_materials(rid, r, cfg, web_on, check)
         aspects = r["plan"].get("aspects") or []
         for idx, a0 in enumerate(aspects):
             plan_now = get(rid)["plan"].get("aspects") or []
@@ -1337,7 +1797,9 @@ def run(rid: str, runner: "Runner") -> None:
                 continue
             rest = [x for x in plan_now[idx:] if not x.get("skip") and x.get("status") not in ("done", "skipped")]
             writing = sum(1 for x in plan_now if not x.get("skip")) + 1        # 節ごと＋要旨
-            free = caller.left - writing
+            ext_of = {x["id"]: (web_on and bool(x.get("web"))) or bool(materials) for x in rest}
+            ext_rest = ext_per * sum(1 for v in ext_of.values() if v)        # 外部の事実の分（観点ごと）
+            free = caller.left - writing - ext_rest
             allowance = max(0, free // max(1, len(rest)))
             if free > 0 and allowance == 0:
                 allowance = 1
@@ -1352,6 +1814,14 @@ def run(rid: str, runner: "Runner") -> None:
             caller.patient.check = check_aspect
             try:
                 res = research_aspect(rid, r, a, ctx, allowed, doc_sens, caller, allowance)
+                if ext_of.get(a["id"]):
+                    ext_allow = min(ext_per, max(0, caller.left - writing - (ext_rest - ext_per)))
+                    if ext_allow > 0:
+                        got = research_external(rid, r, a, cfg, materials, caller, ext_allow, web_on)
+                        res["facts"] = res.get("facts", 0) + got["facts"]
+                        res["calls"] = res.get("calls", 0) + got["calls"]
+                    else:
+                        patch_aspect(rid, a["id"], web_note="LLM の回数の上限のため、外部の事実は調べませんでした")
             except Skipped:
                 patch_aspect(rid, a["id"], status="skipped")
                 log(rid, "指示", f"観点「{a['title']}」を飛ばしました")
@@ -1520,8 +1990,11 @@ def summary_row(r: dict) -> dict:
 def list_all() -> dict:
     cfg = load_config()
     rows = [summary_row(_row(x)) for x in db.query("SELECT * FROM research ORDER BY created_at DESC LIMIT 200")]
+    wc = websearch.settings(cfg)
     return {"research": rows, "depths": depth_catalog(cfg), "default_depth": cfg["research"]["depth"],
-            "forms": FORMS, "form_hints": FORM_HINTS, "runner": RUNNER.status()}
+            "forms": FORMS, "form_hints": FORM_HINTS, "runner": RUNNER.status(),
+            "web": {"enabled": bool(wc.get("enabled")), "engine": wc.get("engine"), "max_urls": websearch.MAX_URLS,
+                    "folder": websearch.FOLDER}}
 
 
 def detail(rid: str) -> dict | None:
@@ -1529,8 +2002,22 @@ def detail(rid: str) -> dict | None:
     if not r:
         return None
     r = ensure_body(r)
+    cfg = load_config()
+    web_on = websearch.enabled(cfg)
+    aspects = [a for a in r["plan"].get("aspects") or [] if not a.get("skip")]
     r["scope_info"] = folders.describe_scope(r["scope"])
-    r["needed"] = calls_needed(r["depth"], len([a for a in r["plan"].get("aspects") or [] if not a.get("skip")]))
+    r["needed"] = calls_needed(r["depth"], len(aspects),
+                               sum(1 for a in aspects if needs_external(a, r["external"], web_on)))
+    wc = websearch.settings(cfg)
+    r["web"] = {"enabled": web_on, "engine": wc.get("engine"), "web_calls": web_calls(r["depth"]),
+                "pages": DEPTHS[r["depth"]]["web_pages"], "queries": DEPTHS[r["depth"]]["web_queries"],
+                "seconds": WEB_SECONDS}
+    if r["status"] in ("plan", "queued", "running") and web_on:    # 計画の画面: 送らない検索語に印を付ける
+        qs = [q for a in aspects if a.get("web") for q in a.get("web_queries") or []]
+        r["guard"] = websearch.guard(qs, cfg) if qs else {}
+    mats = list((r["external"] or {}).get("doc_ids") or []) + list(((r["external"] or {}).get("fetched") or {}).values())
+    ext = websearch.external_docs(mats)
+    r["materials"] = [dict(ext[d], status=(db.get_doc(d) or {}).get("status", "deleted")) for d in mats if d in ext]
     r["depth_label"] = DEPTHS[r["depth"]]["label"]
     r["seconds_per_call"] = SECONDS_PER_CALL
     r["progress"] = progress_of(r)
@@ -1539,10 +2026,13 @@ def detail(rid: str) -> dict | None:
     chunks = load_chunks(list({f["chunk_id"] for f in facts}))
     by, _ = assign_facts([f for f in facts if f["verified"]], r["plan"].get("aspects") or [])
     used = {f["id"] for fs in by.values() for f in fs}       # 重なった事実は、点数の高い観点の節でだけ使う
-    return {"research": r, "log": logs(rid),
+    ext = websearch.external_docs({f["doc_id"] for f in facts if f.get("origin") == "web"})
+    return {"research": r, "log": logs(rid), "sent": sent_of(rid),
             "facts": [{"id": f["id"], "aspect": f["aspect"], "claim": f["claim"], "quote": f["quote"],
                        "verified": f["verified"], "dup": f["verified"] and f["id"] not in used,
-                       "round": f["round"], "chunk_id": f["chunk_id"],
+                       "round": f["round"], "chunk_id": f["chunk_id"], "origin": f.get("origin") or "vault",
+                       "url": (ext.get(f["doc_id"]) or {}).get("final_url") or (ext.get(f["doc_id"]) or {}).get("url", ""),
+                       "site": (ext.get(f["doc_id"]) or {}).get("site", ""),
                        "doc_id": f["doc_id"], "doc_title": (chunks.get(f["chunk_id"]) or {}).get("doc_title", ""),
                        "locator": (chunks.get(f["chunk_id"]) or {}).get("locator", "")} for f in facts]}
 
@@ -1569,7 +2059,8 @@ def export_markdown(rid: str) -> tuple[str, str]:
     if quoted:          # 書き出した文書だけで根拠を確かめられるように、出典ごとの引用を付ける
         text += "\n\n## 引用（出典ごと）\n"
         for s in quoted:
-            text += f"\n- [{s['ref']}] {s['doc_title']}\n" + "".join(f"  > {q}\n" for q in s["quotes"])
+            text += f"\n- [{s['ref']}] {s['doc_title']}" + (f" {s['url']}" if s.get("url") else "") + "\n" \
+                + "".join(f"  > {q}\n" for q in s["quotes"])
     text = text.rstrip("\n") + "\n"
     if r["sensitivity"] != "public":
         text = "**【社外秘】この報告書は社外秘の資料を含みます。社外へ出さないでください。**\n\n" + text
@@ -1608,18 +2099,28 @@ def export_docx(rid: str) -> tuple[str, bytes]:
         doc.heading("手直しした節", 1)
         doc.bullets([_change_line(x)[2:] for x in changed])
     doc.heading("出典", 1)
-    used = [s for s in r["sources"] if s["used"]]
-    if used:
-        doc.table(["番号", "資料", "箇所", "引用"],
-                  [[s["ref"], s["doc_title"], s["locator"] if s["locator"] != s["doc_title"] else "",
-                    "\n".join(f"「{q}」" for q in s.get("quotes") or [])] for s in used],
-                  widths=[8, 26, 18, 48])
-    else:
+    groups = _source_groups(r["sources"], True)
+    if not any(g for _, g in groups):
         doc.para("（なし）")
+    for name, g in groups:
+        if name:
+            doc.heading(name, 2)
+        if name == "外部":
+            doc.table(["番号", "ページ・サイト", "URL・取得日", "引用"],
+                      [[s["ref"], f"{s['doc_title']}\n{s.get('site', '')}（{s.get('site_type_label', '')}）",
+                        (s.get("url") or "依頼で渡したファイル") + f"\n取得日 {s.get('fetched', '')}",
+                        "\n".join(f"「{q}」" for q in s.get("quotes") or [])] for s in g],
+                      widths=[8, 26, 26, 40])
+        else:
+            doc.table(["番号", "資料", "箇所", "引用"],
+                      [[s["ref"], s["doc_title"], s["locator"] if s["locator"] != s["doc_title"] else "",
+                        "\n".join(f"「{q}」" for q in s.get("quotes") or [])] for s in g],
+                      widths=[8, 26, 18, 48])
     unused = [s for s in r["sources"] if not s["used"]]
     if unused:
         doc.heading("事実を抜き出したが本文で引用していない資料", 2)
         doc.table(["番号", "資料", "箇所"],
-                  [[s["ref"], s["doc_title"], s["locator"] if s["locator"] != s["doc_title"] else ""] for s in unused],
+                  [[s["ref"], s["doc_title"], (s.get("url") or "") if s.get("kind") == "web" else
+                    (s["locator"] if s["locator"] != s["doc_title"] else "")] for s in unused],
                   widths=[10, 50, 40])
     return _file_name(r, ".docx"), doc.save()

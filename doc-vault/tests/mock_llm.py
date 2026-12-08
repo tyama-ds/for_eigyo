@@ -14,7 +14,9 @@ KNOWN_ENTITIES = [
     ("青嶺製作所", "組織"), ("SkyEdge S-2", "製品"), ("北浜電機", "組織"), ("柏木周平", "人物"),
     ("早瀬凛", "人物"), ("むつみ食品機械", "組織"), ("AirFeed", "技術"), ("仙台工場", "場所"),
     ("品質保証部", "組織"), ("ISO 9001", "規格・法令"), ("熱処理炉", "設備"),
+    ("SX-77", "製品"),           # 社外秘の文書にしか出ない型番（検索語の見張りのテスト）
 ]
+WEB_TITLES = ("概要", "品質")     # 計画で「社内＋Web」にする観点（Web 検索を入れたとき）
 EMBED_DIM = 48
 REQUESTS: list[dict] = []          # テストから送信内容を検査するための記録
 
@@ -134,6 +136,10 @@ def research_plan(prompt: str) -> str:
     n = int(re.search(r"観点は (\d+) 個", prompt).group(1))
     ents = [e for e, _ in KNOWN_ENTITIES if e in theme] or [theme[:10]]
     aspects = [{"title": t, "question": f"{ents[0]}の{t}は？", "keywords": ents[:2] + [t]} for t in PLAN_TITLES[:n]]
+    if '"web_queries"' in prompt:                   # Web 検索を入れたとき: 一部の観点を「社内＋Web」に
+        for a in aspects:
+            a["web"] = a["title"] in WEB_TITLES
+            a["web_queries"] = [f"{ents[0]} {a['title']}"] if a["web"] else []
     return json.dumps({"title": f"{ents[0]}の調査", "aspects": aspects}, ensure_ascii=False)
 
 
@@ -166,14 +172,21 @@ def research_extract(prompt: str) -> str:
 def research_section(prompt: str) -> str:
     """節の執筆: 事実の先頭 3 件を、出典番号つきの文にする。"""
     RESEARCH_CALLS.append("section")
-    rows = re.findall(r"^- \[(S\d+)\] (.*?)（引用:", prompt, re.M)
-    return "\n".join(f"{claim.rstrip('。')}。[{ref}]" for ref, claim in rows[:3]) or "資料からは分かりませんでした。"
+    rows = re.findall(r"^- \[([SW]\d+)\] (.*?)（引用:", prompt, re.M)
+    pick = [x for x in rows if x[0][0] == "S"][:2] + [x for x in rows if x[0][0] == "W"][:2]
+    out = []
+    conflict = "〔食い違い〕" in prompt and "節「品質」" in prompt      # 「品質」の節: 最初の外部の文に食い違いの印
+    for ref, claim in (pick or rows)[:4]:
+        mark = "〔食い違い〕" if conflict and ref[0] == "W" else ""
+        conflict = conflict and not mark
+        out.append(f"{mark}{claim.rstrip('。')}。[{ref}]")
+    return "\n".join(out) or "資料からは分かりませんでした。"
 
 
 def research_summary(prompt: str) -> str:
     """要旨: 各節の最初の文（出典つき）を並べる。"""
     RESEARCH_CALLS.append("summary")
-    firsts = re.findall(r"^## .*\n(.*?\[S\d+\])", prompt, re.M)
+    firsts = re.findall(r"^## .*\n(.*?\[[SW]\d+\])", prompt, re.M)
     return "\n".join(firsts[:3]) or "要旨です。"
 
 
@@ -182,8 +195,8 @@ def research_rewrite(prompt: str) -> str:
     RESEARCH_CALLS.append("rewrite")
     instruction = prompt.split("# 指示", 1)[-1].split("# いまの本文", 1)[0]
     material = prompt.split("# 使える材料", 1)[-1].split("# 書き方", 1)[0]
-    rows = re.findall(r"^- \[(S\d+)\] (.*?)（引用:", material, re.M) \
-        or [(m.group(2), m.group(1)) for m in re.finditer(r"^(.*?)\[(S\d+)\]", material, re.M)]
+    rows = re.findall(r"^- \[([SW]\d+)\] (.*?)（引用:", material, re.M) \
+        or [(m.group(2), m.group(1)) for m in re.finditer(r"^(.*?)\[([SW]\d+)\]", material, re.M)]
     n = 1 if "短く" in instruction else 2
     return "\n".join(f"書き直し: {claim.strip().rstrip('。')}。[{ref}]" for ref, claim in rows[:n]) or "書き直せません。"
 

@@ -234,6 +234,7 @@ CREATE TABLE IF NOT EXISTS research (
   report TEXT NOT NULL DEFAULT '',
   body TEXT NOT NULL DEFAULT '{}',
   origin TEXT NOT NULL DEFAULT '{}',
+  external TEXT NOT NULL DEFAULT '{}',
   sources TEXT NOT NULL DEFAULT '[]',
   stats TEXT NOT NULL DEFAULT '{}',
   warnings TEXT NOT NULL DEFAULT '[]',
@@ -258,6 +259,7 @@ CREATE TABLE IF NOT EXISTS research_facts (
   round INTEGER NOT NULL DEFAULT 0,
   verified INTEGER NOT NULL DEFAULT 1,
   why TEXT NOT NULL DEFAULT '{}',
+  origin TEXT NOT NULL DEFAULT 'vault',
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rf_research ON research_facts(research_id, aspect);
@@ -268,6 +270,31 @@ CREATE TABLE IF NOT EXISTS research_log (
   text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rl_research ON research_log(research_id, at);
+-- 外部の事実（v0.14.0・websearch.py）: 外部資料フォルダに保存した Web のページ・依頼で渡したファイル
+CREATE TABLE IF NOT EXISTS external_docs (
+  doc_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL DEFAULT 'web',
+  url TEXT NOT NULL DEFAULT '',
+  final_url TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  site TEXT NOT NULL DEFAULT '',
+  site_type TEXT NOT NULL DEFAULT 'other',
+  published TEXT NOT NULL DEFAULT '',
+  fetched_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ext_url ON external_docs(url);
+-- 調査が外へ送ったもの（検索語・URL）と、送らなかった検索語（社外秘の語を含む）
+CREATE TABLE IF NOT EXISTS research_sent (
+  research_id TEXT NOT NULL,
+  at REAL NOT NULL,
+  kind TEXT NOT NULL,
+  aspect TEXT NOT NULL DEFAULT '',
+  value TEXT NOT NULL,
+  engine TEXT NOT NULL DEFAULT '',
+  ok INTEGER NOT NULL DEFAULT 1,
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_rs_research ON research_sent(research_id, at);
 """
 
 _local = threading.local()
@@ -333,6 +360,10 @@ def _migrate(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE research ADD COLUMN body TEXT NOT NULL DEFAULT '{}'")
     if "origin" not in rcols:            # 相談から始めた調査なら、その相談
         c.execute("ALTER TABLE research ADD COLUMN origin TEXT NOT NULL DEFAULT '{}'")
+    if "external" not in rcols:          # v0.14.0: 依頼で渡した URL・ファイル
+        c.execute("ALTER TABLE research ADD COLUMN external TEXT NOT NULL DEFAULT '{}'")
+    if "origin" not in {r[1] for r in c.execute("PRAGMA table_info(research_facts)")}:   # vault / web
+        c.execute("ALTER TABLE research_facts ADD COLUMN origin TEXT NOT NULL DEFAULT 'vault'")
     c.execute("CREATE INDEX IF NOT EXISTS idx_em_reading ON entity_mentions(reading_id)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_rm_reading ON relation_mentions(reading_id)")
     if not c.execute("SELECT 1 FROM meta WHERE key='readings_v1'").fetchone():
@@ -488,6 +519,7 @@ def delete_doc_data(doc_id: str, *, keep_doc: bool = False) -> None:
              ("DELETE FROM readings WHERE doc_id=?", (doc_id,))]
     if not keep_doc:
         stmts.append(("DELETE FROM documents WHERE id=?", (doc_id,)))
+        stmts.append(("DELETE FROM external_docs WHERE doc_id=?", (doc_id,)))
     write_many(stmts)
     bump_revision()
 

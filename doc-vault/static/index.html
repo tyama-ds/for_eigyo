@@ -133,6 +133,17 @@
               </select>
               <label class="field-label" for="rs-purpose">目的（任意・報告書を何に使うか）</label>
               <input type="text" id="rs-purpose" placeholder="例: 北浜電機への説明資料の下調べ">
+              <div class="field-label">外部の資料（任意・社内の資料に無い事実を補う）</div>
+              <div class="rs-ext" id="rs-ext">
+                <textarea id="rs-urls" rows="2" placeholder="ページの URL を 1 行に 1 つ（最大 10 件）" aria-label="外部の資料の URL" aria-describedby="rs-ext-note"></textarea>
+                <div class="row wrap gap-s">
+                  <button class="btn small" id="rs-file-pick" type="button">＋ ファイルを渡す…</button>
+                  <input type="file" id="rs-files" multiple hidden>
+                  <span class="muted">ほかのツールの調査結果（Deep Research のレポートなど）も渡せます</span>
+                </div>
+                <ul class="rs-ext-files" id="rs-ext-files"></ul>
+                <div class="hint" id="rs-ext-note"></div>
+              </div>
             </div>
             <div class="rs-note" id="rs-note"></div>
             <div class="rs-actband">
@@ -418,6 +429,35 @@
         </div>
         <p class="hint" id="rc-note"></p>
       </div>
+      <div class="card" id="web-card">
+        <h2>外部の事実（Web）</h2>
+        <p class="hint">調査で、社内の資料に無い事実を Web 検索と、依頼で渡した URL から補います。外へ送るのは<b>検索語とページの URL だけ</b>で、
+          社内文書の本文は送りません。社外秘の文書にしか出てこない語（顧客名・社内の型番など）を含む検索語は送りません。
+          取ったページは「外部資料」フォルダに公開の文書として保存し、同じ URL は取り直しません。</p>
+        <label class="check rw-on"><input type="checkbox" id="rw-enabled"> 調査で Web 検索を使う（計画の画面で、観点ごとに「社内だけ／社内＋Web」を選べます）</label>
+        <div class="rw-body" id="rw-body">
+          <div class="two">
+            <div><label class="field-label" for="rw-engine">検索の仕組み</label>
+              <select id="rw-engine">
+                <option value="duckduckgo">DuckDuckGo（Deep Research Tool と同じ）</option>
+                <option value="searxng">社内の SearXNG</option>
+              </select></div>
+            <div data-only="rw-searxng"><label class="field-label" for="rw-searxng_url">SearXNG の URL</label>
+              <input type="text" id="rw-searxng_url" placeholder="例: http://searxng.example.local:8080"></div>
+          </div>
+          <label class="check" data-only="rw-searxng"><input type="checkbox" id="rw-searxng_direct"> SearXNG へはプロキシを通さずにつなぐ（社内のサーバのとき）</label>
+          <label class="check"><input type="checkbox" id="rw-use_proxy"> プロキシを使う（URL が空なら環境変数、無ければ Windows のプロキシ設定）</label>
+          <input type="text" id="rw-proxy_url" placeholder="プロキシの URL（任意。例: http://proxy.example.co.jp:8080）" aria-label="プロキシの URL">
+          <label class="field-label" for="rw-allow_terms">外へ出してよい語（社外秘の文書にしか出てこないが、検索に使ってよい語。1 行に 1 つ）</label>
+          <textarea id="rw-allow_terms" rows="3" placeholder="例: 自社の公開済みの製品名"></textarea>
+          <div class="field-label">試しに検索する（入れた検索語 1 つだけを送ります。保存していない値で試せます）</div>
+          <div class="row gap-s rw-test">
+            <input type="text" id="rw-test-q" placeholder="例: 金属 3D プリンタ 市場規模" aria-label="試す検索語">
+            <button class="btn small" id="rw-test" type="button">試す</button>
+          </div>
+          <div class="rw-test-result" id="rw-test-result" role="status"></div>
+        </div>
+      </div>
       <div class="card">
         <h2>音声入力（相談の文字起こし）</h2>
         <p class="hint">相談の 🎤 ボタンで、話した内容を質問欄に書き起こします。音声には質問の内容が入るため、
@@ -478,6 +518,7 @@
       <button class="btn small" id="viewer-close">閉じる</button>
     </div>
   </div>
+  <div class="viewer-ext hidden" id="viewer-ext"></div>
   <div class="viewer-body" id="viewer-body"></div>
 </aside>
 
