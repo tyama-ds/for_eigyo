@@ -232,6 +232,8 @@ CREATE TABLE IF NOT EXISTS research (
   profile TEXT NOT NULL DEFAULT '',
   sensitivity TEXT NOT NULL DEFAULT 'internal',
   report TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '{}',
+  origin TEXT NOT NULL DEFAULT '{}',
   sources TEXT NOT NULL DEFAULT '[]',
   stats TEXT NOT NULL DEFAULT '{}',
   warnings TEXT NOT NULL DEFAULT '[]',
@@ -318,6 +320,19 @@ def _migrate(c: sqlite3.Connection) -> None:
             c.execute(f"ALTER TABLE {table} ADD COLUMN reading_id TEXT NOT NULL DEFAULT ''")
     if "emoji" not in {r[1] for r in c.execute("PRAGMA table_info(entity_types)")}:   # 種別の絵文字（グラフ表示）
         c.execute("ALTER TABLE entity_types ADD COLUMN emoji TEXT NOT NULL DEFAULT ''")
+    rcols = {r[1] for r in c.execute("PRAGMA table_info(research)")}
+    if "body" not in rcols:
+        # v0.13.0: 報告書を節の並び（body）で持つ。移す前に、報告書のある DB の控えを取る（元の Markdown も残す）
+        if c.execute("SELECT 1 FROM research WHERE report != '' LIMIT 1").fetchone():
+            backup = DATA_DIR / "docvault-before-v0.13.sqlite3"
+            if not backup.exists():
+                try:
+                    c.execute("VACUUM INTO ?", (str(backup),))
+                except sqlite3.Error:
+                    pass
+        c.execute("ALTER TABLE research ADD COLUMN body TEXT NOT NULL DEFAULT '{}'")
+    if "origin" not in rcols:            # 相談から始めた調査なら、その相談
+        c.execute("ALTER TABLE research ADD COLUMN origin TEXT NOT NULL DEFAULT '{}'")
     c.execute("CREATE INDEX IF NOT EXISTS idx_em_reading ON entity_mentions(reading_id)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_rm_reading ON relation_mentions(reading_id)")
     if not c.execute("SELECT 1 FROM meta WHERE key='readings_v1'").fetchone():

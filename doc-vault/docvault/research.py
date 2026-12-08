@@ -14,7 +14,9 @@
      追加の検索: まだ分からないことがあり、深さの回数が残っていれば、次の検索文で上をもう一度
 
 執筆: 観点ごとの節（LLM 1 回ずつ）と要旨（1 回）。各文に出典の印 [S1] を付けさせ、印の無い文には
-「〔出典なし〕」を付ける。報告書は Markdown（要旨・観点ごとの節・資料で分からなかったこと・出典）。
+「〔出典なし〕」を付ける。同じ事実が複数の観点で見つかったら、点数の高い観点の節でだけ使う（要旨は除く）。
+報告書は節の並び（body: 要旨・観点ごとの節・資料で分からなかったこと）で持ち、画面・Markdown・Word はここから作る。
+節は人が手直しでき（元の文を残して戻せる）、指示を添えて LLM に書き直させることもできる（1 回）。
 
 LLM の呼び出しの上限: 深さ（浅い・標準・深い）ごとに設定で決める。執筆の分（観点の数＋1 回）を残して事実を
 集め、残りの回数を観点に均等に割り当てる。上限で事実集めを打ち切っても、集めた事実で報告書を書く。執筆の分も
@@ -53,7 +55,14 @@ FOLLOW_CHUNKS = 6         # 追加の検索 1 回で確かめる段落の数
 MAX_ASPECTS = 12
 PER_CHUNK = 3             # 1 段落から抜き出す事実の数の上限
 SECONDS_PER_CALL = {"local": 20, "cloud": 4}     # 時間の目安（1 回あたり）
-FORMS = {"overview": {"label": "概要", "desc": "要旨と観点ごとの節"}}
+FORMS = {   # 報告書の形。ready でない形は次の版で使えるようになる（依頼画面では見本だけ出す）
+    "overview": {"label": "概要", "desc": "要旨と観点ごとの節", "ready": True},
+    "compare": {"label": "比較表", "desc": "対象 × 項目の表", "ready": False, "since": "v0.14.0"},
+    "timeline": {"label": "時系列", "desc": "出来事を日付順に", "ready": False, "since": "v0.14.0"},
+}
+# テーマの言葉から向いている形を選ぶ（画面も同じ式を使う）
+FORM_HINTS = {"compare": r"比較|比べ|違い|差異|対比|\b[Vv][Ss]\b|ＶＳ",
+              "timeline": r"経緯|推移|変遷|時系列|沿革|歴史|経過|いつ(?!も)"}
 STATUS_LABEL = {"planning": "計画を作成中", "plan": "計画待ち", "queued": "順番待ち", "running": "調査中",
                 "done": "完了", "stopped": "中止", "failed": "失敗"}
 ACTIVE = ("planning", "queued", "running")
@@ -173,7 +182,7 @@ def depth_catalog(cfg: dict) -> list[dict]:
 
 # ---------------------------------------------------------------- 保存
 
-JSON_FIELDS = {"scope": {}, "plan": {}, "sources": [], "stats": {}, "warnings": []}
+JSON_FIELDS = {"scope": {}, "plan": {}, "sources": [], "stats": {}, "warnings": [], "body": {}, "origin": {}}
 
 
 def _row(r) -> dict:
@@ -287,9 +296,10 @@ class Caller:
     """調査の LLM 呼び出し: 回数を数えて上限を守り、相談を優先し、取り込みと LLM の枠を分け合い、
     待てば通るエラーはやり直す（取り込みの Patient と同じ）。"""
 
-    def __init__(self, rid: str, cfg: dict, prof: str, budget: int, used: int, check):
+    def __init__(self, rid: str, cfg: dict, prof: str, budget: int, used: int, check, *, count: bool = True):
         from .indexer import Patient, llm_slots
         self.rid = rid
+        self.count = count               # False: 調査の回数（上限）に数えない（報告書の書き直し）
         self.prof = prof
         self.budget = int(budget)
         self.used = int(used)
@@ -308,7 +318,8 @@ class Caller:
             raise Budget()
         _wait_for_chat(self.check)
         self.used += 1
-        update(self.rid, calls=self.used)
+        if self.count:
+            update(self.rid, calls=self.used)
 
     def json(self, prompt: str, *, sensitivity: str, max_tokens: int = 2048):
         self._before()
@@ -358,6 +369,28 @@ def generic_aspects(theme: str, n: int) -> list[dict]:
                           for title, q in GENERIC_ASPECTS[:n]])
 
 
+def guess_form(theme: str) -> str:
+    """テーマの言葉から向いている形（「比較」「違い」→ 比較表、「経緯」「推移」「いつ」→ 時系列、ほかは概要）。"""
+    for form, pattern in FORM_HINTS.items():
+        if re.search(pattern, theme or ""):
+            return form
+    return "overview"
+
+
+def usable_form(form: str) -> str:
+    return form if form in FORMS and FORMS[form]["ready"] else "overview"
+
+
+def _origin(body: dict) -> dict:
+    """相談から始めた調査: その相談と回答（報告書の頭と一覧に出す）。"""
+    src = body.get("from_chat") if isinstance(body.get("from_chat"), dict) else {}
+    chat = db.get_chat(str(src.get("chat_id") or "")) if src.get("chat_id") else None
+    if not chat:
+        return {}
+    return {"kind": "chat", "chat_id": chat["id"], "message_id": str(src.get("message_id") or "")[:40],
+            "title": chat["title"][:80]}
+
+
 def create(body: dict) -> dict:
     """依頼を受けて登録し、計画を作り始める（裏で LLM 1 回）。"""
     cfg = load_config()
@@ -366,19 +399,22 @@ def create(body: dict) -> dict:
         raise ValueError("テーマを入れてください")
     depth = body.get("depth") if body.get("depth") in DEPTHS else cfg["research"].get("depth", "standard")
     mode = body.get("mode") if body.get("mode") in ("auto", "local", "cloud") else cfg["policy"]["chat_mode"]
-    form = body.get("form") if body.get("form") in FORMS else "overview"
+    form = usable_form(body.get("form") if body.get("form") in FORMS else guess_form(theme))
     scope = folders.clean_scope(body.get("scope") if isinstance(body.get("scope"), dict) else {})
     allowed, doc_sens = scope_docs(scope, mode)
     if not allowed:
         raise ValueError("範囲に調べられる文書がありません（文書を取り込むか、範囲・モードを見直してください）")
     rid = db.new_id("r")
     t = db.now()
+    origin = _origin(body)
     db.write("INSERT INTO research(id,title,theme,purpose,scope,form,depth,mode,status,budget,sensitivity,"
-             "auto_start,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             "auto_start,origin,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
              (rid, theme.replace("\n", " ")[:40], theme, str(body.get("purpose") or "").strip()[:300],
               json.dumps(scope, ensure_ascii=False), form, depth, mode, "planning", budget_for(cfg, depth),
-              data_sensitivity(allowed, doc_sens), int(bool(body.get("auto_start"))), t, t))
-    log(rid, "依頼", f"テーマ「{theme[:80]}」・{DEPTHS[depth]['label']}・範囲 {len(allowed)} 文書")
+              data_sensitivity(allowed, doc_sens), int(bool(body.get("auto_start"))),
+              json.dumps(origin, ensure_ascii=False), t, t))
+    log(rid, "依頼", f"テーマ「{theme[:80]}」・{DEPTHS[depth]['label']}・範囲 {len(allowed)} 文書"
+        + (f"・相談「{origin['title'][:30]}」から" if origin else ""))
     _start_planning(rid)
     return get(rid)
 
@@ -754,13 +790,60 @@ def _source_line(s: dict) -> str:
     return f"- [{s['ref']}] {s['doc_title']} {loc}".rstrip()
 
 
+def _dedupe_keys(f: dict) -> list[tuple]:
+    keys = []
+    quote = _norm(f.get("quote") or "")
+    if quote:
+        keys.append(("quote", f["chunk_id"], quote))
+    claim = _norm(f.get("claim") or "")
+    if claim:
+        keys.append(("claim", claim))
+    return keys
+
+
+def assign_facts(facts: list[dict], aspects: list[dict]) -> tuple[dict[str, list[dict]], dict[str, list[str]]]:
+    """同じ事実（同じ段落の同じ引用、または同じ主張）が複数の観点で見つかったら、点数の高い観点の節でだけ使う。
+    戻り値: (観点 → その節で使う事実, 観点 → 事実を移した先の観点)。"""
+    order = {a["id"]: i for i, a in enumerate(aspects)}
+    owner: dict[tuple, str] = {}
+    keep: set[str] = set()
+    moved: dict[str, list[str]] = {}
+    for f in sorted(facts, key=lambda f: (-f["score"], order.get(f["aspect"], 99), f["round"])):
+        keys = _dedupe_keys(f)
+        first = next((owner[k] for k in keys if k in owner), None)
+        if first is None:
+            keep.add(f["id"])
+            first = f["aspect"]
+        elif first != f["aspect"] and first not in moved.setdefault(f["aspect"], []):
+            moved[f["aspect"]].append(first)
+        for k in keys:
+            owner.setdefault(k, first)
+    by: dict[str, list[dict]] = {a["id"]: [] for a in aspects}
+    for f in sorted(facts, key=lambda f: (order.get(f["aspect"], 99), f["round"], -f["score"])):
+        if f["id"] in keep and f["aspect"] in by:
+            by[f["aspect"]].append(f)
+    return by, moved
+
+
+def _section(key: str, heading: str, kind: str, text: str, **extra) -> dict:
+    """報告書の節。original は人や LLM が直す前の文（戻すときに使う。直していなければ空）。"""
+    return {"key": key, "heading": heading, "kind": kind, "text": text, "original": "", "edited": False,
+            "rewritten": False, "instruction": "", "edited_at": 0, "busy": False, "error": "", **extra}
+
+
+def _fmt_time(t) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(t))) if t else ""
+
+
 def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> dict:
-    """集めた事実（引用を確かめた分）から報告書（Markdown）と出典の一覧を作る。caller が None なら LLM を使わない。"""
+    """集めた事実（引用を確かめた分）から報告書（節の並び body と Markdown）と出典の一覧を作る。
+    caller が None なら LLM を使わない。書けた節から保存するので、執筆中も画面で読める。"""
     r = get(rid)
     aspects = [a for a in r["plan"].get("aspects") or []]
     facts = facts_of(rid)
     order = {a["id"]: i for i, a in enumerate(aspects)}
     facts.sort(key=lambda f: (order.get(f["aspect"], 99), f["round"], -f["score"]))
+    by, moved = assign_facts(facts, aspects)
     refs: dict[str, str] = {}
     for f in facts:
         if f["chunk_id"] not in refs:
@@ -769,17 +852,24 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
     sens = "internal" if r["sensitivity"] != "public" else "public"
     use_llm = caller is not None
     notes: list[str] = []
-    sections: list[tuple[dict, str]] = []
+    title_of = {a["id"]: a["title"] for a in aspects}
+    secs: list[dict] = []
 
     def llm_ok(need: int) -> bool:
         return use_llm and caller is not None and caller.left >= need
 
     for a in aspects:
-        fs = [f for f in facts if f["aspect"] == a["id"]]
+        fs = by.get(a["id"]) or []
         if not fs:
-            text = "（この観点は飛ばしました）" if a.get("status") == "skipped" or a.get("skip") \
-                else "資料からは分かりませんでした。"
-            sections.append((a, text))
+            found = any(f["aspect"] == a["id"] for f in facts)
+            if found and moved.get(a["id"]):
+                text = ("この観点で見つかった事実は" + "・".join(f"「{title_of.get(x, x)}」" for x in moved[a["id"]])
+                        + "の節にまとめました。")
+            elif a.get("status") == "skipped" or a.get("skip"):
+                text = "（この観点は飛ばしました）"
+            else:
+                text = "資料からは分かりませんでした。"
+            secs.append(_section(a["id"], a["title"], "aspect", text, aspect=a["id"], question=a["question"], facts=0))
             continue
         text = ""
         if llm_ok(2):                                  # この節と要旨の分
@@ -795,13 +885,15 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
         text = re.sub(r"^#+\s.*$", "", text or "", flags=re.M).strip()
         if not text:
             text = _fact_list(fs, refs)
-        sections.append((a, mark_unsourced(clean_refs(text, valid))))
+        secs.append(_section(a["id"], a["title"], "aspect", mark_unsourced(clean_refs(text, valid)),
+                             aspect=a["id"], question=a["question"], facts=len(fs)))
+        update(rid, body={"sections": secs, "draft": True})
         log(rid, "執筆", f"節「{a['title']}」（事実 {len(fs)} 件）")
 
-    with_facts = [(a, t) for a, t in sections if _cited(t)]
+    with_facts = [x for x in secs if _cited(x["text"])]
     summary = ""
     if with_facts and llm_ok(1):
-        body = "\n\n".join(f"## {a['title']}\n{t[:1200]}" for a, t in with_facts)
+        body = "\n\n".join(f"## {x['heading']}\n{x['text'][:1200]}" for x in with_facts)
         try:
             summary = caller.text(SUMMARY_PROMPT.format(theme=r["theme"], sections=body), sensitivity=sens)
         except (LLMError, Budget, Stopped) as e:
@@ -809,20 +901,21 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
     summary = re.sub(r"^#+\s.*$", "", summary or "", flags=re.M).strip()
     if not summary:
         why = "中止したため" if stopped else "LLM の回数の上限のため" if caller is not None else "LLM を使わずに作ったため"
-        firsts = [re.split(r"(?<=。)|\n", t.strip().lstrip("-・ "), maxsplit=1)[0] for _, t in with_facts[:4]]
+        firsts = [re.split(r"(?<=。)|\n", x["text"].strip().lstrip("-・ "), maxsplit=1)[0] for x in with_facts[:4]]
         summary = (f"（{why}、要旨は各節の冒頭から作りました）\n" + "\n".join(f"- {s}" for s in firsts if s)) \
             if firsts else "資料から、このテーマに答える事実は見つかりませんでした。"
     summary = mark_unsourced(clean_refs(summary, valid))
 
     # 出典の番号を、報告書で引用した順（要旨 → 節）に振り直す。引用していない出典は後ろへ
-    seen = list(dict.fromkeys(re.findall(r"\[(S\d+)\]", "\n".join([summary] + [t for _, t in sections]))))
+    seen = list(dict.fromkeys(re.findall(r"\[(S\d+)\]", "\n".join([summary] + [x["text"] for x in secs]))))
     order_refs = seen + [x for x in refs.values() if x not in seen]
     renum = {old: f"S{i}" for i, old in enumerate(order_refs, 1)}
 
     def apply(text: str) -> str:
         return re.sub(r"\[(S\d+)\]", lambda m: f"[{renum.get(m.group(1), m.group(1))}]", text)
     summary = apply(summary)
-    sections = [(a, apply(t)) for a, t in sections]
+    for x in secs:
+        x["text"] = apply(x["text"])
     refs = {cid: renum[ref] for cid, ref in sorted(refs.items(), key=lambda kv: int(renum[kv[1]][1:]))}
 
     missing = []
@@ -838,9 +931,6 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
 
     chunks = load_chunks(list(refs))
     folder_of = {d["id"]: d["folder"] for d in db.list_docs()}
-    title_of = {a["id"]: a["title"] for a in aspects}
-    full = "\n".join([summary] + [t for _, t in sections])
-    cited = _cited(full)
     sources = []
     for cid, ref in refs.items():
         ch = chunks.get(cid)
@@ -857,36 +947,353 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False) -> d
                         "snippet": (ch["text"] if ch else fs[0]["quote"])[:300],
                         "quotes": list(dict.fromkeys(f["quote"][:200] for f in fs))[:4],
                         "sensitivity": ch["sensitivity"] if ch else "internal",
-                        "used": ref in cited, "why": why})
+                        "used": False, "why": why})
     # 社外秘の段落を読んだ調査は、引用した出典が公開だけでも社外秘として扱う（「分からなかったこと」などは読んだ段落から書くため）
     report_sens = "internal" if r["sensitivity"] != "public" or any(s["sensitivity"] != "public" for s in sources) \
         else "public"
-
-    scope = folders.describe_scope(r["scope"])
-    head = [f"# {r['title'] or r['theme'][:40]}", "",
-            f"- テーマ: {r['theme']}"]
-    if r["purpose"]:
-        head.append(f"- 目的: {r['purpose']}")
-    used_calls = caller.used if caller is not None else r["calls"]
-    head.append(f"- 範囲: {scope['full']}（{scope['docs']} 文書）・深さ: {DEPTHS[r['depth']]['label']}"
-                f"・LLM {used_calls}/{r['budget']} 回・{time.strftime('%Y-%m-%d %H:%M')}")
-    if stopped:
-        head.append("- 途中で中止したため、集めた事実だけで作った報告書です")
-    parts = head + ["", "## 要旨", summary]
-    for a, t in sections:
-        parts += ["", f"## {a['title']}", t]
-    parts += ["", "## 資料で分からなかったこと"] + ([f"- {m}" for m in missing] or ["- （なし）"])
-    parts += ["", "## 出典"] + ([_source_line(s) for s in sources if s["used"]] or ["- （なし）"])
-    unused = [_source_line(s) for s in sources if not s["used"]]
-    if unused:
-        parts += ["", "### 事実を抜き出したが本文で引用していない資料"] + unused
-    report = "\n".join(parts).strip() + "\n"
-    stats = {"facts": len(facts), "dropped": len(facts_of(rid, verified=False)),
+    body = {"sections": [_section("summary", "要旨", "summary", summary)] + secs
+            + [_section("missing", "資料で分からなかったこと", "missing",
+                        "\n".join(f"- {m}" for m in missing) or "- （なし）")],
+            "meta": {"calls": caller.used if caller is not None else r["calls"],
+                     "at": time.strftime("%Y-%m-%d %H:%M"), "stopped": stopped}}
+    kept = sum(len(v) for v in by.values())
+    stats = {"facts": len(facts), "dropped": len(facts_of(rid, verified=False)), "merged": len(facts) - kept,
              "sources": len(sources), "docs": len({s["doc_id"] for s in sources}),
-             "chunks": sum(int(a.get("chunks") or 0) for a in aspects), "unsourced": report.count(NO_SOURCE)}
-    update(rid, report=report, sources=sources, stats=stats, sensitivity=report_sens,
+             "chunks": sum(int(a.get("chunks") or 0) for a in aspects), "rewrites": 0}
+    r.update(body=body, sources=sources, stats=stats, sensitivity=report_sens)
+    _recompose(r)
+    update(rid, report=r["report"], body=body, sources=sources, stats=r["stats"], sensitivity=report_sens,
            warnings=list(dict.fromkeys(r["warnings"] + notes)))
     return get(rid)
+
+
+# ---------------------------------------------------------------- 報告書の組み立て（画面・Markdown・Word 共通）
+
+def _recompose(r: dict) -> dict:
+    """節の並び（body）から、出典の「本文で引用したか」・数・Markdown の報告書を作り直す（直すたびに呼ぶ）。"""
+    secs = r["body"].get("sections") or []
+    cited = _cited("\n".join(x["text"] for x in secs))
+    for s in r["sources"]:
+        s["used"] = s["ref"] in cited
+    r["stats"] = dict(r["stats"], unsourced=sum(x["text"].count(NO_SOURCE) for x in secs),
+                      edited=sum(1 for x in secs if x.get("edited") or x.get("rewritten")))
+    r["report"] = compose_markdown(r)
+    return r
+
+
+def _change_line(x: dict) -> str:
+    when = _fmt_time(x.get("edited_at"))
+    if x.get("rewritten"):
+        return f"- 「{x['heading']}」: LLM で書き直し（指示「{x.get('instruction') or '読みやすく'}」・{when}）"
+    return f"- 「{x['heading']}」: 人が手直し（{when}。手直しした文には〔出典なし〕の印を付けていません）"
+
+
+def header_lines(r: dict) -> list[str]:
+    """報告書の頭に置く説明（テーマ・目的・相談から・範囲・深さ・LLM の回数・日時）。"""
+    meta = r["body"].get("meta") or {}
+    scope = folders.describe_scope(r["scope"])
+    out = [f"テーマ: {r['theme']}"]
+    if r["purpose"]:
+        out.append(f"目的: {r['purpose']}")
+    if (r.get("origin") or {}).get("kind") == "chat":
+        out.append(f"相談「{r['origin'].get('title', '')}」から始めた調査です")
+    out.append(f"範囲: {scope['full']}（{scope['docs']} 文書）・深さ: {DEPTHS[r['depth']]['label']}"
+               f"・LLM {meta.get('calls', r['calls'])}/{r['budget']} 回・{meta.get('at', '')}".rstrip("・"))
+    if meta.get("stopped"):
+        out.append("途中で中止したため、集めた事実だけで作った報告書です")
+    return out
+
+
+def compose_markdown(r: dict) -> str:
+    secs = r["body"].get("sections") or []
+    parts = [f"# {r['title'] or r['theme'][:40]}", ""] + [f"- {x}" for x in header_lines(r)]
+    for x in secs:
+        parts += ["", f"## {x['heading']}", x["text"]]
+    changed = [x for x in secs if x.get("edited") or x.get("rewritten")]
+    if changed:
+        parts += ["", "## 手直しした節"] + [_change_line(x) for x in changed]
+    parts += ["", "## 出典"] + ([_source_line(s) for s in r["sources"] if s["used"]] or ["- （なし）"])
+    unused = [_source_line(s) for s in r["sources"] if not s["used"]]
+    if unused:
+        parts += ["", "### 事実を抜き出したが本文で引用していない資料"] + unused
+    return "\n".join(parts).strip() + "\n"
+
+
+def parse_report(r: dict) -> dict:
+    """v0.12 までの報告書（Markdown）を節の並びに直す。要旨が見つからなければ legacy（元の表示のまま）。"""
+    aspects = list(r["plan"].get("aspects") or [])
+    by, _ = assign_facts(facts_of(r["id"]), aspects)
+    free = list(aspects)
+    secs: list[dict] = []
+    blocks = re.split(r"^## (.+)$", r["report"], flags=re.M)
+    head = blocks[0]
+    for heading, text in zip(blocks[1::2], blocks[2::2]):
+        heading, text = heading.strip(), text.strip()
+        if heading in ("出典", "引用（出典ごと）"):
+            break
+        if heading == "要旨":
+            secs.append(_section("summary", "要旨", "summary", text))
+        elif heading == "資料で分からなかったこと":
+            secs.append(_section("missing", heading, "missing", text))
+        else:
+            a = next((x for x in free if x["title"] == heading), None)
+            if a:
+                free.remove(a)
+                secs.append(_section(a["id"], heading, "aspect", text, aspect=a["id"], question=a["question"],
+                                     facts=len(by.get(a["id"]) or [])))
+            else:
+                secs.append(_section(f"x{len(secs)}", heading, "aspect", text, facts=0))
+    if not any(x["key"] == "summary" for x in secs):
+        return {"legacy": True}
+    m = re.search(r"LLM (\d+)/\d+ 回・(\d{4}-\d\d-\d\d \d\d:\d\d)", head)
+    return {"sections": secs, "meta": {"calls": int(m.group(1)) if m else r["calls"], "at": m.group(2) if m else "",
+                                       "stopped": "途中で中止" in head, "migrated": True}}
+
+
+_REWRITING: set[tuple[str, str]] = set()
+
+
+def ensure_body(r: dict) -> dict:
+    """節の並びの無い報告書（v0.12 まで）を移す。書き直しの途中で再起動したときの印も外す。"""
+    if r["report"] and not r["body"].get("sections") and not r["body"].get("legacy"):
+        r["body"] = parse_report(r)
+        db.write("UPDATE research SET body=? WHERE id=?", (json.dumps(r["body"], ensure_ascii=False), r["id"]))
+    stale = [x for x in r["body"].get("sections") or [] if x.get("busy") and (r["id"], x["key"]) not in _REWRITING]
+    if stale:
+        with db._write_lock:
+            cur = get(r["id"])
+            for x in cur["body"].get("sections") or []:
+                if x.get("busy") and (r["id"], x["key"]) not in _REWRITING:
+                    x.update(busy=False, error="書き直しの途中で止まりました（もう一度お試しください）")
+            db.write("UPDATE research SET body=? WHERE id=?", (json.dumps(cur["body"], ensure_ascii=False), r["id"]))
+            r["body"] = cur["body"]
+    return r
+
+
+# ---------------------------------------------------------------- 報告書を直す・書き直す
+
+REWRITE_PROMPT = """[TASK:research_rewrite]
+調査報告書の節「{heading}」を、指示に従って書き直してください。
+
+# 調査のテーマ
+{theme}
+
+# 指示
+{instruction}
+
+# いまの本文
+{text}
+
+# 使える材料（先頭の [S1] などが出典の番号）
+{material}
+
+# 書き方
+- 材料にあることだけを書く。各文の末尾に、根拠にした材料の出典番号を [S1] のように付ける（複数可）
+- 見出しは付けない。指示に無いところは、いまの本文の内容を保つ"""
+
+
+def _editable(rid: str) -> dict:
+    r = get(rid)
+    if not r:
+        raise LookupError("調査が見つかりません")
+    if r["status"] in ACTIVE or not r["report"]:
+        raise ValueError("報告書ができてから直せます")
+    r = ensure_body(r)
+    if not r["body"].get("sections"):
+        raise ValueError("この報告書は古い形式のため直せません（調べ直すと直せるようになります）")
+    return r
+
+
+def _find(r: dict, key: str) -> dict:
+    x = next((x for x in r["body"]["sections"] if x["key"] == key), None)
+    if not x:
+        raise LookupError("節が見つかりません")
+    return x
+
+
+def _save_body(r: dict) -> dict:
+    _recompose(r)
+    update(r["id"], body=r["body"], report=r["report"], sources=r["sources"], stats=r["stats"])
+    return get(r["id"])
+
+
+def edit_section(rid: str, key: str, text: str) -> dict:
+    """人が節を手直しする。知らない出典番号は消す。〔出典なし〕の印は付けない（手直し済みの印を出す）。"""
+    text = str(text or "").replace("\r\n", "\n").strip()[:20000]
+    if not text:
+        raise ValueError("本文を入れてください")
+    with db._write_lock:
+        r = _editable(rid)
+        x = _find(r, key)
+        if x.get("busy"):
+            raise ValueError("書き直しの途中です。終わってから直してください")
+        text = clean_refs(text, {s["ref"] for s in r["sources"]})
+        if text == x["text"]:
+            return get(rid)
+        if not (x["edited"] or x["rewritten"]):
+            x["original"] = x["text"]
+        x.update(text=text, edited=True, rewritten=False, instruction="", edited_at=db.now(), error="")
+        r = _save_body(r)
+    log(rid, "手直し", f"節「{x['heading']}」を手直ししました")
+    return r
+
+
+def revert_section(rid: str, key: str) -> dict:
+    """手直し・書き直しの前の文に戻す。"""
+    with db._write_lock:
+        r = _editable(rid)
+        x = _find(r, key)
+        if x.get("busy"):
+            raise ValueError("書き直しの途中です")
+        if not (x["edited"] or x["rewritten"]):
+            return get(rid)
+        x.update(text=x["original"] or x["text"], original="", edited=False, rewritten=False, instruction="",
+                 edited_at=0, error="")
+        r = _save_body(r)
+    log(rid, "手直し", f"節「{x['heading']}」を元に戻しました")
+    return r
+
+
+def _material(r: dict, x: dict) -> str:
+    """書き直しに使う材料: 観点の節はその節の事実（いまの出典番号で）、要旨は各節の本文。"""
+    if x["kind"] == "summary":
+        return "\n\n".join(f"## {y['heading']}\n{y['text'][:1200]}" for y in r["body"]["sections"]
+                           if y["kind"] == "aspect" and _cited(y["text"]))
+    if x["kind"] != "aspect" or not x.get("aspect"):
+        return ""
+    aspects = r["plan"].get("aspects") or []
+    by, _ = assign_facts(facts_of(r["id"]), aspects)
+    ref_of = {s["chunk_id"]: s["ref"] for s in r["sources"]}
+    return "\n".join(f"- [{ref_of[f['chunk_id']]}] {f['claim']}（引用: 「{f['quote'][:120]}」）"
+                     for f in (by.get(x["aspect"]) or [])[:24] if f["chunk_id"] in ref_of)
+
+
+def rewrite_section(rid: str, key: str, instruction: str, *, wait: bool = False) -> dict:
+    """指示を添えて LLM に節を書き直させる（1 回。調査の回数には数えない）。裏で進み、終わると節が入れ替わる。
+    社外秘の資料を使った報告書はローカル LLM で書き直す。"""
+    instruction = str(instruction or "").strip()[:300] or "読みやすく書き直す"
+    with db._write_lock:
+        r = _editable(rid)
+        x = _find(r, key)
+        if x.get("busy"):
+            raise ValueError("この節は書き直しの途中です")
+        material = _material(r, x)
+        if not material:
+            raise ValueError("この節には書き直しに使える事実がありません")
+        cfg = load_config()
+        llm = LLM(cfg)
+        sens = "internal" if r["sensitivity"] != "public" else "public"
+        prof = choose_profile(llm, r["mode"], sens)
+        if not prof:
+            raise ValueError(no_llm_reason(llm, r["mode"], sens))
+        x.update(busy=True, error="")
+        update(rid, body=r["body"])
+        _REWRITING.add((rid, key))
+    prompt = REWRITE_PROMPT.format(heading=x["heading"], theme=r["theme"], instruction=instruction,
+                                   text=x["text"], material=material)
+
+    def job() -> None:
+        text, err = "", ""
+        try:
+            caller = Caller(rid, cfg, prof, 1, 0, lambda: None, count=False)
+            text = caller.text(prompt, sensitivity=sens)
+            text = re.sub(r"^#+\s.*$", "", text or "", flags=re.M).strip()
+            if not text:
+                err = "LLM の答えが空でした"
+        except (LLMError, Budget) as e:
+            err = f"書き直せませんでした: {e}"
+        except Exception as e:  # noqa: BLE001 - 失敗は節に出す
+            traceback.print_exc()
+            err = f"書き直せませんでした（内部エラー: {e}）"
+        try:
+            with db._write_lock:
+                cur = get(rid)
+                y = next((y for y in (cur["body"].get("sections") or []) if y["key"] == key), None) if cur else None
+                if y is not None:
+                    if err:
+                        y.update(busy=False, error=err)
+                        update(rid, body=cur["body"])
+                    else:
+                        if not (y["edited"] or y["rewritten"]):
+                            y["original"] = y["text"]
+                        y.update(text=mark_unsourced(clean_refs(text, {s["ref"] for s in cur["sources"]})),
+                                 rewritten=True, edited=False, instruction=instruction, edited_at=db.now(),
+                                 busy=False, error="")
+                        cur["stats"] = dict(cur["stats"], rewrites=int(cur["stats"].get("rewrites") or 0) + 1)
+                        _save_body(cur)
+            log(rid, "書き直し", f"節「{x['heading']}」" + (f": {err}" if err else f"を書き直しました（指示「{instruction[:40]}」）"))
+        finally:
+            _REWRITING.discard((rid, key))
+            if not wait:
+                db.close()
+
+    if wait:
+        job()
+    else:
+        threading.Thread(target=job, name=f"docvault-research-rewrite-{rid}", daemon=True).start()
+    return get(rid)
+
+
+def rename(rid: str, title: str) -> dict:
+    r = get(rid)
+    if not r:
+        raise LookupError("調査が見つかりません")
+    title = str(title or "").strip().replace("\n", " ")[:60]
+    if not title:
+        raise ValueError("名前を入れてください")
+    if r["body"].get("sections"):
+        r["title"] = title
+        _recompose(r)
+        update(rid, title=title, report=r["report"])
+    else:
+        update(rid, title=title)
+    return get(rid)
+
+
+# ---------------------------------------------------------------- 相談とのつながり
+
+def prefill_from_chat(chat_id: str, message_id: str = "") -> dict:
+    """相談の回答から調査の依頼を作る下書き: テーマは回答の前の質問、範囲・モードは相談のもの。
+    相談がクラウドで範囲に社外秘があれば、調査はローカルにする（社外秘をクラウドへ送らない）。"""
+    chat = db.get_chat(chat_id)
+    if not chat:
+        raise LookupError("相談が見つかりません")
+    msgs = db.chat_messages(chat_id)
+    idx = next((i for i, m in enumerate(msgs) if m["id"] == message_id), len(msgs))
+    question = next((m["content"] for m in reversed(msgs[:idx + 1]) if m["role"] == "user"), "") \
+        or next((m["content"] for m in reversed(msgs) if m["role"] == "user"), "")
+    theme = re.sub(r"\s+", " ", question).strip()[:200] or chat["title"]
+    scope = folders.clean_scope(chat["scope"])
+    mode = chat["mode"] if chat["mode"] in ("auto", "local", "cloud") else "auto"
+    note = ""
+    if mode == "cloud":
+        allowed, doc_sens = scope_docs(scope, "auto")
+        if data_sensitivity(allowed, doc_sens) != "public":
+            mode = "local"
+            note = "相談はクラウドでしたが、範囲に社外秘の文書があるため、調査はローカル LLM で行います"
+    return {"theme": theme, "purpose": f"相談「{chat['title'][:40]}」から", "scope": scope, "mode": mode,
+            "note": note, "form": guess_form(theme),
+            "from_chat": {"chat_id": chat_id, "message_id": message_id, "title": chat["title"]},
+            "scope_info": folders.describe_scope(scope)}
+
+
+def open_chat(rid: str) -> dict:
+    """この報告書について相談する: 引用した資料を範囲にした相談を作る（モードは調査と同じ）。"""
+    r = get(rid)
+    if not r:
+        raise LookupError("調査が見つかりません")
+    if not r["report"]:
+        raise ValueError("報告書ができてから相談できます")
+    docs = {d["id"] for d in db.list_docs()}
+    ids = list(dict.fromkeys(s["doc_id"] for s in r["sources"] if s.get("used") and s["doc_id"] in docs)) \
+        or list(dict.fromkeys(s["doc_id"] for s in r["sources"] if s["doc_id"] in docs))
+    scope = {"folders": [], "doc_ids": ids[:200], "tags": []} if ids else folders.clean_scope(r["scope"])
+    cfg = load_config()
+    chat = db.create_chat(f"{(r['title'] or r['theme'])[:30]}について", r["mode"], scope,
+                          cfg["rag"].get("default_strategy", "auto"), list(cfg["rag"].get("custom_methods") or []))
+    log(rid, "相談", f"報告書について相談を始めました（資料 {len(ids)} 件）")
+    chat["scope_info"] = folders.describe_scope(chat["scope"])
+    return chat
 
 
 # ---------------------------------------------------------------- 実行（バックグラウンド）
@@ -1078,12 +1485,35 @@ def resume() -> int:
 
 # ---------------------------------------------------------------- 画面・API 向け
 
+def progress_of(r: dict) -> float:
+    """一覧の小さな進み具合の棒（0〜1）: 観点の調査で 85%、節の執筆で残り。"""
+    if r["status"] in ("done", "stopped", "failed"):
+        return 1.0
+    if r["status"] != "running":
+        return 0.03 if r["status"] == "planning" else 0.06
+    aspects = [a for a in r["plan"].get("aspects") or [] if not a.get("skip")] or [None]
+    done = sum(1 for a in aspects if a and a.get("status") in ("done", "skipped"))
+    drafts = len(r["body"].get("sections") or []) if r["body"].get("draft") else 0
+    return round(min(0.99, 0.08 + 0.77 * done / len(aspects) + 0.15 * drafts / len(aspects)), 3)
+
+
+def status_brief() -> dict:
+    """画面の上の段（数秒ごとに読む）向け: 進行中の調査と、この 1 日に終わった調査（終わったらお知らせする）。"""
+    rows = db.query("SELECT id,title,theme,status,finished_at FROM research WHERE status IN ('planning','queued','running') "
+                    "OR finished_at > ? ORDER BY created_at DESC LIMIT 30", (db.now() - 86400,))
+    return {"active": [r["id"] for r in rows if r["status"] in ACTIVE],
+            "finished": [{"id": r["id"], "title": r["title"] or r["theme"][:40], "status": r["status"],
+                          "finished_at": r["finished_at"]} for r in rows if r["status"] not in ACTIVE]}
+
+
 def summary_row(r: dict) -> dict:
     aspects = r["plan"].get("aspects") or []
     return {"id": r["id"], "title": r["title"], "theme": r["theme"], "status": r["status"],
-            "status_label": r["status_label"], "depth": r["depth"], "mode": r["mode"],
+            "status_label": r["status_label"], "depth": r["depth"], "mode": r["mode"], "form": r["form"],
             "sensitivity": r["sensitivity"], "calls": r["calls"], "budget": r["budget"],
             "aspects": len(aspects), "aspects_done": sum(1 for a in aspects if a.get("status") in ("done", "skipped")),
+            "progress": progress_of(r), "origin": (r.get("origin") or {}).get("kind", ""),
+            "writing": bool(r["body"].get("draft")) and r["status"] == "running",
             "created_at": r["created_at"], "updated_at": r["updated_at"], "finished_at": r["finished_at"]}
 
 
@@ -1091,34 +1521,49 @@ def list_all() -> dict:
     cfg = load_config()
     rows = [summary_row(_row(x)) for x in db.query("SELECT * FROM research ORDER BY created_at DESC LIMIT 200")]
     return {"research": rows, "depths": depth_catalog(cfg), "default_depth": cfg["research"]["depth"],
-            "forms": FORMS, "runner": RUNNER.status()}
+            "forms": FORMS, "form_hints": FORM_HINTS, "runner": RUNNER.status()}
 
 
 def detail(rid: str) -> dict | None:
     r = get(rid)
     if not r:
         return None
+    r = ensure_body(r)
     r["scope_info"] = folders.describe_scope(r["scope"])
     r["needed"] = calls_needed(r["depth"], len([a for a in r["plan"].get("aspects") or [] if not a.get("skip")]))
     r["depth_label"] = DEPTHS[r["depth"]]["label"]
     r["seconds_per_call"] = SECONDS_PER_CALL
+    r["progress"] = progress_of(r)
     r["queue_position"] = (RUNNER.status()["queue"].index(rid) + 1) if rid in RUNNER.status()["queue"] else 0
     facts = facts_of(rid, verified=None)
     chunks = load_chunks(list({f["chunk_id"] for f in facts}))
+    by, _ = assign_facts([f for f in facts if f["verified"]], r["plan"].get("aspects") or [])
+    used = {f["id"] for fs in by.values() for f in fs}       # 重なった事実は、点数の高い観点の節でだけ使う
     return {"research": r, "log": logs(rid),
             "facts": [{"id": f["id"], "aspect": f["aspect"], "claim": f["claim"], "quote": f["quote"],
-                       "verified": f["verified"], "round": f["round"], "chunk_id": f["chunk_id"],
+                       "verified": f["verified"], "dup": f["verified"] and f["id"] not in used,
+                       "round": f["round"], "chunk_id": f["chunk_id"],
                        "doc_id": f["doc_id"], "doc_title": (chunks.get(f["chunk_id"]) or {}).get("doc_title", ""),
                        "locator": (chunks.get(f["chunk_id"]) or {}).get("locator", "")} for f in facts]}
 
 
-def export_markdown(rid: str) -> tuple[str, str]:
-    """(ファイル名, 本文)。社外秘の資料を使った報告書は、先頭に社外秘の印を入れる。"""
+def _file_name(r: dict, ext: str) -> str:
+    name = re.sub(r'[\\/:*?"<>|\s]+', "_", r["title"] or "調査").strip("_")[:60] or "調査"
+    return ("【社外秘】" if r["sensitivity"] != "public" else "") + name + ext
+
+
+def _ready(rid: str) -> dict:
     r = get(rid)
     if not r:
         raise LookupError("調査が見つかりません")
     if not r["report"]:
         raise ValueError("まだ報告書がありません")
+    return ensure_body(r)
+
+
+def export_markdown(rid: str) -> tuple[str, str]:
+    """(ファイル名, 本文)。社外秘の資料を使った報告書は、先頭とファイル名に社外秘の印を入れる。"""
+    r = _ready(rid)
     text = r["report"].rstrip("\n")
     quoted = [s for s in r["sources"] if s.get("used") and s.get("quotes")]
     if quoted:          # 書き出した文書だけで根拠を確かめられるように、出典ごとの引用を付ける
@@ -1128,5 +1573,53 @@ def export_markdown(rid: str) -> tuple[str, str]:
     text = text.rstrip("\n") + "\n"
     if r["sensitivity"] != "public":
         text = "**【社外秘】この報告書は社外秘の資料を含みます。社外へ出さないでください。**\n\n" + text
-    name = re.sub(r'[\\/:*?"<>|\s]+', "_", r["title"] or "調査").strip("_")[:60] or "調査"
-    return f"{name}.md", text
+    return _file_name(r, ".md"), text
+
+
+def export_docx(rid: str) -> tuple[str, bytes]:
+    """(ファイル名, Word の中身)。題名・説明・目次・節・分からなかったこと・手直しした節・出典の表。
+    社外秘の資料を使った報告書は、各ページの上とファイル名に社外秘の印を入れる。"""
+    from .docx_writer import Docx
+    r = _ready(rid)
+    internal = r["sensitivity"] != "public"
+    doc = Docx(title=r["title"] or r["theme"][:40],
+               header="【社外秘】社外へ出さないでください" if internal else "")
+    doc.title(r["title"] or r["theme"][:40])
+    for line in header_lines(r):
+        doc.para(line, style="Note")
+    if internal:
+        doc.para("【社外秘】この報告書は社外秘の資料を含みます。社外へ出さないでください。", style="Note", bold=True)
+    secs = r["body"].get("sections") or []
+    if not secs:                    # 古い形式で節に分けられなかった報告書は、Markdown をそのまま並べる
+        doc.markdown(re.sub(r"\A# .*\n", "", r["report"]))
+        return _file_name(r, ".docx"), doc.save()
+    changed = [x for x in secs if x.get("edited") or x.get("rewritten")]
+    toc = [x["heading"] for x in secs] + (["手直しした節"] if changed else []) + ["出典"]
+    doc.para("目次", style="TocTitle")
+    doc.numbered(toc)
+    for x in secs:
+        doc.heading(x["heading"], 1)
+        if x.get("rewritten"):
+            doc.para(f"（LLM で書き直した節・指示「{x.get('instruction') or '読みやすく'}」）", style="Note")
+        elif x.get("edited"):
+            doc.para("（人が手直しした節）", style="Note")
+        doc.markdown(x["text"])
+    if changed:
+        doc.heading("手直しした節", 1)
+        doc.bullets([_change_line(x)[2:] for x in changed])
+    doc.heading("出典", 1)
+    used = [s for s in r["sources"] if s["used"]]
+    if used:
+        doc.table(["番号", "資料", "箇所", "引用"],
+                  [[s["ref"], s["doc_title"], s["locator"] if s["locator"] != s["doc_title"] else "",
+                    "\n".join(f"「{q}」" for q in s.get("quotes") or [])] for s in used],
+                  widths=[8, 26, 18, 48])
+    else:
+        doc.para("（なし）")
+    unused = [s for s in r["sources"] if not s["used"]]
+    if unused:
+        doc.heading("事実を抜き出したが本文で引用していない資料", 2)
+        doc.table(["番号", "資料", "箇所"],
+                  [[s["ref"], s["doc_title"], s["locator"] if s["locator"] != s["doc_title"] else ""] for s in unused],
+                  widths=[10, 50, 40])
+    return _file_name(r, ".docx"), doc.save()

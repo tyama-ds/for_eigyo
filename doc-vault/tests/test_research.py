@@ -6,9 +6,12 @@
       * 社外秘がクラウドへ出ない（自動で範囲に社外秘があればローカルだけ・クラウドモードは公開文書だけ）
       * 引用が資料に無い事実を捨てる（報告書に入らない）
       * 観点を飛ばす・中止しても集めた事実で報告書を作る・再起動の後は済んだ観点をやり直さない
+  - 報告書（v0.13.0）: 同じ事実を 2 つの節で使わない・節の手直しと戻す・書き直し（LLM 1 回、回数に数えない）・
+    Word の書き出し・相談との行き来（相談から調査・報告書について相談）・古い報告書の移し替え
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -17,7 +20,10 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -34,7 +40,22 @@ from docvault.retrieval import INDEX, load_chunks  # noqa: E402
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 INTERNAL_MARKERS = ("温度センサーを 9 月 10 日に交換", "ファーム更新で解決", "是正処置記録")
 RESEARCH_TASKS = ("[TASK:research_plan]", "[TASK:research_extract]", "[TASK:research_section]",
-                  "[TASK:research_summary]")
+                  "[TASK:research_summary]", "[TASK:research_rewrite]")
+WNS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def docx_parts(data: bytes) -> dict[str, str]:
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        return {n: z.read(n).decode("utf-8") for n in z.namelist()}
+
+
+def docx_paragraphs(xml: str) -> list[tuple[str, str]]:
+    """(段落の書式, 文字) の並び（表の中の段落も含む）。"""
+    out = []
+    for p in ET.fromstring(xml).iter(WNS + "p"):
+        st = p.find(f"{WNS}pPr/{WNS}pStyle")
+        out.append((st.get(WNS + "val") if st is not None else "", "".join(t.text or "" for t in p.iter(WNS + "t"))))
+    return out
 
 
 class TestParts(unittest.TestCase):
@@ -67,6 +88,64 @@ class TestParts(unittest.TestCase):
             n = research.DEPTHS[depth]["aspects"]
             self.assertEqual(research.calls_needed(depth, n), research.budget_for(cfg, depth), depth)
         self.assertEqual([d["calls"] for d in research.depth_catalog(cfg)], [10, 26, 42])
+
+    def test_guess_form(self):
+        self.assertEqual(research.guess_form("S-2 と S-3 の違い"), "compare")
+        self.assertEqual(research.guess_form("北浜電機 vs 青嶺製作所"), "compare")
+        self.assertEqual(research.guess_form("VSCodeの使い方"), "overview")
+        self.assertEqual(research.guess_form("熱処理炉の不具合の経緯"), "timeline")
+        self.assertEqual(research.guess_form("新製品はいつ出荷されたか"), "timeline")
+        self.assertEqual(research.guess_form("いつもの点検の手順"), "overview")
+        self.assertEqual(research.usable_form("compare"), "overview")      # 比較表・時系列は v0.14.0 から
+        self.assertEqual(research.usable_form("overview"), "overview")
+
+    def test_assign_facts_uses_each_fact_once(self):
+        def fact(fid, aspect, chunk, claim, quote, score):
+            return {"id": fid, "aspect": aspect, "chunk_id": chunk, "claim": claim, "quote": quote,
+                    "score": score, "round": 0}
+        aspects = [{"id": "a1"}, {"id": "a2"}, {"id": "a3"}]
+        facts = [fact("f1", "a1", "c1", "炉を更新した", "炉を更新した。", 0.2),
+                 fact("f2", "a2", "c1", "熱処理炉を更新した", "「炉を更新した」", 0.5),   # 同じ段落の同じ引用
+                 fact("f3", "a1", "c2", "会議で決めた", "会議で決めた。", 0.3),
+                 fact("f4", "a3", "c9", "会議で決めた。", "別の段落の文。", 0.1),           # 同じ主張
+                 fact("f5", "a3", "c3", "費用は 3 億円", "費用は 3 億円。", 0.1)]
+        by, moved = research.assign_facts(facts, aspects)
+        self.assertEqual([f["id"] for f in by["a1"]], ["f3"])
+        self.assertEqual([f["id"] for f in by["a2"]], ["f2"])                 # 点数の高い観点で使う
+        self.assertEqual([f["id"] for f in by["a3"]], ["f5"])
+        self.assertEqual(moved, {"a1": ["a2"], "a3": ["a1"]})
+
+    def test_docx_writer(self):
+        from docvault.docx_writer import Docx
+        doc = Docx(title="題名", header="【社外秘】社外へ出さないでください")
+        doc.title("題名 & <記号>")
+        doc.heading("要旨", 1)
+        doc.markdown("本文の文 [S1]。**大事**なこと〔出典なし〕\n- 箇条 1\n  - 下の箇条\n1. 番号 1\n2. 番号 2\n"
+                     "> 引用の文\n| 列A | 列B |\n|---|---|\n| a | b |\n### 小見出し\n1. 別の一覧")
+        doc.table(["番号", "資料"], [["S1", "文書\n2 行目"]], widths=[1, 3])
+        parts = docx_parts(doc.save())
+        for name in ("[Content_Types].xml", "_rels/.rels", "word/document.xml", "word/styles.xml",
+                     "word/numbering.xml", "word/header1.xml", "word/footer1.xml", "word/_rels/document.xml.rels"):
+            self.assertIn(name, parts)
+            ET.fromstring(parts[name])                                       # 正しい XML
+        paras = docx_paragraphs(parts["word/document.xml"])
+        self.assertIn(("Title", "題名 & <記号>"), paras)
+        self.assertIn(("Heading1", "要旨"), paras)
+        self.assertIn(("Heading2", "小見出し"), paras)
+        self.assertIn(("Quote", "引用の文"), paras)
+        self.assertIn(("TableText", "2 行目"), paras)
+        self.assertEqual(sum(1 for st, _ in paras if st == "ListParagraph"), 5)
+        styles = set(re.findall(r'w:styleId="([^"]+)"', parts["word/styles.xml"]))
+        used = set(re.findall(r'w:(?:pStyle|rStyle|tblStyle) w:val="([^"]+)"', parts["word/document.xml"]))
+        self.assertLessEqual(used, styles)                                    # 使う書式はすべて定義してある
+        nums = set(re.findall(r'<w:num w:numId="(\d+)"', parts["word/numbering.xml"]))
+        self.assertLessEqual(set(re.findall(r'w:numId w:val="(\d+)"', parts["word/document.xml"])), nums)
+        self.assertEqual(len(nums), 3)                                        # 箇条書き 1 + 番号付きの一覧 2（数え直す）
+        self.assertEqual(parts["word/document.xml"].count("<w:tbl>"), 2)
+        self.assertIn("【社外秘】", parts["word/header1.xml"])
+        self.assertIn('w:val="Ref"', parts["word/document.xml"])
+        self.assertIn("<w:b/>", parts["word/document.xml"])
+        self.assertNotIn("word/header1.xml", docx_parts(Docx().save()))
 
 
 class TestResearchFlow(unittest.TestCase):
@@ -339,7 +418,154 @@ class TestResearchFlow(unittest.TestCase):
         self.assertTrue(self.api(f"/api/research/{d['research']['id']}/delete", {})["ok"])
         self.assertEqual(self.api(f"/api/research/{d['research']['id']}")["_status"], 404)
 
-    def test_09_no_internal_text_reached_cloud(self):
+    def wait_section(self, rid, key, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            r = self.api(f"/api/research/{rid}")["research"]
+            x = next(x for x in r["body"]["sections"] if x["key"] == key)
+            if not x["busy"]:
+                return r, x
+            time.sleep(0.1)
+        self.fail("書き直しが終わりません")
+
+    def test_10_report_body_edit_rewrite_word(self):
+        d = self.new_plan(depth="shallow", auto_start=True)
+        d = self.wait_status(d["research"]["id"], ("done", "failed", "stopped"))
+        r = d["research"]
+        rid = r["id"]
+        self.assertEqual(r["status"], "done", r["error"])
+        self.assertEqual(r["form"], "overview")
+        secs = r["body"]["sections"]
+        self.assertNotIn("draft", r["body"])
+        self.assertEqual([x["key"] for x in secs], ["summary", "a1", "a2", "a3", "a4", "missing"])
+        self.assertEqual([x["kind"] for x in secs], ["summary"] + ["aspect"] * 4 + ["missing"])
+        # 同じ事実を 2 つの観点の節で使わない（要旨は除く）。重なりは実際にあった
+        self.assertGreater(r["stats"]["merged"], 0)
+        aspect_texts = [x["text"] for x in secs if x["kind"] == "aspect"]
+        for f in d["facts"]:
+            if f["verified"]:
+                claim = f["claim"].rstrip("。")
+                self.assertLessEqual(sum(1 for t in aspect_texts if claim in t), 1, claim)
+        for x in secs:
+            self.assertIn(f"## {x['heading']}\n{x['text']}", r["report"])         # Markdown は節から作る
+        # 手直し: 知らない出典番号は消す。〔出典なし〕は付けない。手直しした節を報告書の終わりに載せる
+        before_a1 = next(x for x in secs if x["key"] == "a1")["text"]
+        text = "手で直した文です [S1]。知らない番号 [S99] は消える。出典の無い長い文をここに書いておきます。"
+        r = self.api(f"/api/research/{rid}/sections/a1", {"text": text}, method="PUT")["research"]
+        a1 = next(x for x in r["body"]["sections"] if x["key"] == "a1")
+        self.assertTrue(a1["edited"])
+        self.assertEqual(a1["original"], before_a1)
+        self.assertNotIn("[S99]", a1["text"])
+        self.assertNotIn(research.NO_SOURCE, a1["text"])
+        self.assertIn("手で直した文です [S1]。", r["report"])
+        self.assertIn("## 手直しした節", r["report"])
+        self.assertEqual(r["stats"]["edited"], 1)
+        # 戻す
+        r = self.api(f"/api/research/{rid}/sections/a1/revert", {})["research"]
+        a1 = next(x for x in r["body"]["sections"] if x["key"] == "a1")
+        self.assertEqual((a1["text"], a1["edited"], a1["original"]), (before_a1, False, ""))
+        self.assertNotIn("## 手直しした節", r["report"])
+        # 書き直し: LLM 1 回（社外秘を含むのでローカル）。調査の回数には数えない
+        calls, start, reqs = r["calls"], len(mock_llm.RESEARCH_CALLS), len(mock_llm.REQUESTS)
+        key = next(x["key"] for x in r["body"]["sections"] if x["kind"] == "aspect" and x["facts"])
+        r = self.api(f"/api/research/{rid}/sections/{key}/rewrite", {"instruction": "短く"})["research"]
+        self.assertTrue(next(x for x in r["body"]["sections"] if x["key"] == key)["busy"])
+        r, a2 = self.wait_section(rid, key)
+        self.assertEqual(mock_llm.RESEARCH_CALLS[start:], ["rewrite"])
+        self.assertEqual({q["body"]["model"] for q in self.research_requests(reqs)}, {"local-chat"})
+        self.assertTrue(a2["rewritten"], a2)
+        self.assertEqual(a2["instruction"], "短く")
+        self.assertTrue(a2["text"].startswith("書き直し:"), a2["text"])
+        self.assertEqual(len(a2["text"].split("\n")), 1)
+        self.assertRegex(a2["text"], r"\[S\d+\]")
+        self.assertEqual(r["calls"], calls)
+        self.assertEqual(r["stats"]["rewrites"], 1)
+        self.assertIn("LLM で書き直し（指示「短く」", r["report"])
+        # 書き直せない節・空の手直し・知らない節
+        self.assertEqual(self.api(f"/api/research/{rid}/sections/missing/rewrite", {})["_status"], 400)
+        self.assertEqual(self.api(f"/api/research/{rid}/sections/a1", {"text": " "}, method="PUT")["_status"], 400)
+        self.assertEqual(self.api(f"/api/research/{rid}/sections/zz", {"text": "x"}, method="PUT")["_status"], 404)
+        # 名前を変える
+        r = self.api(f"/api/research/{rid}/rename", {"title": "S-2 品質の報告"})["research"]
+        self.assertTrue(r["report"].startswith("# S-2 品質の報告\n"))
+        # Word: 見出し・目次・出典の表・社外秘の注意書き（各ページの上とファイル名）
+        with _opener.open(self.base + f"/api/research/{rid}/export?format=docx", timeout=10) as res:
+            self.assertEqual(res.headers["Content-Type"],
+                             "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            disp = urllib.parse.unquote(res.headers["Content-Disposition"])
+            data = res.read()
+        self.assertIn("【社外秘】S-2_品質の報告.docx", disp)
+        parts = docx_parts(data)
+        paras = docx_paragraphs(parts["word/document.xml"])
+        heads = [t for st, t in paras if st == "Heading1"]
+        self.assertEqual(heads, [x["heading"] for x in r["body"]["sections"]] + ["手直しした節", "出典"])
+        self.assertIn(("Title", "S-2 品質の報告"), paras)
+        self.assertIn(("TocTitle", "目次"), paras)
+        self.assertIn("【社外秘】", parts["word/header1.xml"])
+        self.assertIn(("TableText", "引用"), paras)
+        used = [s for s in r["sources"] if s["used"]]
+        cells = [t for st, t in paras if st == "TableText"]
+        for s in used:
+            self.assertIn(s["ref"], cells)
+        self.assertTrue(any(t.startswith("書き直し:") for _, t in paras))
+        with _opener.open(self.base + f"/api/research/{rid}/export?format=md", timeout=10) as res:
+            self.assertIn("【社外秘】S-2_品質の報告.md", urllib.parse.unquote(res.headers["Content-Disposition"]))
+        self.assertEqual(self.api(f"/api/research/{rid}/export?format=pdf")["_status"], 400)
+
+    def test_11_chat_links(self):
+        """相談 → 調査（質問をテーマに、範囲・モードを引き継ぐ。クラウドの相談でも社外秘があればローカル）、
+        調査 → 相談（引用した資料を範囲に）。"""
+        chat = self.api("/api/chats", {"mode": "cloud", "title": "S-2 について"})["chat"]
+        db.add_message(chat["id"], "user", "SkyEdge S-2 の品質問題はどう対応した？")
+        ans = db.add_message(chat["id"], "assistant", "資料によると…[S1]")
+        pre = self.api(f"/api/research/prefill?chat={chat['id']}&message={ans['id']}")["prefill"]
+        self.assertEqual(pre["theme"], "SkyEdge S-2 の品質問題はどう対応した？")
+        self.assertEqual(pre["mode"], "local")
+        self.assertTrue(pre["note"])
+        self.assertEqual(pre["from_chat"]["chat_id"], chat["id"])
+        public = [d["id"] for d in db.list_docs() if d["sensitivity"] == "public"][:3]
+        chat2 = self.api("/api/chats", {"mode": "cloud", "scope": {"doc_ids": public}})["chat"]
+        db.add_message(chat2["id"], "user", "青嶺製作所とは")
+        pre2 = self.api(f"/api/research/prefill?chat={chat2['id']}")["prefill"]
+        self.assertEqual((pre2["mode"], pre2["note"], pre2["scope"]["doc_ids"]), ("cloud", "", public))
+        self.assertEqual(self.api("/api/research/prefill?chat=cnone")["_status"], 404)
+        r = self.api("/api/research", {**{k: pre[k] for k in ("theme", "purpose", "scope", "mode", "from_chat")},
+                                       "depth": "shallow", "auto_start": True})["research"]
+        self.assertEqual(r["origin"]["chat_id"], chat["id"])
+        d = self.wait_status(r["id"], ("done", "failed", "stopped"))
+        r = d["research"]
+        self.assertEqual(r["status"], "done", r["error"])
+        self.assertIn("相談「S-2 について」から始めた調査です", r["report"])
+        self.assertEqual(self.api("/api/research")["research"][0]["origin"], "chat")
+        c = self.api(f"/api/research/{r['id']}/chat", {})["chat"]
+        self.assertEqual(c["mode"], "local")
+        self.assertTrue(c["title"].endswith("について"))
+        cited = {s["doc_id"] for s in r["sources"] if s["used"]}
+        self.assertEqual(set(c["scope"]["doc_ids"]), cited)
+        self.assertEqual(self.api(f"/api/chats/{c['id']}")["chat"]["id"], c["id"])
+
+    def test_12_old_reports_are_migrated(self):
+        rid = next(x["id"] for x in self.api("/api/research")["research"] if x["status"] == "done")
+        r = research.get(rid)
+        keys = [x["key"] for x in r["body"]["sections"]]
+        db.write("UPDATE research SET body='{}' WHERE id=?", (rid,))         # v0.12 までの報告書（Markdown だけ）
+        r2 = self.api(f"/api/research/{rid}")["research"]
+        self.assertEqual([x["key"] for x in r2["body"]["sections"]], keys)
+        self.assertTrue(r2["body"]["meta"]["migrated"])
+        self.assertEqual(r2["body"]["meta"]["calls"], r["body"]["meta"]["calls"])
+        out = self.api(f"/api/research/{rid}/sections/summary", {"text": "直した要旨 [S1]。"}, method="PUT")
+        self.assertIn("直した要旨 [S1]。", out["research"]["report"])
+        # 節に分けられない報告書は、元の表示のまま（Word は Markdown をそのまま並べる）
+        db.write("UPDATE research SET body='{}', report=? WHERE id=?", ("# 古い報告\n\n本文だけ\n", rid))
+        r3 = self.api(f"/api/research/{rid}")["research"]
+        self.assertTrue(r3["body"]["legacy"])
+        self.assertEqual(self.api(f"/api/research/{rid}/sections/summary", {"text": "x"}, method="PUT")["_status"],
+                         400)
+        with _opener.open(self.base + f"/api/research/{rid}/export?format=docx", timeout=10) as res:
+            paras = docx_paragraphs(docx_parts(res.read())["word/document.xml"])
+        self.assertIn(("", "本文だけ"), paras)
+
+    def test_99_no_internal_text_reached_cloud(self):
         leaked = []
         for req in mock_llm.REQUESTS:
             if req["body"].get("model") not in ("cloud-chat", "cloud-embed"):

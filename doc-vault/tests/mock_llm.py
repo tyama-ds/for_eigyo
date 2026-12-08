@@ -81,6 +81,8 @@ def respond(prompt: str) -> str:
         return research_section(prompt)
     if task == "research_summary":
         return research_summary(prompt)
+    if task == "research_rewrite":
+        return research_rewrite(prompt)
     if task == "grade":
         return json.dumps({"sufficient": True, "missing": "", "query": ""})
     if task == "rerank":
@@ -173,6 +175,17 @@ def research_summary(prompt: str) -> str:
     RESEARCH_CALLS.append("summary")
     firsts = re.findall(r"^## .*\n(.*?\[S\d+\])", prompt, re.M)
     return "\n".join(firsts[:3]) or "要旨です。"
+
+
+def research_rewrite(prompt: str) -> str:
+    """節の書き直し: 材料の出典つきの行から 2 文（指示に「短く」があれば 1 文）。「書き直し:」で始める。"""
+    RESEARCH_CALLS.append("rewrite")
+    instruction = prompt.split("# 指示", 1)[-1].split("# いまの本文", 1)[0]
+    material = prompt.split("# 使える材料", 1)[-1].split("# 書き方", 1)[0]
+    rows = re.findall(r"^- \[(S\d+)\] (.*?)（引用:", material, re.M) \
+        or [(m.group(2), m.group(1)) for m in re.finditer(r"^(.*?)\[(S\d+)\]", material, re.M)]
+    n = 1 if "短く" in instruction else 2
+    return "\n".join(f"書き直し: {claim.strip().rstrip('。')}。[{ref}]" for ref, claim in rows[:n]) or "書き直せません。"
 
 
 def decide(prompt: str) -> str:
