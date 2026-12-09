@@ -211,7 +211,12 @@ function renderMd(text) {
 // ---------------------------------------------------------------- tabs / status
 
 function showTab(name) {
-  $$(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  $$(".tab").forEach((b) => {
+    const on = b.dataset.tab === name;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+    b.tabIndex = on ? 0 : -1;
+  });
   $$(".panel").forEach((p) => p.classList.toggle("hidden", p.id !== `tab-${name}`));
   if (name === "docs") loadDocs();
   if (name === "graph") loadGraph();
@@ -220,6 +225,22 @@ function showTab(name) {
   if (name === "research") loadResearch();
 }
 $$(".tab").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+{ // 幅が狭いとヘッダーが 2 段になるので、相談と調査の画面の高さをヘッダーに合わせる
+  const bar = $(".topbar");
+  const setH = () => document.documentElement.style.setProperty("--topbar-h", `${bar.offsetHeight}px`);
+  setH();
+  if (window.ResizeObserver) new ResizeObserver(setH).observe(bar);
+}
+$("#tabs").addEventListener("keydown", (e) => {   // ←→・Home・End でタブを移る
+  const tabs = $$(".tab"), i = tabs.indexOf(document.activeElement);
+  if (i < 0) return;
+  const j = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+  if (j === undefined) return;
+  e.preventDefault();
+  const t = tabs[(j + tabs.length) % tabs.length];
+  t.focus();
+  showTab(t.dataset.tab);
+});
 
 async function pollStatus() {
   const st = await api("/api/status");

@@ -22,21 +22,45 @@ code { background: var(--bg2); padding: 1px 5px; border-radius: 4px; font-size: 
 pre { background: var(--bg2); padding: 10px; border-radius: 8px; overflow: auto; font-size: 12px; }
 
 /* ---------------- header ---------------- */
-.topbar { display: flex; align-items: center; gap: 18px; padding: 10px 20px;
-  background: #121a2a; border-bottom: 1px solid var(--border); flex-wrap: wrap; position: sticky; top: 0; z-index: 20; }
-.brand { display: flex; align-items: baseline; gap: 10px; }
+/* タブはヘッダーの下の線に付け、選んだタブは下の画面とつながって見える */
+.topbar { display: grid; grid-template-columns: auto auto minmax(0, 1fr); grid-template-areas: "brand tabs conn";
+  align-items: end; column-gap: 28px; padding: 6px 20px 0;
+  background: #121a2a; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 20; }
+.brand { grid-area: brand; align-self: center; display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .brand-mark { color: var(--accent); font-size: 18px; }
 .brand-name { font-weight: 700; font-size: 17px; }
 .brand-sub { color: var(--muted); font-size: 12px; }
 .brand-ver { align-self: center; font: 600 11px/1 ui-monospace, Consolas, monospace; color: var(--muted);
   padding: 3px 7px; border: 1px solid var(--border); border-radius: 999px; }
 .brand-ver:empty { display: none; }
-.tabs { display: flex; gap: 4px; }
-.tab { background: none; border: 1px solid transparent; color: var(--muted); padding: 6px 16px;
-  border-radius: 8px; cursor: pointer; font-size: 14px; }
-.tab:hover { color: var(--text); }
-.tab.active { color: var(--text); background: var(--card); border-color: var(--border); }
-.conn { margin-left: auto; font-size: 12px; color: var(--muted); display: flex; gap: 12px; flex-wrap: wrap; }
+.tabs { grid-area: tabs; display: flex; gap: 3px; margin-bottom: -1px; padding-top: 6px; }
+.tab { position: relative; display: inline-flex; align-items: center; gap: 7px; padding: 8px 16px 9px;
+  background: rgba(255, 255, 255, .025); color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1.2;
+  border: 1px solid rgba(42, 53, 80, .75); border-bottom-color: var(--border); border-radius: 10px 10px 0 0;
+  transition: background .15s, color .15s; }
+.tab-ic { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8;
+  stroke-linecap: round; stroke-linejoin: round; }
+.tab:hover { color: var(--text); background: rgba(255, 255, 255, .06); }
+.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tab.active { color: var(--text); font-weight: 600; background: var(--bg); border-color: var(--border);
+  border-bottom-color: var(--bg); box-shadow: inset 0 2px 0 var(--accent); }
+.tab.active .tab-ic { color: var(--accent); }
+.conn { grid-area: conn; align-self: center; justify-content: flex-end; font-size: 12px; color: var(--muted);
+  display: flex; gap: 4px 12px; flex-wrap: wrap; min-width: 0; }
+/* 幅が足りなければタブを 2 段目に、スマホ幅ではアイコンを上・名前を下にして 5 つを等分 */
+@media (max-width: 1180px) {
+  .topbar { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "brand conn" "tabs tabs"; row-gap: 6px; padding-top: 8px; }
+  .tabs { padding-top: 0; }
+}
+@media (max-width: 640px) {
+  .topbar { grid-template-columns: minmax(0, 1fr); grid-template-areas: "brand" "conn" "tabs"; padding: 8px 12px 0; }
+  .brand { flex-wrap: wrap; row-gap: 2px; }
+  .conn { justify-content: flex-start; }
+  .tabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; }
+  .tab { flex-direction: column; gap: 3px; padding: 7px 2px 6px; font-size: 12px; }
+  .tab-ic { width: 19px; height: 19px; }
+}
+@media (prefers-reduced-motion: reduce) { .tab { transition: none; } }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; background: var(--muted); }
 .dot.ok { background: var(--ok); } .dot.ng { background: var(--ng); } .dot.busy { background: var(--warn); }
 
@@ -90,7 +114,7 @@ input.beam-input { width: 64px; }
 
 /* ---------------- chat ---------------- */
 .chat-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 14px;
-  height: calc(100vh - 100px); min-height: 520px; }
+  height: calc(100vh - var(--topbar-h, 53px) - 47px); min-height: 520px; }  /* --topbar-h は app.js がヘッダーの高さを測って入れる */
 .chat-list { overflow: auto; }
 .chat-item { padding: 8px 10px; border-radius: 8px; cursor: pointer; margin-top: 4px;
   border: 1px solid transparent; display: flex; gap: 6px; align-items: center; }

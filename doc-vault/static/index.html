@@ -15,12 +15,27 @@
     <span class="brand-ver" id="brand-ver" title="Doc Vault のバージョン"></span>
     <span class="brand-sub">文書管理 × RAG 相談</span>
   </div>
-  <nav class="tabs" id="tabs">
-    <button class="tab active" data-tab="chat">相談</button>
-    <button class="tab" data-tab="research" title="テーマを観点に分けて文書を調べ、出典付きの報告書にまとめます">調査</button>
-    <button class="tab" data-tab="docs">文書</button>
-    <button class="tab" data-tab="graph">グラフ</button>
-    <button class="tab" data-tab="settings">設定</button>
+  <nav class="tabs" id="tabs" role="tablist" aria-label="画面の切り替え">
+    <button class="tab active" data-tab="chat" role="tab" aria-selected="true" aria-controls="tab-chat"
+      title="文書に質問して、出典付きで答えてもらいます">
+      <svg class="tab-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4.5 4v-4A2.5 2.5 0 0 1 4 13.5z"/><path d="M8 8.8h8M8 11.8h5"/></svg>
+      <span class="tab-label">相談</span></button>
+    <button class="tab" data-tab="research" role="tab" aria-selected="false" aria-controls="tab-research" tabindex="-1"
+      title="テーマを観点に分けて文書を調べ、出典付きの報告書にまとめます">
+      <svg class="tab-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5H6.5A1.5 1.5 0 0 0 5 5v14a1.5 1.5 0 0 0 1.5 1.5H10"/><path d="M8.5 8h6M8.5 11.5h3"/><circle cx="15.5" cy="15" r="3.5"/><path d="m18 17.5 2.5 2.5"/></svg>
+      <span class="tab-label">調査</span></button>
+    <button class="tab" data-tab="docs" role="tab" aria-selected="false" aria-controls="tab-docs" tabindex="-1"
+      title="文書を取り込み、フォルダで整理します">
+      <svg class="tab-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7A2 2 0 0 1 5.5 5h3.8l2 2.5h7.2a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M3.5 11h17"/></svg>
+      <span class="tab-label">文書</span></button>
+    <button class="tab" data-tab="graph" role="tab" aria-selected="false" aria-controls="tab-graph" tabindex="-1"
+      title="文書から作ったナレッジグラフを見て、エンティティを直します">
+      <svg class="tab-ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12.5" cy="18" r="2.5"/><path d="M8.5 6.8l7-.6M7.2 9.2l4.1 6.6M17 8.3l-3.4 7.4"/></svg>
+      <span class="tab-label">グラフ</span></button>
+    <button class="tab" data-tab="settings" role="tab" aria-selected="false" aria-controls="tab-settings" tabindex="-1"
+      title="LLM・検索・調査などの設定">
+      <svg class="tab-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h8M16 6.5h4M4 12h3M11 12h9M4 17.5h10M18 17.5h2"/><circle cx="14" cy="6.5" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="16" cy="17.5" r="2"/></svg>
+      <span class="tab-label">設定</span></button>
   </nav>
   <div class="conn" id="conn-status">状態を確認中…</div>
 </header>
