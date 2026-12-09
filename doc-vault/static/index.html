@@ -95,42 +95,63 @@
   <!-- ============================ 調査 ============================ -->
   <section class="panel hidden" id="tab-research">
     <div class="chat-layout">
-      <aside class="chat-list">
+      <aside class="chat-list rs-list">
         <button class="btn primary wide" id="rs-new">＋ 新しい調査</button>
+        <input type="search" id="rs-search" class="rs-search" placeholder="調査を探す（題名・テーマ）" aria-label="調査を探す">
+        <div class="rs-filter" id="rs-filter" role="group" aria-label="調査の絞り込み">
+          <button class="on" data-f="all">すべて</button><button data-f="active">調査中</button><button data-f="done">完了</button><button data-f="internal">社外秘</button>
+        </div>
         <div id="rs-items"></div>
       </aside>
       <div class="chat-main rs-main">
-        <!-- 依頼 -->
+        <!-- 依頼: テーマだけで始められる。細かい指定はたたんだ 1 行から開く -->
         <div class="rs-pane" id="rs-request">
-          <div class="rs-steps" aria-label="調査の流れ"><span class="on">① 依頼</span><span>② 計画の確認</span><span>③ 調査</span><span>④ 報告書</span></div>
-          <h2>何を調べますか</h2>
-          <p class="hint">テーマを観点に分け、観点ごとに文書を検索して事実を抜き出し、出典付きの報告書にまとめます。
-            抜き出した事実は、引用が資料の本文に<b>そのまま</b>あるものだけを使います。</p>
-          <label class="field-label" for="rs-theme">テーマ（必須）</label>
-          <textarea id="rs-theme" rows="3" placeholder="例: SkyEdge S-2 の品質問題の経緯と対策"></textarea>
-          <label class="field-label" for="rs-purpose">目的（任意・報告書を何に使うか）</label>
-          <input type="text" id="rs-purpose" placeholder="例: 北浜電機への説明資料の下調べ">
-          <label class="field-label">範囲</label>
-          <div class="scope-bar" title="この調査で検索する文書">
-            <span class="scope-label" id="rs-scope-label">📚 すべての文書</span>
-            <span class="scope-count" id="rs-scope-count"></span>
-            <button class="btn small" id="rs-scope-change" type="button">範囲を変える</button>
-          </div>
-          <label class="field-label">報告書の形</label>
-          <div class="mode-cards" id="rs-forms"></div>
-          <label class="field-label">深さ（観点の数と、LLM を呼ぶ回数の上限）</label>
-          <div class="mode-cards" id="rs-depths"></div>
-          <label class="field-label" for="rs-mode">モード</label>
-          <select id="rs-mode">
-            <option value="auto">自動（社外秘を含むならローカル）</option>
-            <option value="local">ローカルのみ</option>
-            <option value="cloud">クラウド（公開文書だけを調べる）</option>
-          </select>
-          <div class="rs-note" id="rs-note"></div>
-          <div class="row gap wrap top-space">
-            <button class="btn primary big" id="rs-plan" type="button">計画を作る</button>
-            <button class="btn" id="rs-quick" type="button" title="観点の計画を確かめずに、そのまま調査を始めます">確認せず始める</button>
-            <span class="hint" id="rs-msg"></span>
+          <div class="rs-req">
+            <div class="rs-steps" aria-label="調査の流れ"><span class="on">① 依頼</span><span>② 計画の確認</span><span>③ 調査</span><span>④ 報告書</span></div>
+            <h2 class="rs-ask">何を調べますか</h2>
+            <div class="rs-origin hidden" id="rs-origin"></div>
+            <textarea id="rs-theme" rows="2" placeholder="例: SkyEdge S-2 の品質問題の経緯と対策" aria-label="調べるテーマ"></textarea>
+            <div class="rs-examples" id="rs-examples"></div>
+            <div class="field-label">報告書の形</div>
+            <div class="rs-forms" id="rs-forms" role="radiogroup" aria-label="報告書の形"></div>
+            <div class="rs-form-hint" id="rs-form-hint"></div>
+            <button class="rs-summary" id="rs-summary" type="button" aria-expanded="false" aria-controls="rs-details"></button>
+            <div class="rs-details hidden" id="rs-details">
+              <div class="field-label">範囲</div>
+              <div class="scope-bar" title="この調査で検索する文書">
+                <span class="scope-label" id="rs-scope-label">📚 すべての文書</span>
+                <span class="scope-count" id="rs-scope-count"></span>
+                <button class="btn small" id="rs-scope-change" type="button">範囲を変える</button>
+              </div>
+              <div class="field-label">深さ（観点の数と、LLM を呼ぶ回数の上限）</div>
+              <div class="mode-cards" id="rs-depths"></div>
+              <label class="field-label" for="rs-mode">モード</label>
+              <select id="rs-mode">
+                <option value="auto">自動（社外秘を含むならローカル）</option>
+                <option value="local">ローカルのみ</option>
+                <option value="cloud">クラウド（公開文書だけを調べる）</option>
+              </select>
+              <label class="field-label" for="rs-purpose">目的（任意・報告書を何に使うか）</label>
+              <input type="text" id="rs-purpose" placeholder="例: 北浜電機への説明資料の下調べ">
+              <div class="field-label">外部の資料（任意・社内の資料に無い事実を補う）</div>
+              <div class="rs-ext" id="rs-ext">
+                <textarea id="rs-urls" rows="2" placeholder="ページの URL を 1 行に 1 つ（最大 10 件）" aria-label="外部の資料の URL" aria-describedby="rs-ext-note"></textarea>
+                <div class="row wrap gap-s">
+                  <button class="btn small" id="rs-file-pick" type="button">＋ ファイルを渡す…</button>
+                  <input type="file" id="rs-files" multiple hidden>
+                  <span class="muted">ほかのツールの調査結果（Deep Research のレポートなど）も渡せます</span>
+                </div>
+                <ul class="rs-ext-files" id="rs-ext-files"></ul>
+                <div class="hint" id="rs-ext-note"></div>
+              </div>
+            </div>
+            <div class="rs-note" id="rs-note"></div>
+            <div class="rs-actband">
+              <button class="btn primary big" id="rs-plan" type="button">計画を作る</button>
+              <button class="btn" id="rs-quick" type="button" title="観点の計画を確かめずに、そのまま調査を始めます">確認せず始める</button>
+              <span class="kbd-hint">Ctrl＋Enter でも計画を作れます</span>
+              <span class="hint" id="rs-msg" role="status"></span>
+            </div>
           </div>
         </div>
         <!-- 計画の確認・進み具合・報告書 -->
@@ -408,6 +429,35 @@
         </div>
         <p class="hint" id="rc-note"></p>
       </div>
+      <div class="card" id="web-card">
+        <h2>外部の事実（Web）</h2>
+        <p class="hint">調査で、社内の資料に無い事実を Web 検索と、依頼で渡した URL から補います。外へ送るのは<b>検索語とページの URL だけ</b>で、
+          社内文書の本文は送りません。社外秘の文書にしか出てこない語（顧客名・社内の型番など）を含む検索語は送りません。
+          取ったページは「外部資料」フォルダに公開の文書として保存し、同じ URL は取り直しません。</p>
+        <label class="check rw-on"><input type="checkbox" id="rw-enabled"> 調査で Web 検索を使う（計画の画面で、観点ごとに「社内だけ／社内＋Web」を選べます）</label>
+        <div class="rw-body" id="rw-body">
+          <div class="two">
+            <div><label class="field-label" for="rw-engine">検索の仕組み</label>
+              <select id="rw-engine">
+                <option value="duckduckgo">DuckDuckGo（Deep Research Tool と同じ）</option>
+                <option value="searxng">社内の SearXNG</option>
+              </select></div>
+            <div data-only="rw-searxng"><label class="field-label" for="rw-searxng_url">SearXNG の URL</label>
+              <input type="text" id="rw-searxng_url" placeholder="例: http://searxng.example.local:8080"></div>
+          </div>
+          <label class="check" data-only="rw-searxng"><input type="checkbox" id="rw-searxng_direct"> SearXNG へはプロキシを通さずにつなぐ（社内のサーバのとき）</label>
+          <label class="check"><input type="checkbox" id="rw-use_proxy"> プロキシを使う（URL が空なら環境変数、無ければ Windows のプロキシ設定）</label>
+          <input type="text" id="rw-proxy_url" placeholder="プロキシの URL（任意。例: http://proxy.example.co.jp:8080）" aria-label="プロキシの URL">
+          <label class="field-label" for="rw-allow_terms">外へ出してよい語（社外秘の文書にしか出てこないが、検索に使ってよい語。1 行に 1 つ）</label>
+          <textarea id="rw-allow_terms" rows="3" placeholder="例: 自社の公開済みの製品名"></textarea>
+          <div class="field-label">試しに検索する（入れた検索語 1 つだけを送ります。保存していない値で試せます）</div>
+          <div class="row gap-s rw-test">
+            <input type="text" id="rw-test-q" placeholder="例: 金属 3D プリンタ 市場規模" aria-label="試す検索語">
+            <button class="btn small" id="rw-test" type="button">試す</button>
+          </div>
+          <div class="rw-test-result" id="rw-test-result" role="status"></div>
+        </div>
+      </div>
       <div class="card">
         <h2>音声入力（相談の文字起こし）</h2>
         <p class="hint">相談の 🎤 ボタンで、話した内容を質問欄に書き起こします。音声には質問の内容が入るため、
@@ -468,6 +518,7 @@
       <button class="btn small" id="viewer-close">閉じる</button>
     </div>
   </div>
+  <div class="viewer-ext hidden" id="viewer-ext"></div>
   <div class="viewer-body" id="viewer-body"></div>
 </aside>
 

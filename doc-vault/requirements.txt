@@ -3,3 +3,4 @@ pypdf>=4.0          # PDF の取り込み（純 Python）。PDF を扱うなら�
 anthropic>=1.0      # クラウド LLM に Claude を使う場合
 # pymupdf           # PDF 抽出をより高精度・高速に（入っていれば pypdf より優先。AGPL ライセンスに注意）
 # numpy             # 埋め込み検索の高速化（数万チャンク以上）
+# ddgs              # 調査の外部の事実で DuckDuckGo を使う（無ければ DuckDuckGo の HTML 版を直接読む）

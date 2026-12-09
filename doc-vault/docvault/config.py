@@ -111,6 +111,12 @@ DEFAULT_CONFIG: dict = {
         "calls_shallow": 10,
         "calls_standard": 26,
         "calls_deep": 42,
+        # 外部の事実（v0.14.0）: 社内の資料に無い事実を Web と依頼で渡した URL から補う。外へ出るのは検索語と URL だけ。
+        # engine: duckduckgo（ddgs が入っていればそれ。Deep Research Tool と同じ）/ searxng（社内の SearXNG）。
+        # use_proxy・proxy_url: 空なら環境変数、無ければ Windows のシステムのプロキシ。
+        # allow_terms: 社外秘の文書にしか出ない語でも、検索語に入れて外へ出してよい語（計画の画面から足せる）
+        "web": {"enabled": False, "engine": "duckduckgo", "searxng_url": "", "searxng_direct": True,
+                "use_proxy": True, "proxy_url": "", "allow_terms": []},
     },
     # 相談の音声入力（文字起こし）。engine: auto=Whisper があればそれ、無ければブラウザの音声認識 /
     # whisper=Whisper 互換 API / browser=ブラウザの音声認識 / off=使わない
@@ -141,6 +147,17 @@ def clean_methods(value) -> list[str]:
     got = {str(x) for x in value} if isinstance(value, (list, tuple)) else set()
     return [m for m in RAG_METHODS if m in got]
 SPEECH_ENGINES = ("auto", "whisper", "browser", "off")
+WEB_ENGINES = ("duckduckgo", "searxng")
+
+
+def clean_terms(values) -> list[str]:
+    """「外へ出してよい語」の一覧（空・重複を除き、200 語・各 60 字まで）。"""
+    out: list[str] = []
+    for v in values if isinstance(values, list) else []:
+        v = str(v or "").strip()[:60]
+        if v and v not in out:
+            out.append(v)
+    return out[:200]
 
 _lock = threading.Lock()
 
@@ -302,6 +319,21 @@ def save_config(update: dict) -> dict:
                 val = _clamp(research[key], 4, 200, int)
                 if val is not None:
                     cfg["research"][key] = val
+        web = research.get("web")
+        if isinstance(web, dict):
+            dst = cfg["research"]["web"]
+            for key in ("enabled", "searxng_direct", "use_proxy"):
+                if key in web:
+                    dst[key] = bool(web[key])
+            if web.get("engine") in WEB_ENGINES:
+                dst["engine"] = web["engine"]
+            for key in ("searxng_url", "proxy_url"):
+                if isinstance(web.get(key), str):
+                    dst[key] = web[key].strip()[:300]
+            if isinstance(web.get("allow_terms"), list):
+                dst["allow_terms"] = clean_terms(web["allow_terms"])
+            elif isinstance(web.get("allow_term"), str) and web["allow_term"].strip():   # 計画の画面から 1 語足す
+                dst["allow_terms"] = clean_terms(list(dst.get("allow_terms") or []) + [web["allow_term"]])
     speech = update.get("speech") if isinstance(update, dict) else None
     if isinstance(speech, dict):
         dst = cfg["speech"]

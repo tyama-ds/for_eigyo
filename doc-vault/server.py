@@ -30,7 +30,7 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 from docvault import (__version__, config, db, decision_api, entitydict, folders, graph, rag,  # noqa: E402
-                      ragopts, readings, research, speech)
+                      ragopts, readings, research, speech, websearch)
 from docvault.extract import SUPPORTED  # noqa: E402
 from docvault.indexer import ALL_STAGES, INDEXER, register_upload, resume_pending  # noqa: E402
 from docvault.llm import LLM, LLMError  # noqa: E402
@@ -68,7 +68,7 @@ def api_status() -> dict:
                              "provider": cfg["profiles"][n]["provider"],
                              "model": cfg["profiles"][n]["model"]}
                          for n in config.PROFILE_NAMES},
-            "chat_mode": cfg["policy"]["chat_mode"]}
+            "chat_mode": cfg["policy"]["chat_mode"], "research": research.status_brief()}
 
 
 def api_config_test(body: dict) -> dict:
@@ -581,6 +581,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"chat": chat, "messages": db.chat_messages(parts[2])})
         elif route == "/api/research":
             self._json(research.list_all())
+        elif route == "/api/research/prefill":
+            try:
+                self._json({"prefill": research.prefill_from_chat((qs.get("chat") or [""])[0],
+                                                                  (qs.get("message") or [""])[0])})
+            except LookupError as e:
+                self._json({"error": str(e)}, 404)
         elif len(parts) == 3 and parts[:2] == ["api", "research"]:
             d = research.detail(parts[2])
             self._json(d if d else {"error": "調査が見つかりません"}, 200 if d else 404)
@@ -590,20 +596,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def _research_export(self, rid: str, fmt: str) -> None:
-        if fmt != "md":
-            self._json({"error": "書き出せる形式は md（Markdown）です"}, 400)
+        if fmt not in ("md", "docx", "xlsx"):
+            self._json({"error": "書き出せる形式は docx（Word）・xlsx（Excel。比較表だけ）・md（Markdown）です"}, 400)
             return
         try:
-            name, text = research.export_markdown(rid)
+            if fmt == "docx":
+                name, body = research.export_docx(rid)
+                ctype = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            elif fmt == "xlsx":
+                name, body = research.export_xlsx(rid)
+                ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            else:
+                name, text = research.export_markdown(rid)
+                body, ctype = text.encode("utf-8"), "text/markdown; charset=utf-8"
         except LookupError as e:
             self._json({"error": str(e)}, 404)
             return
         except ValueError as e:
             self._json({"error": str(e)}, 400)
             return
-        body = text.encode("utf-8")
         self.send_response(200)
-        self.send_header("Content-Type", "text/markdown; charset=utf-8")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(name)}")
@@ -611,14 +624,48 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _research_post(self, parts: list[str], body: dict) -> None:
-        """調査の操作: 依頼（計画を作る）・計画を直す（観点を飛ばす）・始める・止める・削除。"""
+        """調査の操作: 依頼（計画を作る）・計画を直す（観点を飛ばす）・始める・止める・削除・名前を変える・
+        報告書について相談する・節を直す（PUT /sections/{key}）・戻す（/revert）・書き直す（/rewrite）・
+        観点を足して追調査（/aspects）・観点 1 つを調べ直す（/aspects/{id}/rerun）。"""
         try:
             if len(parts) == 2:
                 self._json({"research": research.create(body)})
                 return
             rid, action = parts[2], parts[3]
-            if action == "plan":
-                r = research.edit_plan(rid, body)
+            if action == "sections" and len(parts) in (5, 6):
+                key = parts[4]
+                if len(parts) == 6 and parts[5] == "rewrite":
+                    research.rewrite_section(rid, key, str(body.get("instruction") or ""))
+                elif len(parts) == 6 and parts[5] == "revert":
+                    research.revert_section(rid, key)
+                elif len(parts) == 5 and "text" in body:
+                    research.edit_section(rid, key, str(body.get("text") or ""))
+                else:
+                    self._json({"error": "不明な操作です"}, 400)
+                    return
+                self._json({"research": research.detail(rid)["research"]})
+                return
+            if action == "aspects" and len(parts) in (4, 6):
+                if len(parts) == 6 and parts[5] == "rerun":
+                    research.rerun_aspect(rid, parts[4])
+                elif len(parts) == 4:
+                    research.add_aspect(rid, body)
+                else:
+                    self._json({"error": "不明な操作です"}, 400)
+                    return
+                self._json({"research": research.detail(rid)["research"]})
+                return
+            if len(parts) != 4:
+                self._json({"error": "不明な操作です"}, 400)
+                return
+            if action == "chat":
+                self._json({"chat": research.open_chat(rid)})
+                return
+            if action == "rename":
+                r = research.rename(rid, str(body.get("title") or ""))
+            elif action == "plan":         # 計画の画面: 送らない検索語の印（guard）も返す
+                research.edit_plan(rid, body)
+                r = research.detail(rid)["research"]
             elif action == "start":
                 r = research.start(rid)
             elif action == "stop":
@@ -636,14 +683,15 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._json({"error": str(e)}, 400)
 
-    # -- PUT（計画を直す）----------------------------------------------
+    # -- PUT（計画・節を直す）----------------------------------------------
     def do_PUT(self) -> None:  # noqa: N802
         route = urlparse(self.path).path
         if not self._authorized():
             self._json({"error": "アクセストークンが必要です"}, 401)
             return
         parts = [unquote(p) for p in route.strip("/").split("/")]
-        if len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "plan":
+        if (len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "plan") or \
+                (len(parts) == 5 and parts[:2] == ["api", "research"] and parts[3] == "sections"):
             self._research_post(parts, self._body_json())
         else:
             self.send_error(404)
@@ -731,7 +779,20 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 r = {"error": "不明な操作です"}
             self._json(r, 400 if "error" in r else 200)
-        elif route == "/api/research" or (len(parts) == 4 and parts[:2] == ["api", "research"]):
+        elif route == "/api/research/web/test":
+            # 設定画面の「試しに検索する」: 入れた検索語 1 つだけを送る（画面の未保存の値で試せる）
+            cfg = config.load_config()
+            web = body.get("web") if isinstance(body.get("web"), dict) else {}
+            if web:
+                cfg = dict(cfg, research=dict(cfg["research"], web=dict(cfg["research"]["web"], **{
+                    k: v for k, v in web.items() if k in ("engine", "searxng_url", "searxng_direct",
+                                                          "use_proxy", "proxy_url")})))
+            query = str(body.get("query") or "").strip()[:200]
+            if not query:
+                self._json({"error": "検索語を入れてください"}, 400)
+            else:
+                self._json(websearch.try_search(cfg, query))
+        elif route == "/api/research" or (len(parts) in (4, 5, 6) and parts[:2] == ["api", "research"]):
             self._research_post(parts, body)
         elif route == "/api/chats":
             mode = body.get("mode") if body.get("mode") in ("auto", "local", "cloud") \

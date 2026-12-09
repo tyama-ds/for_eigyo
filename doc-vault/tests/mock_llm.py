@@ -14,7 +14,9 @@ KNOWN_ENTITIES = [
     ("青嶺製作所", "組織"), ("SkyEdge S-2", "製品"), ("北浜電機", "組織"), ("柏木周平", "人物"),
     ("早瀬凛", "人物"), ("むつみ食品機械", "組織"), ("AirFeed", "技術"), ("仙台工場", "場所"),
     ("品質保証部", "組織"), ("ISO 9001", "規格・法令"), ("熱処理炉", "設備"),
+    ("SX-77", "製品"),           # 社外秘の文書にしか出ない型番（検索語の見張りのテスト）
 ]
+WEB_TITLES = ("概要", "品質")     # 計画で「社内＋Web」にする観点（Web 検索を入れたとき）
 EMBED_DIM = 48
 REQUESTS: list[dict] = []          # テストから送信内容を検査するための記録
 
@@ -77,10 +79,22 @@ def respond(prompt: str) -> str:
         return research_plan(prompt)
     if task == "research_extract":
         return research_extract(prompt)
-    if task == "research_section":
+    if task == "research_plan_compare":
+        return research_plan_compare(prompt)
+    if task == "research_plan_timeline":
+        return research_plan_timeline(prompt)
+    if task == "research_extract_compare":
+        return research_extract_compare(prompt)
+    if task == "research_extract_timeline":
+        return research_extract_timeline(prompt)
+    if task in ("research_section", "research_target"):
         return research_section(prompt)
-    if task == "research_summary":
+    if task == "research_period":
+        return research_period(prompt)
+    if task in ("research_summary", "research_compare_summary", "research_timeline_summary"):
         return research_summary(prompt)
+    if task == "research_rewrite":
+        return research_rewrite(prompt)
     if task == "grade":
         return json.dumps({"sufficient": True, "missing": "", "query": ""})
     if task == "rerank":
@@ -132,6 +146,10 @@ def research_plan(prompt: str) -> str:
     n = int(re.search(r"観点は (\d+) 個", prompt).group(1))
     ents = [e for e, _ in KNOWN_ENTITIES if e in theme] or [theme[:10]]
     aspects = [{"title": t, "question": f"{ents[0]}の{t}は？", "keywords": ents[:2] + [t]} for t in PLAN_TITLES[:n]]
+    if '"web_queries"' in prompt:                   # Web 検索を入れたとき: 一部の観点を「社内＋Web」に
+        for a in aspects:
+            a["web"] = a["title"] in WEB_TITLES
+            a["web_queries"] = [f"{ents[0]} {a['title']}"] if a["web"] else []
     return json.dumps({"title": f"{ents[0]}の調査", "aspects": aspects}, ensure_ascii=False)
 
 
@@ -161,18 +179,122 @@ def research_extract(prompt: str) -> str:
                        "query": "" if follow else q.strip().splitlines()[0][:30] + " 経緯"}, ensure_ascii=False)
 
 
+COMPARE_ITEMS = ["給電方式", "通信距離", "保証期間", "不具合"]
+FAKE_VALUE = "999 円"             # 引用に無い数値（値の確認で捨てられることを確かめる）
+
+
+def _passages(prompt: str) -> list[tuple[str, str, str]]:
+    body = prompt.split("# 段落", 1)[-1].split("# 出力", 1)[0]
+    return re.findall(r"^\[(\d+)\] （文書「([^」]*)」[^）]*）(.*?)(?=^\[\d+\] （文書「|\Z)", body, re.S | re.M)
+
+
+def _bullets(prompt: str, head: str) -> list[str]:
+    block = prompt.split(head, 1)[-1].split("\n#", 1)[0]
+    return [x[2:].strip() for x in block.splitlines() if x.startswith("- ")]
+
+
+def research_plan_compare(prompt: str) -> str:
+    """比較表の計画: テーマの「A と B の比較」から対象、項目は決まったもの。Web を入れたときは最初の対象を「社内＋Web」に。"""
+    RESEARCH_CALLS.append("plan")
+    theme = re.search(r"テーマ: (.*)", prompt).group(1).strip()
+    head = re.sub(r"(の|を)?(比較|違い|比べ).*$", "", theme)
+    names = [x.strip() for x in re.split(r"と|、|vs|VS", head) if x.strip()]
+    targets = [{"name": n} for n in names[:5]]
+    if '"web_queries"' in prompt and targets:
+        targets[0].update(web=True, web_queries=[f"{targets[0]['name']} 仕様"])
+    return json.dumps({"title": f"{'と'.join(names[:2])}の比較", "targets": targets, "items": COMPARE_ITEMS},
+                      ensure_ascii=False)
+
+
+def research_plan_timeline(prompt: str) -> str:
+    """時系列の計画: 年表の対象はテーマの既知のエンティティ。出来事の種類は 不具合・対策・予定。"""
+    RESEARCH_CALLS.append("plan")
+    theme = re.search(r"テーマ: (.*)", prompt).group(1).strip()
+    n = int(re.search(r"events は (\d+) 個まで", prompt).group(1))
+    subject = next((e for e, _ in KNOWN_ENTITIES if e in theme), theme[:20])
+    kinds = [("不具合", "の不具合はいつ起きたか？"), ("対策", "の対策はいつ行われたか？"), ("予定", "の今後の予定はいつか？")]
+    events = [{"title": t, "question": subject + q, "keywords": [subject, t]} for t, q in kinds[:n]]
+    return json.dumps({"title": f"{subject}の経緯", "subject": subject, "from": "", "to": "", "events": events},
+                      ensure_ascii=False)
+
+
+def research_extract_compare(prompt: str) -> str:
+    """比較表の抜き出し: 行ごとに、対象（行・文書の題名・段落のどこかに出る名前）と項目の語を探し、項目の語の後の
+    「は」「:」「|」に続く文字を値にする。毎回 1 件、引用に無い数値の値を混ぜる。"""
+    RESEARCH_CALLS.append("extract")
+    targets = _bullets(prompt, "# 比べる対象（表の列）")
+    items = _bullets(prompt, "# 比べる項目（表の行）")
+    facts = []
+    for num, title, text in _passages(prompt):
+        for line in [x.strip() for x in re.split(r"\n|(?<=。)", text) if x.strip()]:
+            tgt = next((t for t in targets if t in line), None) or next((t for t in targets if t in title), None) \
+                or next((t for t in targets if t in text), None)
+            if not tgt:
+                continue
+            for it in items:
+                m = re.search(re.escape(it) + r"\s*(?:は|:|：|\||｜)\s*(.+?)(?:。|$|\s\|\s|\s/\s)", line)
+                if m and m.group(1).strip() and m.group(1).strip() not in ("件数", "値", "工場", "対応", "製品"):   # 表の見出し行
+                    facts.append({"i": int(num), "target": tgt, "item": it, "value": m.group(1).strip()[:20],
+                                  "quote": line})
+    if facts:
+        facts.append(dict(facts[0], value=FAKE_VALUE))
+    return json.dumps({"facts": facts}, ensure_ascii=False)
+
+
+_DATE = re.compile(r"\d{4}\s*年\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?|\d{4}-\d{2}(?:-\d{2})?|\d{1,2}\s*月(?:\s*\d{1,2}(?:〜\d{1,2})?\s*日|末)?|\d{4}\s*年")
+
+
+def research_extract_timeline(prompt: str) -> str:
+    """年表の抜き出し: 日付を含む文を、その日付・出来事・引用にする（1 段落 4 件まで）。"""
+    RESEARCH_CALLS.append("extract")
+    facts = []
+    for num, title, text in _passages(prompt):
+        n = 0
+        for sent in [x.strip() for x in re.split(r"(?<=。)|\n", text) if len(x.strip()) >= 8]:
+            m = _DATE.search(sent)
+            if m and n < 4:
+                facts.append({"i": int(num), "date": m.group(0), "event": sent.lstrip("-・ "), "quote": sent.lstrip("-・ ")})
+                n += 1
+    return json.dumps({"facts": facts, "missing": "", "query": ""}, ensure_ascii=False)
+
+
+def research_period(prompt: str) -> str:
+    """時期の流れ: 出来事の先頭 2 件を、出典番号つきの文にする。"""
+    RESEARCH_CALLS.append("section")
+    rows = re.findall(r"^- (.+?): (.*?)。((?:\[[SW]\d+\])+)", prompt, re.M)
+    return "\n".join(f"{d}、{t}。{refs}" for d, t, refs in rows[:2]) or "この時期の出来事は資料からは分かりませんでした。"
+
+
 def research_section(prompt: str) -> str:
     """節の執筆: 事実の先頭 3 件を、出典番号つきの文にする。"""
     RESEARCH_CALLS.append("section")
-    rows = re.findall(r"^- \[(S\d+)\] (.*?)（引用:", prompt, re.M)
-    return "\n".join(f"{claim.rstrip('。')}。[{ref}]" for ref, claim in rows[:3]) or "資料からは分かりませんでした。"
+    rows = re.findall(r"^- \[([SW]\d+)\] (.*?)（引用:", prompt, re.M)
+    pick = [x for x in rows if x[0][0] == "S"][:2] + [x for x in rows if x[0][0] == "W"][:2]
+    out = []
+    conflict = "〔食い違い〕" in prompt and "節「品質」" in prompt      # 「品質」の節: 最初の外部の文に食い違いの印
+    for ref, claim in (pick or rows)[:4]:
+        mark = "〔食い違い〕" if conflict and ref[0] == "W" else ""
+        conflict = conflict and not mark
+        out.append(f"{mark}{claim.rstrip('。')}。[{ref}]")
+    return "\n".join(out) or "資料からは分かりませんでした。"
 
 
 def research_summary(prompt: str) -> str:
     """要旨: 各節の最初の文（出典つき）を並べる。"""
     RESEARCH_CALLS.append("summary")
-    firsts = re.findall(r"^## .*\n(.*?\[S\d+\])", prompt, re.M)
+    firsts = re.findall(r"^## .*\n(.*?\[[SW]\d+\])", prompt, re.M)
     return "\n".join(firsts[:3]) or "要旨です。"
+
+
+def research_rewrite(prompt: str) -> str:
+    """節の書き直し: 材料の出典つきの行から 2 文（指示に「短く」があれば 1 文）。「書き直し:」で始める。"""
+    RESEARCH_CALLS.append("rewrite")
+    instruction = prompt.split("# 指示", 1)[-1].split("# いまの本文", 1)[0]
+    material = prompt.split("# 使える材料", 1)[-1].split("# 書き方", 1)[0]
+    rows = re.findall(r"^- \[([SW]\d+)\] (.*?)（引用:", material, re.M) \
+        or [(m.group(2), m.group(1)) for m in re.finditer(r"^(.*?)\[([SW]\d+)\]", material, re.M)]
+    n = 1 if "短く" in instruction else 2
+    return "\n".join(f"書き直し: {claim.strip().rstrip('。')}。[{ref}]" for ref, claim in rows[:n]) or "書き直せません。"
 
 
 def decide(prompt: str) -> str:
