@@ -3,7 +3,7 @@
 
 const $ = (sel) => document.querySelector(sel);
 const ENGINE_COLORS = {
-  graphrag: "#a78bfa", vector: "#5aa2ff", bm25: "#34d399", hybrid: "#f59e0b",
+  graphrag: "#a78bfa", "graphrag-zero": "#2dd4bf", vector: "#5aa2ff", bm25: "#34d399", hybrid: "#f59e0b",
   decision: "#f9a8d4", combo: "#a3e635",
   "nano-graphrag": "#f472b6", lightrag: "#f472b6", minirag: "#fb7185",
   hipporag: "#22d3ee", "rag-anything": "#c084fc",
@@ -85,8 +85,11 @@ const STAT_LABELS = {
   sections: "節", groups: "文書群", summarized_docs: "要約した文書",
   components: "組み合わせ", skipped: "使えなかった方式", candidates: "統合した候補",
   judge_api_calls: "判定 API", retrieval_seconds: "検索", answer_seconds: "回答生成",
+  sentences: "文", labeled_relations: "種類を推定した関係", extractive_summaries: "抜き出し要約",
+  embed_calls: "埋め込み呼び出し",
 };
 function graphModeLabel(kind, id) {
+  if (kind === "extract" && id === "zero") return "語の共起・NPMI（GraphRAG Zero。LLM なし）";
   const g = (state.engines.find((e) => e.id === "graphrag") || {}).graph;
   const list = g ? (kind === "extract" ? g.extract_modes : g.summary_modes) : [];
   const m = list.find((x) => x.id === id);
@@ -675,6 +678,19 @@ function graphragQueryStats(result) {
   return `<div class="engine-stats">${esc(parts.join(" ・ "))}</div>`;
 }
 
+/* GraphRAG Zero の結果: 質問の語・グラフで広げた語・段落の関連の確認（LLM なし）の内訳 */
+function zeroQueryStats(result) {
+  const st = result.stats || {};
+  const how = { name: "語の表記で一致", bm25: "語と説明への BM25", none: "見つからず" }[st.how] || st.how;
+  const parts = [`質問の語: ${(st.seeds || []).join("・") || "なし"}（${how}）`];
+  if ((st.expanded || []).length) parts.push(`グラフで広げた語: ${st.expanded.slice(0, 5).join("・")}`);
+  parts.push(`段落 ${st.checked} 件の関連を点数で確認（基準 ${st.relevance_min}・LLM 0 回）→ ${st.kept} 件を採用・${st.removed} 件を外した`
+    + (st.removed_high ? `（うちほかの検索では上位 ${st.removed_high} 件）` : ""));
+  if (st.communities) parts.push(`テーマの抜き出し要約 ${st.communities} 件`);
+  parts.push(`質問時の LLM ${st.llm_calls ?? "?"} 回`);
+  return `<div class="engine-stats zero-stats">${esc(parts.join(" ・ "))}</div>`;
+}
+
 function renderQueryJob(job) {
   const cards = [];
   // 統合レポート
@@ -713,6 +729,7 @@ function renderQueryJob(job) {
         ${eid === "decision" && e.result.stats && e.result.stats.route
           ? `<div class="engine-stats">階層の経路（経路スコア）: ${esc(e.result.stats.route)} ・ ビーム幅 ${esc(e.result.stats.beam)} ・ 判定 ${esc(e.result.stats.calls)} 回${e.result.stats.trimmed ? `（上限で ${esc(e.result.stats.trimmed)} 件未判定）` : ""}（${esc(judgeLabel(e.result.stats))}${e.result.stats.soft ? "・確率" : ""}${e.result.stats.choice ? "・選択式で並べ替え" : ""}）${apiUsage(e.result.stats)}${e.result.stats.note ? " ・ " + esc(e.result.stats.note) : ""}</div>` : ""}
         ${eid === "graphrag" && e.result.stats ? graphragQueryStats(e.result) : ""}
+        ${eid === "graphrag-zero" && e.result.stats ? zeroQueryStats(e.result) : ""}
         ${combo ? comboResultHtml(e.result) : ""}
         ${cites ? `<div class="citations">${cites}</div>` : ""}
         ${combo ? comboTableHtml(e.result) : ""}
@@ -735,7 +752,7 @@ function renderQueryJob(job) {
 // ---------------------------------------------------------------- graph
 
 // グラフ表示に対応するエンジン（組み込み GraphRAG と GraphML を出力する外部エンジン）
-const GRAPH_ENGINES = ["graphrag", "lightrag", "minirag", "rag-anything", "nano-graphrag"];
+const GRAPH_ENGINES = ["graphrag", "graphrag-zero", "lightrag", "minirag", "rag-anything", "nano-graphrag"];
 let gview = null;
 let gdata = null;
 
@@ -773,7 +790,7 @@ async function loadGraph() {
   const gv = graphView();
   gv.resize();
   // 組み込み GraphRAG は LLM 要約つきコミュニティ、外部は自動グループ
-  $("#g-com-title").textContent = engine === "graphrag"
+  $("#g-com-title").textContent = engine === "graphrag" || engine === "graphrag-zero"
     ? "コミュニティ要約" : "コミュニティ（ラベル伝播による自動グループ）";
   $("#g-hint").textContent = "読み込み中…";
   const limit = $("#g-limit").value;
@@ -797,10 +814,12 @@ async function loadGraph() {
   if (data.variant) {
     $("#g-com-title").innerHTML = `コミュニティ要約 ${variantBadge(data.variant)}`;
   }
-  // summary_source: llm（LLM の要約）/ auto（LLM なしで機械的に作った要約）
+  // summary_source: llm（LLM の要約）/ auto（LLM なしで機械的に作った要約）/
+  // extractive（GraphRAG Zero: 中心語を多く含む本文の文を抜き出した要約）
   const srcTag = (c) => c.summary_source === "auto"
     ? '<span class="badge">自動（LLM なし）</span>'
-    : (c.summary_source === "llm" ? '<span class="badge ok">LLM 要約</span>' : "");
+    : (c.summary_source === "llm" ? '<span class="badge ok">LLM 要約</span>'
+      : (c.summary_source === "extractive" ? '<span class="badge">本文の抜き出し（LLM なし）</span>' : ""));
   $("#g-communities").innerHTML = data.communities
     .filter((c) => c.summary)
     .map((c) => `<div class="community-row" data-com="${esc(c.id)}"><b>[${esc(c.id)}] ${esc(c.title)}</b>
