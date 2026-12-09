@@ -265,6 +265,11 @@ CREATE TABLE IF NOT EXISTS research_facts (
   data TEXT NOT NULL DEFAULT '{}',
   version INTEGER NOT NULL DEFAULT 1,
   excluded INTEGER NOT NULL DEFAULT 0,
+  checked_by TEXT NOT NULL DEFAULT '',
+  checked_at REAL NOT NULL DEFAULT 0,
+  wrong INTEGER NOT NULL DEFAULT 0,
+  wrong_by TEXT NOT NULL DEFAULT '',
+  wrong_at REAL NOT NULL DEFAULT 0,
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rf_research ON research_facts(research_id, aspect);
@@ -435,6 +440,11 @@ def _migrate(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE research_facts ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
     if "excluded" not in fcols:          # v0.16.0: 元の文書が範囲から無くなり、人が節から外した事実
         c.execute("ALTER TABLE research_facts ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0")
+    for col, decl in (("checked_by", "TEXT NOT NULL DEFAULT ''"), ("checked_at", "REAL NOT NULL DEFAULT 0"),
+                      ("wrong", "INTEGER NOT NULL DEFAULT 0"), ("wrong_by", "TEXT NOT NULL DEFAULT ''"),
+                      ("wrong_at", "REAL NOT NULL DEFAULT 0")):
+        if col not in fcols:             # v0.18.0: 人の確かめ（落ちた事実を使う人と日時・誤りの印）
+            c.execute(f"ALTER TABLE research_facts ADD COLUMN {col} {decl}")
     c.execute("CREATE INDEX IF NOT EXISTS idx_em_reading ON entity_mentions(reading_id)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_rm_reading ON relation_mentions(reading_id)")
     if not c.execute("SELECT 1 FROM meta WHERE key='readings_v1'").fetchone():

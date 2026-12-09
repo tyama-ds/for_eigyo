@@ -3,7 +3,8 @@
 Word で開いてそのまま配れる形にする: A4・游ゴシック・見出し（ナビゲーションに出る「見出し 1/2」）・
 箇条書きと番号付きの一覧（numbering.xml）・罫線のある表（TableGrid）・各ページの上の注意書き（社外秘）・
 下のページ番号。本文の Markdown（箇条書き・番号・表・引用・**太字**）は Word の書式に直す。
-出典の印 [S1] は青い小さな字、〔出典なし〕は茶色の字にする。
+出典の印 [S1] は青い小さな字、〔出典なし〕は茶色の字にする。脚注（footnote() の印を本文に入れる）は、
+ページの下に番号付きで並ぶ Word の脚注（footnotes.xml）にする。
 """
 from __future__ import annotations
 
@@ -19,7 +20,7 @@ PAGE_W = 11906                      # A4（1/20 pt）
 MARGIN = 1134                       # 2 cm
 TEXT_W = PAGE_W - MARGIN * 2
 _BAD = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
-_INLINE = re.compile(r"(\*\*.+?\*\*|\[S\d+\]|〔出典なし〕)")
+_INLINE = re.compile(r"(\*\*.+?\*\*|\[[SW]\d+\]|〔出典なし〕|⟦fn\d+⟧)")
 
 
 def _x(text: str) -> str:
@@ -42,8 +43,10 @@ def runs(text: str, *, bold: bool = False) -> str:
             continue
         if piece.startswith("**") and piece.endswith("**") and len(piece) > 4:
             out.append(_run(piece[2:-2], bold=True))
-        elif re.fullmatch(r"\[S\d+\]", piece):
+        elif re.fullmatch(r"\[[SW]\d+\]", piece):
             out.append(_run(piece, style="Ref"))
+        elif m := re.fullmatch(r"⟦fn(\d+)⟧", piece):
+            out.append(f'<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="{m.group(1)}"/></w:r>')
         elif piece == "〔出典なし〕":
             out.append(_run(piece, style="NoSource"))
         else:
@@ -66,6 +69,12 @@ class Docx:
         self.header = header
         self.body: list[str] = []
         self.numbered_ids: list[int] = []
+        self.notes: list[str] = []      # 脚注の文（id は 1 から）
+
+    def footnote(self, text: str) -> str:
+        """脚注を足し、本文に入れる印を返す（runs() が脚注の番号にする）。"""
+        self.notes.append(str(text or ""))
+        return f"⟦fn{len(self.notes)}⟧"
 
     # -- 段落 ---------------------------------------------------------
     def title(self, text: str) -> None:
@@ -187,6 +196,18 @@ class Docx:
             for n in self.numbered_ids)
         return f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:numbering xmlns:w="{W}">{abstract}{nums}</w:numbering>'
 
+    def _footnotes(self) -> str:
+        sep = ('<w:footnote w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" '
+               'w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p></w:footnote>'
+               '<w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" w:line="240" '
+               'w:lineRule="auto"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>')
+        notes = "".join(
+            f'<w:footnote w:id="{i}"><w:p><w:pPr><w:pStyle w:val="FootnoteText"/></w:pPr>'
+            '<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>'
+            f'{_run(" " + text)}</w:p></w:footnote>' for i, text in enumerate(self.notes, 1))
+        return (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                f'<w:footnotes xmlns:w="{W}" xmlns:r="{R}">{sep}{notes}</w:footnotes>')
+
     def _header(self) -> str:
         return (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:hdr xmlns:w="{W}" xmlns:r="{R}">'
                 f'{_p(_run(self.header), style="Header", jc="right")}</w:hdr>')
@@ -203,6 +224,8 @@ class Docx:
                     ("rIdSettings", "settings", "settings.xml"), ("rIdFooter", "footer", "footer1.xml")]
         if self.header:
             doc_rels.append(("rIdHeader", "header", "header1.xml"))
+        if self.notes:
+            doc_rels.append(("rIdFootnotes", "footnotes", "footnotes.xml"))
         ct = "application/vnd.openxmlformats-officedocument.wordprocessingml"
         overrides = [("/word/document.xml", f"{ct}.document.main+xml"), ("/word/styles.xml", f"{ct}.styles+xml"),
                      ("/word/numbering.xml", f"{ct}.numbering+xml"), ("/word/settings.xml", f"{ct}.settings+xml"),
@@ -211,6 +234,8 @@ class Docx:
                      ("/docProps/app.xml", "application/vnd.openxmlformats-officedocument.extended-properties+xml")]
         if self.header:
             overrides.append(("/word/header1.xml", f"{ct}.header+xml"))
+        if self.notes:
+            overrides.append(("/word/footnotes.xml", f"{ct}.footnotes+xml"))
         files = {
             "[Content_Types].xml": (
                 '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
@@ -237,7 +262,8 @@ class Docx:
             "word/settings.xml": (
                 f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:settings xmlns:w="{W}">'
                 '<w:defaultTabStop w:val="840"/><w:characterSpacingControl w:val="compressPunctuation"/>'
-                '<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" '
+                + ('<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>' if self.notes else "")
+                + '<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" '
                 'w:val="15"/></w:compat></w:settings>'),
             "word/footer1.xml": self._footer(),
             "docProps/core.xml": (
@@ -255,6 +281,8 @@ class Docx:
         }
         if self.header:
             files["word/header1.xml"] = self._header()
+        if self.notes:
+            files["word/footnotes.xml"] = self._footnotes()
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             for name, text in files.items():
@@ -319,6 +347,12 @@ STYLES = (
     '<w:style w:type="character" w:styleId="NoSource"><w:name w:val="No Source"/>'
     '<w:basedOn w:val="DefaultParagraphFont"/><w:rPr><w:color w:val="A0522D"/><w:sz w:val="17"/>'
     '<w:szCs w:val="17"/></w:rPr></w:style>'
+    '<w:style w:type="paragraph" w:styleId="FootnoteText"><w:name w:val="footnote text"/>'
+    '<w:basedOn w:val="Normal"/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="left"/>'
+    '</w:pPr><w:rPr><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr></w:style>'
+    '<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/>'
+    '<w:basedOn w:val="DefaultParagraphFont"/><w:rPr><w:color w:val="9C5700"/><w:vertAlign w:val="superscript"/>'
+    '</w:rPr></w:style>'
     '<w:style w:type="table" w:default="1" w:styleId="TableNormal"><w:name w:val="Normal Table"/>'
     '<w:uiPriority w:val="99"/><w:semiHidden/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/><w:tblCellMar>'
     '<w:top w:w="0" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/>'

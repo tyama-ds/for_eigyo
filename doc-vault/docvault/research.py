@@ -28,6 +28,10 @@ LLM の呼び出しの上限: 深さ（浅い・標準・深い）ごとに設�
 集め、残りの回数を観点に均等に割り当てる。上限で事実集めを打ち切っても、集めた事実で報告書を書く。執筆の分も
 足りなければ、LLM を使わずに事実の一覧で書く。中止したときも、集めた事実で（LLM を使わずに）報告書を作る。
 
+根拠マップ（v0.18.0）: 節を書くとき、各文の終わりに使った事実の番号 {F3} も付けさせ、コードで読み取って本文から
+消し、節の links（文 → 事実）に残す（research_trace.py）。報告書の文から、使った事実・引用・文書の場所をたどれる。
+人は確かめで落ちた事実を「使う」と決めたり、事実に「誤り」の印を付けたりでき（誰がいつ）、誤りの事実は材料から外す。
+
 報告書の形（v0.15.0）: 概要のほかに比較表（対象 × 項目）と時系列（年表）。調べる部分は同じで、計画・抜き出す
 事実の形・報告書の組み立てだけを形ごとに変える（research_forms.py）。表のマスと年表の日付はプログラムで組み、
 LLM は節と要旨だけを書く。終わった調査は、観点 1 つの調べ直し・観点（対象・項目・出来事）を足した追調査が
@@ -53,6 +57,7 @@ from collections import deque
 
 from . import db, folders, rag, websearch
 from . import research_forms as forms
+from . import research_trace as trace
 from .config import RESEARCH_DEPTHS, load_config
 from .llm import LLM, LLMError
 from .retrieval import load_chunks
@@ -138,12 +143,13 @@ SECTION_PROMPT = """[TASK:research_section]
 # この節で答える問い
 {question}
 
-# 事実（先頭の [S1] などが出典の番号。S は社内資料、W は外部（Web のページなど））
+# 事実（先頭の F1 などが事実の番号、[S1] などが出典の番号。S は社内資料、W は外部（Web のページなど））
 {facts}
 
 # 書き方
 - 3〜8 文。経緯や一覧は箇条書きにしてもよい。見出しは付けない
 - 各文の末尾に、根拠にした事実の出典番号を [S1] や [W1] のように付ける（複数可）
+- 出典番号に続けて、その文で使った事実の番号を {{F3}} のように付ける（複数可。例: 〜でした。[S1]{{F3}}{{F5}}）
 - 事実に無いことは書かない。事実どうしが食い違うときは両方を書く{web_rules}"""
 
 SECTION_WEB_RULES = """
@@ -162,6 +168,7 @@ SUMMARY_PROMPT = """[TASK:research_summary]
 # 書き方
 - 3〜5 文。テーマへの答えになる要点を先に書く。見出しは付けない
 - 各文の末尾に、節に付いている出典番号を [S1] や [W1] のように残す
+- 節の文の末尾の事実の番号 {{F3}} も、その文を使った文に残す
 - 節に書かれていないことは書かない"""
 
 GENERIC_ASPECTS = [
@@ -303,13 +310,17 @@ def logs(rid: str, limit: int = 300) -> list[dict]:
     return [dict(r) for r in rows][-limit:]
 
 
-def facts_of(rid: str, *, verified: bool | None = True, excluded: bool | None = False) -> list[dict]:
-    """事実。既定は引用を確かめた分で、人が節から外した事実（元の文書が範囲から無くなった）は含めない。"""
+def facts_of(rid: str, *, verified: bool | None = True, excluded: bool | None = False,
+             wrong: bool | None = None) -> list[dict]:
+    """事実。既定は引用を確かめた分（人が確かめて使うと決めた分を含む）で、人が節から外した事実（元の文書が範囲から
+    無くなった）は含めない。wrong=False で人が誤りの印を付けた事実を除く（執筆・書き直しの材料）。"""
     sql = "SELECT * FROM research_facts WHERE research_id=?"
     if verified is not None:
         sql += f" AND verified={1 if verified else 0}"
     if excluded is not None:
         sql += f" AND excluded={1 if excluded else 0}"
+    if wrong is not None:
+        sql += f" AND wrong={1 if wrong else 0}"
     out = []
     for r in db.query(sql + " ORDER BY created_at, rowid", (rid,)):
         d = dict(r)
@@ -320,6 +331,7 @@ def facts_of(rid: str, *, verified: bool | None = True, excluded: bool | None = 
         d["verified"] = bool(d["verified"])
         d["excluded"] = bool(d.get("excluded"))
         d["version"] = int(d.get("version") or 1)
+        d["wrong"] = bool(d.get("wrong"))
         try:
             d["data"] = json.loads(d.get("data") or "{}")
         except ValueError:
@@ -1610,8 +1622,9 @@ def fact_key(f: dict) -> str:
     return f"web:{f['doc_id']}" if f.get("origin") == "web" else f["chunk_id"]
 
 
-def _fact_list(facts: list[dict], refs: dict[str, str]) -> str:
-    return "\n".join(f"- {f['claim']} [{refs[fact_key(f)]}]" for f in facts[:20])
+def _fact_list(facts: list[dict], refs: dict[str, str], fn: "trace.FactNums | None" = None) -> str:
+    return "\n".join(f"- {f['claim']} [{refs[fact_key(f)]}]" + (f"{{{fn.tag(f['id'])}}}" if fn else "")
+                     for f in facts[:20])
 
 
 def _cited(text: str) -> set[str]:
@@ -1732,7 +1745,7 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
     r = get(rid)
     form = r["form"] if r["form"] in FORMS else "overview"
     aspects = [a for a in r["plan"].get("aspects") or []]
-    facts = facts_of(rid)
+    facts = facts_of(rid, wrong=False)          # 人が誤りの印を付けた事実は使わない
     order = {a["id"]: i for i, a in enumerate(aspects)}
     facts.sort(key=lambda f: (order.get(f["aspect"], 99), f["round"], -f["score"]))
     refs: dict[str, str] = {}
@@ -1761,6 +1774,12 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
     fresh_ids = {f["id"] for f in facts if kind == "update" and f.get("version") == int(job.get("to") or 0)}
     renewed: list[str] = []
     ref_of = refs.get
+    fn = trace.FactNums()           # プロンプトで事実に振る番号（文 → 事実のつながりを読み取る）
+
+    def linked(text: str, fallback: str) -> tuple[str, dict]:
+        """LLM の本文（無ければ一覧）から事実の番号を読み取って消し、出典の印を整える。"""
+        body, links = trace.take_links(text or fallback, fn)
+        return mark_unsourced(clean_refs(body, valid)), links
 
     def llm_ok(need: int) -> bool:
         return use_llm[0] and caller is not None and caller.left >= need
@@ -1857,14 +1876,14 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
                                      facts=0))
                 continue
             fs = sorted(fs, key=lambda f: f.get("origin") == "web")          # 社内の事実を先に（外部は補い）
-            lines = "\n".join(f"- [{refs[fact_key(f)]}] {f['claim']}（引用: 「{f['quote'][:120]}」）" for f in fs[:24])
+            lines = "\n".join(f"- {fn.tag(f['id'])} [{refs[fact_key(f)]}] {f['claim']}（引用: 「{f['quote'][:120]}」）"
+                              for f in fs[:24])
             web_rules = SECTION_WEB_RULES if any(f.get("origin") == "web" for f in fs[:24]) else ""
             text = llm_text(SECTION_PROMPT.format(title=a["title"], theme=r["theme"], question=a["question"],
                                                   facts=lines, web_rules=web_rules), 2,       # この節と要旨の分
                             f"節「{a['title']}」は LLM で書けなかったため事実の一覧にしました")
-            if not text:
-                text = _fact_list(fs, refs)
-            draft(_section(a["id"], a["title"], "aspect", mark_unsourced(clean_refs(text, valid)),
+            text, links = linked(text, _fact_list(fs, refs, fn))
+            draft(_section(a["id"], a["title"], "aspect", text, links=links,
                            aspect=a["id"], question=a["question"], facts=len(fs),
                            web_facts=sum(1 for f in fs if f.get("origin") == "web")))
             log(rid, "執筆", f"節「{a['title']}」（事実 {len(fs)} 件）")
@@ -1915,14 +1934,14 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
                 secs.append(_section(a["id"], a["title"], "aspect", text, aspect=a["id"], question=a["question"],
                                      facts=0, target=a["title"]))
                 continue
-            lines = "\n".join(f"- [{refs[fact_key(f)]}] 項目「{f['data']['item']}」: {f['data']['value']}"
-                              f"（引用: 「{f['quote'][:120]}」）" for f in fs[:24])
+            lines = "\n".join(f"- {fn.tag(f['id'])} [{refs[fact_key(f)]}] 項目「{f['data']['item']}」: "
+                              f"{f['data']['value']}（引用: 「{f['quote'][:120]}」）" for f in fs[:24])
             text = llm_text(forms.TARGET_PROMPT.format(target=a["title"], theme=r["theme"], items="・".join(items),
                                                        facts=lines), 2,
                             f"節「{a['title']}」は LLM で書けなかったため値の一覧にしました")
-            if not text:
-                text = "\n".join(f"- {f['data']['item']}: {f['data']['value']} [{refs[fact_key(f)]}]" for f in fs[:24])
-            draft(_section(a["id"], a["title"], "aspect", mark_unsourced(clean_refs(text, valid)),
+            text, links = linked(text, "\n".join(f"- {f['data']['item']}: {f['data']['value']} [{refs[fact_key(f)]}]"
+                                                 f"{{{fn.tag(f['id'])}}}" for f in fs[:24]))
+            draft(_section(a["id"], a["title"], "aspect", text, links=links,
                            aspect=a["id"], question=a["question"], facts=len(fs), target=a["title"],
                            web_facts=sum(1 for f in fs if f.get("origin") == "web")))
             log(rid, "執筆", f"節「{a['title']}」（値 {len(fs)} 件）")
@@ -1959,14 +1978,15 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
         for p in periods:
             rows = [{"date": forms.date_label(e["date"]), "sort": list(forms.date_sort(e["date"])), "text": e["text"],
                      "orig": e["orig"], "inferred": e["inferred"], "conflict": e["conflict"],
-                     "conflict_with": e["conflict_with"], "keys": e["keys"]} for e in p["events"]]
+                     "conflict_with": e["conflict_with"], "keys": e["keys"], "ids": e["fact_ids"]}
+                    for e in p["events"]]
             sig = _sig(rows)
             y = reuse(p["key"]) if job else None
             if y and y.get("sig") == sig:
                 y.update(rows=rows, heading=p["label"])
                 secs.append(y)
                 continue
-            if y and (kind == "exclude" or (kind == "update" and touched(y))):
+            if y and (kind in ("exclude", "rebuild") or (kind == "update" and touched(y))):
                 # 人が直した時期（外すときはすべての時期）は文を残し、出来事の行だけ入れ替える
                 keys = {k for row in rows for k in row["keys"]}
                 y.update(rows=rows, heading=p["label"], sig=sig, facts=len(p["events"]))
@@ -1976,12 +1996,12 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
                 continue
             if kind == "update":
                 renewed.append(p["key"])
-            lines = "\n".join("- " + forms.event_line(e, ref_of) for e in p["events"])
+            lines = "\n".join(f"- {fn.tag(e['fact_ids'])} " + forms.event_line(e, ref_of) for e in p["events"])
             text = llm_text(forms.PERIOD_PROMPT.format(label=p["label"], theme=r["theme"], events=lines), 2,
                             f"時期「{p['label']}」は LLM で書けなかったため出来事の一覧にしました")
-            if not text:
-                text = lines
-            draft(_section(p["key"], p["label"], "period", mark_unsourced(clean_refs(text, valid)), period=p["key"],
+            text, links = linked(text, "\n".join("- " + forms.event_line(e, ref_of) + f"{{{fn.tag(e['fact_ids'])}}}"
+                                                 for e in p["events"]))
+            draft(_section(p["key"], p["label"], "period", text, links=links, period=p["key"],
                            rows=rows, sig=sig, facts=len(p["events"])))
             log(rid, "執筆", f"時期「{p['label']}」（出来事 {len(p['events'])} 件）")
         missing = []
@@ -2018,14 +2038,18 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
     else:
         summary = ""
         if with_facts:
-            body = "\n\n".join(f"## {x['heading']}\n{x['text'][:1200]}" for x in with_facts)
+            body = "\n\n".join(f"## {x['heading']}\n{trace.with_nums(x['text'][:1200], x.get('links'), fn)}"
+                                for x in with_facts)
             summary = llm_text(summary_prompt(body), 1, "要旨は LLM で書けませんでした")
         if not summary:
             why = "中止したため" if stopped else "LLM の回数の上限のため" if caller is not None else "LLM を使わずに作ったため"
-            firsts = [re.split(r"(?<=。)|\n", x["text"].strip().lstrip("-・ "), maxsplit=1)[0] for x in with_facts[:4]]
-            summary = (f"（{why}、要旨は各節の冒頭から作りました）\n" + "\n".join(f"- {s}" for s in firsts if s)) \
+            firsts = [(re.split(r"(?<=。)|\n", x["text"].strip().lstrip("-・ "), maxsplit=1)[0], x)
+                      for x in with_facts[:4]]
+            summary = (f"（{why}、要旨は各節の冒頭から作りました）\n"
+                       + "\n".join(f"- {trace.with_nums(s, x.get('links'), fn)}" for s, x in firsts if s)) \
                 if firsts else "資料から、このテーマに答える事実は見つかりませんでした。"
-        summary_sec = _section("summary", summary_heading, "summary", mark_unsourced(clean_refs(summary, valid)))
+        summary, sum_links = linked(summary, "")
+        summary_sec = _section("summary", summary_heading, "summary", summary, links=sum_links)
         if kind == "update":
             renewed.append("summary")
 
@@ -2050,6 +2074,8 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
             row["refs"] = [refs[k] for k in row["keys"] if k in refs]
 
     missing += list((r.get("external") or {}).get("notes") or [])
+    for x in [summary_sec] + secs:
+        trace.prune(x)
 
     chunks = load_chunks([k for k in refs if not k.startswith("web:")])
     ext = websearch.external_docs({f["doc_id"] for f in facts if f.get("origin") == "web"})
@@ -2283,11 +2309,12 @@ REWRITE_PROMPT = """[TASK:research_rewrite]
 # いまの本文
 {text}
 
-# 使える材料（先頭の [S1] などが出典の番号。S は社内資料、W は外部）
+# 使える材料（先頭の F1 などが事実の番号、[S1] などが出典の番号。S は社内資料、W は外部）
 {material}
 
 # 書き方
 - 材料にあることだけを書く。各文の末尾に、根拠にした材料の出典番号を [S1] や [W1] のように付ける（複数可）
+- 出典番号に続けて、その文で使った材料の事実の番号を {{F3}} のように付ける（複数可。例: 〜でした。[S1]{{F3}}）
 - 社内資料と外部で食い違う文の頭の〔食い違い〕の印は残す
 - 見出しは付けない。指示に無いところは、いまの本文の内容を保つ"""
 
@@ -2333,6 +2360,7 @@ def edit_section(rid: str, key: str, text: str) -> dict:
         if not (x["edited"] or x["rewritten"]):
             x["original"] = x["text"]
         x.update(text=text, edited=True, rewritten=False, instruction="", edited_at=db.now(), error="")
+        trace.prune(x)
         r = _save_body(r)
     log(rid, "手直し", f"節「{x['heading']}」を手直ししました")
     return r
@@ -2354,40 +2382,84 @@ def revert_section(rid: str, key: str) -> dict:
     return r
 
 
-def _material(r: dict, x: dict) -> str:
-    """書き直しに使う材料: 観点・対象の節はその節の事実（いまの出典番号で）、時期の節はその時期の出来事、
-    要旨は各節の本文（比較表は表も）。"""
+def _material(r: dict, x: dict, fn: "trace.FactNums", ann: dict | None = None) -> str:
+    """書き直しに使う材料（先頭に事実の番号 F1…）: 観点・対象の節はその節の事実（いまの出典番号で）、時期の節は
+    その時期の出来事、要旨は各節の本文（比較表は表も）。人が誤りの印を付けた事実は入れない。ann（節ごとの文の事実）を
+    渡せば、要旨の材料から誤りの事実を使った文を除く。人が確かめて使うと決めた事実は入る。"""
     secs = r["body"]["sections"]
     if x["kind"] == "summary":
+        def body(y: dict) -> str:
+            text = trace.without_wrong(y, (ann or {}).get(y["key"])) if ann else y["text"]
+            return trace.with_nums(text[:1200], y.get("links"), fn)
         parts = [f"## 比較表\n{y['text'][:3000]}" for y in secs if y["kind"] == "table"]
-        parts += [f"## {y['heading']}\n{y['text'][:1200]}" for y in secs
+        parts += [f"## {y['heading']}\n{body(y)}" for y in secs
                   if y["kind"] in ("aspect", "period") and _cited(y["text"])]
         return "\n\n".join(parts)
     ref_of = {s.get("key") or s["chunk_id"]: s["ref"] for s in r["sources"]}
+    usable = {f["id"] for f in facts_of(r["id"], wrong=False)}
     if x["kind"] == "period":
-        return "\n".join(f"- {row['date']}{forms.INFERRED if row.get('inferred') else ''}: {row['text'].rstrip('。')}。"
+        rows = [row for row in x.get("rows") or [] if not row.get("ids") or set(row["ids"]) & usable]
+        return "\n".join(f"- {fn.tag([i for i in row.get('ids') or [] if i in usable] or row['date'])} "
+                         f"{row['date']}{forms.INFERRED if row.get('inferred') else ''}: {row['text'].rstrip('。')}。"
                          + "".join(f"[{ref_of[k]}]" for k in row.get("keys") or [] if k in ref_of)
-                         for row in x.get("rows") or [])
+                         for row in rows)
     if x["kind"] != "aspect" or not x.get("aspect"):
         return ""
     if r["form"] == "compare":
         name = x.get("target") or x["heading"]
-        fs = sorted([f for f in facts_of(r["id"]) if (f.get("data") or {}).get("target") == name],
+        fs = sorted([f for f in facts_of(r["id"], wrong=False) if (f.get("data") or {}).get("target") == name],
                     key=lambda f: f.get("origin") == "web")
-        return "\n".join(f"- [{ref_of[fact_key(f)]}] 項目「{f['data']['item']}」: {f['data']['value']}"
+        return "\n".join(f"- {fn.tag(f['id'])} [{ref_of[fact_key(f)]}] 項目「{f['data']['item']}」: {f['data']['value']}"
                          f"（引用: 「{f['quote'][:120]}」）" for f in fs[:24] if fact_key(f) in ref_of)
     aspects = r["plan"].get("aspects") or []
-    by, _ = assign_facts(facts_of(r["id"]), aspects)
+    by, _ = assign_facts(facts_of(r["id"], wrong=False), aspects)
     fs = sorted(by.get(x["aspect"]) or [], key=lambda f: f.get("origin") == "web")
-    return "\n".join(f"- [{ref_of[fact_key(f)]}] {f['claim']}（引用: 「{f['quote'][:120]}」）"
-                     for f in fs[:24] if fact_key(f) in ref_of)
+    return "\n".join(f"- {fn.tag(f['id'])} [{ref_of[fact_key(f)]}] {f['claim']}（引用: 「{f['quote'][:120]}」）"
+                      for f in fs[:24] if fact_key(f) in ref_of)
+
+
+def ensure_source(rid: str, f: dict) -> str:
+    """人が確かめて使うと決めた事実の出典が、まだ出典の一覧に無ければ足す（次の書き直しで引用できるように）。
+    戻り値は出典の番号。"""
+    with db._write_lock:
+        r = get(rid)
+        k = fact_key(f)
+        hit = next((x for x in r["sources"] if (x.get("key") or x.get("chunk_id")) == k), None)
+        if hit:
+            return hit["ref"]
+        kind = "W" if f.get("origin") == "web" else "S"
+        n = max([int(x["ref"][1:]) for x in r["sources"] if x["ref"][0] == kind] or [0]) + 1
+        ref = f"{kind}{n}"
+        title_of = {a["id"]: a["title"] for a in r["plan"].get("aspects") or []}
+        if kind == "W":
+            ext = websearch.external_docs({f["doc_id"]})
+            title_of_doc = {d["id"]: d["title"] for d in db.list_docs()}
+            src = _web_source(k, ref, [f], ext, title_of_doc, title_of, r)
+        else:
+            ch = load_chunks([k]).get(k)
+            doc = db.get_doc(f["doc_id"]) or {}
+            src = {"ref": ref, "key": k, "kind": "chunk", "chunk_id": k, "doc_id": f["doc_id"],
+                   "doc_title": ch["doc_title"] if ch else "（削除された文書）", "locator": ch["locator"] if ch else "",
+                   "page": ch["page"] if ch else None, "ext": ch["ext"] if ch else "", "folder": doc.get("folder", ""),
+                   "snippet": (ch["text"] if ch else f["quote"])[:300], "quotes": [f["quote"][:200]],
+                   "sensitivity": ch["sensitivity"] if ch else "internal", "used": False,
+                   "why": dict(f.get("why") or {}, position=n, research=True, facts=[f["claim"][:120]],
+                               aspects=[title_of[f["aspect"]]] if f["aspect"] in title_of else [], checked=True)}
+        sources = r["sources"] + [src]
+        sens = r["sensitivity"]
+        if src.get("sensitivity", "internal") != "public":
+            sens = "internal"
+        update(rid, sources=sources, sensitivity=sens)
+    return ref
 
 
 def rewrite_section(rid: str, key: str, instruction: str, *, wait: bool = False,
-                    clear_candidates: bool = False) -> dict:
+                    clear_candidates: bool = False, drop_wrong: bool = False) -> dict:
     """指示を添えて LLM に節を書き直させる（1 回。調査の回数には数えない）。裏で進み、終わると節が入れ替わる。
     社外秘の資料を使った報告書はローカル LLM で書き直す。"""
-    instruction = str(instruction or "").strip()[:300] or "読みやすく書き直す"
+    instruction = str(instruction or "").strip()[:300] or \
+        ("誤りと分かった事実を使った文を除き、残りの材料だけで書き直す" if drop_wrong else "読みやすく書き直す")
+    fn = trace.FactNums()
     with db._write_lock:
         r = _editable(rid)
         x = _find(r, key)
@@ -2395,9 +2467,11 @@ def rewrite_section(rid: str, key: str, instruction: str, *, wait: bool = False,
             raise ValueError("この節は書き直しの途中です")
         if x["kind"] in ("table", "timeline", "missing"):
             raise ValueError("この節はプログラムで組んだため、LLM では書き直せません（「直す」で手直しはできます）")
-        material = _material(r, x)
+        ann = trace.annotate(r, facts_of(rid, verified=None, excluded=None)) if drop_wrong else None
+        material = _material(r, x, fn, ann)
         if not material:
             raise ValueError("この節には書き直しに使える事実がありません")
+        current = trace.without_wrong(x, ann.get(key)) if ann else x["text"]
         cfg = load_config()
         llm = LLM(cfg)
         sens = "internal" if r["sensitivity"] != "public" else "public"
@@ -2408,7 +2482,8 @@ def rewrite_section(rid: str, key: str, instruction: str, *, wait: bool = False,
         update(rid, body=r["body"])
         _REWRITING.add((rid, key))
     prompt = REWRITE_PROMPT.format(heading=x["heading"], theme=r["theme"], instruction=instruction,
-                                   text=x["text"], material=material)
+                                   text=trace.with_nums(current, x.get("links"), fn) or "（なし）",
+                                   material=material)
 
     def job() -> None:
         text, err = "", ""
@@ -2434,9 +2509,11 @@ def rewrite_section(rid: str, key: str, instruction: str, *, wait: bool = False,
                     else:
                         if not (y["edited"] or y["rewritten"]):
                             y["original"] = y["text"]
+                        text, links = trace.take_links(text, fn)
                         y.update(text=mark_unsourced(clean_refs(text, {s["ref"] for s in cur["sources"]})),
                                  rewritten=True, edited=False, instruction=instruction, edited_at=db.now(),
                                  busy=False, error="")
+                        trace.merge(y, links)
                         if clear_candidates:
                             y["candidates"] = []
                         cur["stats"] = dict(cur["stats"], rewrites=int(cur["stats"].get("rewrites") or 0) + 1)
@@ -3432,7 +3509,7 @@ def candidate_action(rid: str, key: str, action: str, fid: str = "", instruction
         with db._write_lock:
             r = _editable(rid)
             x = _find(r, key)
-            facts = {f["id"]: f for f in facts_of(rid)}
+            facts = {f["id"]: f for f in facts_of(rid, wrong=False)}
             ref_of = {(s.get("key") or s["chunk_id"]): s["ref"] for s in r["sources"]}
             refs = list(dict.fromkeys(ref_of[fact_key(facts[i])] for i in x.get("candidates") or []
                                       if i in facts and fact_key(facts[i]) in ref_of))
@@ -3467,7 +3544,9 @@ def candidate_action(rid: str, key: str, action: str, fid: str = "", instruction
                 raise LookupError("事実が見つかりません")
             if not (x["edited"] or x["rewritten"]):
                 x["original"] = x["text"]
-            x.update(text=x["text"].rstrip() + "\n" + _candidate_line(r, x, f, ref), edited=True, edited_at=db.now())
+            line = _candidate_line(r, x, f, ref)
+            x.update(text=x["text"].rstrip() + "\n" + line, edited=True, edited_at=db.now())
+            trace.merge(x, {trace.sig(line): [f["id"]]})
         x["candidates"] = cands
         r = _save_body(r)
     log(rid, "手直し", f"節「{x['heading']}」: 足せる事実を{'入れました' if action == 'add' else '捨てました'}")
@@ -3519,6 +3598,7 @@ def version_detail(rid: str, n: int) -> dict:
     if not r:
         raise LookupError("調査が見つかりません")
     v = version_view(ensure_body(r), n)
+    trace.attach(v, facts_of(rid, verified=None, excluded=None))
     row = _version_row(rid, n, full=False) or {}
     return {"n": int(n), "latest": int(r.get("version") or 0), "at": row.get("created_at") or 0,
             "body": v["body"], "sources": v["sources"], "stats": v["stats"], "report": v["report"],
@@ -3814,10 +3894,14 @@ def detail(rid: str) -> dict | None:
     superseded = set(ch.get("superseded") or [])
     newest = int(r["version"] or 0) if int(r["version"] or 0) >= 2 else -1
     if r["form"] == "overview":
-        by, _ = assign_facts([f for f in facts if f["verified"] and not f["excluded"]], r["plan"].get("aspects") or [])
+        by, _ = assign_facts([f for f in facts if f["verified"] and not f["excluded"] and not f["wrong"]],
+                             r["plan"].get("aspects") or [])
         used = {f["id"] for fs in by.values() for f in fs}       # 重なった事実は、点数の高い観点の節でだけ使う
+        used |= {f["id"] for f in facts if f["wrong"]}
     else:
         used = {f["id"] for f in facts}
+    if r.get("report"):
+        trace.attach(r, facts)          # 文ごとの事実・節ごとの確かさ（LLM 0 回）
     aid_of = {a["title"]: a["id"] for a in r["plan"].get("aspects") or []}
     ext = websearch.external_docs({f["doc_id"] for f in facts if f.get("origin") == "web"})
     return {"research": r, "log": logs(rid), "sent": sent_of(rid),
@@ -3834,7 +3918,40 @@ def detail(rid: str) -> dict | None:
                        "url": (ext.get(f["doc_id"]) or {}).get("final_url") or (ext.get(f["doc_id"]) or {}).get("url", ""),
                        "site": (ext.get(f["doc_id"]) or {}).get("site", ""),
                        "doc_id": f["doc_id"], "doc_title": (chunks.get(f["chunk_id"]) or {}).get("doc_title", ""),
-                       "locator": (chunks.get(f["chunk_id"]) or {}).get("locator", "")} for f in facts]}
+                       "locator": (chunks.get(f["chunk_id"]) or {}).get("locator", ""),
+                       "page": (chunks.get(f["chunk_id"]) or {}).get("page"), **trace.fact_marks(f),
+                       # 確かめで落ちた事実: 引用と見比べる段落の本文（引用に最もよく重なるところ）
+                       **({"original": trace.excerpt(f["quote"], (chunks.get(f["chunk_id"]) or {}).get("text", ""))}
+                          if not f["verified"] or f.get("checked_at") else {})} for f in facts]}
+
+
+def trace_of(rid: str, key: str, n: int | None = None, cell: tuple[int, int] | None = None,
+             version: int | None = None) -> dict:
+    """報告書の文（n）・表のマス（cell）・節から、使った事実・引用・文書の場所をたどる（LLM 0 回）。"""
+    return trace.trace_of(rid, key, n, cell, version)
+
+
+def check_fact(rid: str, fid: str, action: str, by: str = "") -> dict:
+    """人の確かめ: adopt（落ちた事実を使う）・unadopt・wrong（誤りの印）・unwrong。誰が・いつを残す。"""
+    return trace.check(rid, fid, action, by)
+
+
+def fix_wrong(rid: str, key: str) -> dict:
+    """誤りの事実を使った節を直す: 文の節は誤りの事実を除いて LLM で書き直す（1 回）、表・年表はプログラムで組み直す。"""
+    r = _editable(rid)
+    x = _find(r, key)
+    if x["kind"] in ("table", "timeline"):
+        if x.get("busy"):
+            raise ValueError("書き直しの途中です")
+        with db._write_lock:
+            r = _editable(rid)
+            x = _find(r, key)
+            x.update(edited=False, rewritten=False, original="", candidates=[], instruction="")
+            _save_body(r)
+        write_report(rid, None, job={"kind": "rebuild", "label": f"「{x['heading']}」を組み直す"})
+        log(rid, "人の確かめ", f"「{x['heading']}」を、誤りの事実を除いて組み直しました")
+        return get(rid)
+    return rewrite_section(rid, key, "", drop_wrong=True)
 
 
 def _file_name(r: dict, ext: str) -> str:
@@ -3863,6 +3980,15 @@ def export_markdown(rid: str, version: int | None = None) -> tuple[str, str]:
     """(ファイル名, 本文)。社外秘の資料を使った報告書は、先頭とファイル名に社外秘の印を入れる。"""
     r = _ready(rid, version)
     text = r["report"].rstrip("\n")
+    notes: list[str] = []
+    if r["body"].get("sections"):         # 人が確かめた事実・誤りの事実を使った文に脚注 [^1]
+        def mark(note: str) -> str:
+            notes.append(note)
+            return f"[^{len(notes)}]"
+        secs = trace.footnoted(r, facts_of(rid, verified=None, excluded=None), mark)
+        if notes:
+            text = compose_markdown(dict(r, body=dict(r["body"], sections=secs))).rstrip("\n")
+            text += "\n\n## 注（人の確かめ）\n\n" + "\n".join(f"[^{i}]: {n}" for i, n in enumerate(notes, 1))
     quoted = [s for s in r["sources"] if s.get("used") and s.get("quotes")]
     if quoted:          # 書き出した文書だけで根拠を確かめられるように、出典ごとの引用を付ける
         text += "\n\n## 引用（出典ごと）\n"
@@ -3892,6 +4018,7 @@ def export_docx(rid: str, version: int | None = None) -> tuple[str, bytes]:
     if not secs:                    # 古い形式で節に分けられなかった報告書は、Markdown をそのまま並べる
         doc.markdown(re.sub(r"\A# .*\n", "", r["report"]))
         return _file_name(r, ".docx"), doc.save()
+    secs = trace.footnoted(r, facts_of(rid, verified=None, excluded=None), doc.footnote)    # 人の確かめは脚注に
     changed = [x for x in secs if x.get("edited") or x.get("rewritten")]
     toc = [x["heading"] for x in secs] + (["手直しした節"] if changed else []) + ["出典"]
     doc.para("目次", style="TocTitle")
@@ -3955,7 +4082,12 @@ def export_xlsx(rid: str, version: int | None = None) -> tuple[str, bytes]:
     r = _ready(rid, version)
     if r["form"] != "compare":
         raise ValueError("Excel で書き出せるのは比較表の報告書だけです")
-    secs = r["body"].get("sections") or []
+    notes: list[str] = []
+
+    def mark(note: str) -> str:                 # 人が確かめた事実・誤りの事実を使ったマス・文に ※1 の注
+        notes.append(note)
+        return f" ※{len(notes)}"
+    secs = trace.footnoted(r, facts_of(rid, verified=None, excluded=None), mark) if r["body"].get("sections") else []
     table = next((x for x in secs if x["kind"] == "table"), None)
     rows = forms.parse_table(table["text"]) if table else []
     if len(rows) < 2:
@@ -3988,6 +4120,11 @@ def export_xlsx(rid: str, version: int | None = None) -> tuple[str, bytes]:
         sh.row([summary["heading"]], xw.HEAD)
         for line in [x for x in summary["text"].split("\n") if x.strip()]:
             sh.row([line.strip()], xw.NORMAL)
+    if notes:
+        sh.blank()
+        sh.row(["注（人の確かめ）"], xw.HEAD)
+        for i, n in enumerate(notes, 1):
+            sh.row([f"※{i} {n}"], xw.NOTE)
     sh.widths = [18] + [w for _ in targets for w in (30, 10)]
     src = wb.sheet("出典")
     src.row(["出典"], xw.TITLE)

@@ -116,12 +116,13 @@ TARGET_PROMPT = """[TASK:research_target]
 # 比べる項目
 {items}
 
-# 事実（先頭の [S1] などが出典の番号。S は社内資料、W は外部）
+# 事実（先頭の F1 などが事実の番号、[S1] などが出典の番号。S は社内資料、W は外部）
 {facts}
 
 # 書き方
 - 2〜5 文。項目ごとの値と、ほかの対象と比べたときに目立つ点を書く。見出しは付けない
 - 各文の末尾に、根拠にした事実の出典番号を [S1] や [W1] のように付ける（複数可）
+- 出典番号に続けて、その文で使った事実の番号を {{F3}} のように付ける（複数可。例: 〜でした。[S1]{{F3}}{{F5}}）
 - 事実に無いことは書かない。同じ項目で値が食い違う事実があれば両方を書き、その文の頭に〔食い違い〕を付ける"""
 
 PERIOD_PROMPT = """[TASK:research_period]
@@ -130,12 +131,13 @@ PERIOD_PROMPT = """[TASK:research_period]
 # 調査のテーマ
 {theme}
 
-# この時期の出来事（日付順。先頭の [S1] などが出典の番号）
+# この時期の出来事（日付順。先頭の F1 などが出来事の番号、末尾の [S1] などが出典の番号）
 {events}
 
 # 書き方
 - 1〜3 文。出来事のつながり（原因・対応・結果）が分かるように書く。見出しは付けない
 - 各文の末尾に、根拠にした出来事の出典番号を [S1] や [W1] のように付ける（複数可）
+- 出典番号に続けて、その文で使った出来事の番号を {{F3}} のように付ける（複数可。例: 〜でした。[S1]{{F3}}）
 - 出来事に無いことは書かない。（推定）の付いた日付は推定と分かるように書く"""
 
 SUMMARY_COMPARE = """[TASK:research_compare_summary]
@@ -153,6 +155,7 @@ SUMMARY_COMPARE = """[TASK:research_compare_summary]
 # 書き方
 - 3〜5 文。対象どうしの主な違いと共通点を先に書く。見出しは付けない
 - 各文の末尾に、表や節に付いている出典番号を [S1] や [W1] のように残す
+- 節の文の末尾の事実の番号 {{F3}} も、その文を使った文に残す
 - 表と節に無いことは書かない。資料に記載の無いマスは推測しない"""
 
 SUMMARY_TIMELINE = """[TASK:research_timeline_summary]
@@ -167,6 +170,7 @@ SUMMARY_TIMELINE = """[TASK:research_timeline_summary]
 # 書き方
 - 3〜5 文。全体の流れ（始まり・転機・いまの状況）が分かるように書く。見出しは付けない
 - 各文の末尾に、節に付いている出典番号を [S1] や [W1] のように残す
+- 節の文の末尾の事実の番号 {{F3}} も、その文を使った文に残す
 - 節に書かれていないことは書かない"""
 
 GENERIC_ITEMS = ["概要", "特徴", "数値・実績", "体制・関係者", "課題"]
@@ -453,6 +457,7 @@ def build_events(facts: list[dict], key_of) -> tuple[list[dict], list[dict]]:
         if hit:
             if k not in hit["keys"]:
                 hit["keys"].append(k)
+            hit["fact_ids"].append(f["id"])
             hit["docs"].add(f["doc_id"])
             if orig and orig not in hit["orig"]:
                 hit["orig"].append(orig)
