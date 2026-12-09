@@ -596,8 +596,26 @@ class Handler(BaseHTTPRequestHandler):
             self._research_export(parts[2], (qs.get("format") or ["md"])[0], (qs.get("version") or [""])[0])
         elif len(parts) in (4, 5) and parts[:2] == ["api", "research"] and parts[3] in ("changes", "versions", "diff"):
             self._research_versions(parts, qs)
+        elif len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "trace":
+            self._research_trace(parts[2], qs)
         else:
             self.send_error(404)
+
+    def _research_trace(self, rid: str, qs: dict) -> None:
+        """報告書の文から根拠へ: ?section=節&sentence=文の番号（0 から）・&cell=行,列（表・年表）・無ければ節の事実。
+        &version=版。保存したデータから組む（LLM 0 回）。"""
+        arg = lambda k: (qs.get(k) or [""])[0].strip()      # noqa: E731
+        try:
+            n = int(arg("sentence")) if arg("sentence") else None
+            cell = tuple(int(x) for x in arg("cell").split(",")[:2]) if arg("cell") else None
+            if cell is not None and len(cell) != 2:
+                raise ValueError("マスの指定は 行,列 です")
+            ver = int(arg("version")) if arg("version") else None
+            self._json(research.trace_of(rid, arg("section"), n, cell, ver))
+        except LookupError as e:
+            self._json({"error": str(e)}, 404)
+        except ValueError as e:
+            self._json({"error": f"指定が正しくありません: {e}"}, 400)
 
     def _research_versions(self, parts: list[str], qs: dict) -> None:
         """報告書の版: 前回からの変わった点と範囲の変化（/changes）・版の一覧（/versions）・
@@ -663,6 +681,8 @@ class Handler(BaseHTTPRequestHandler):
                 if len(parts) == 6 and parts[5] == "candidates":     # 人が直した節の「足せる事実」
                     research.candidate_action(rid, key, str(body.get("action") or ""), str(body.get("fact") or ""),
                                               str(body.get("instruction") or ""))
+                elif len(parts) == 6 and parts[5] == "rewrite" and body.get("wrong"):    # 誤りの事実を除いて
+                    research.fix_wrong(rid, key)
                 elif len(parts) == 6 and parts[5] == "rewrite":
                     research.rewrite_section(rid, key, str(body.get("instruction") or ""))
                 elif len(parts) == 6 and parts[5] == "revert":
@@ -673,6 +693,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "不明な操作です"}, 400)
                     return
                 self._json({"research": research.detail(rid)["research"]})
+                return
+            if action == "facts" and len(parts) == 6 and parts[5] in ("adopt", "wrong"):
+                # 人の確かめ: 落ちた事実を使う（adopt）・誤りの印（wrong）。{"undo": true} で取り消す。誰が・いつを残す
+                op = parts[5] if not body.get("undo") else "un" + parts[5]
+                res = research.check_fact(rid, parts[4], op, str(body.get("by") or ""))
+                self._json(dict(research.detail(rid), checked=res))
                 return
             if action == "aspects" and len(parts) in (4, 6):
                 if len(parts) == 6 and parts[5] == "rerun":

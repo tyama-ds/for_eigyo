@@ -2091,7 +2091,7 @@ async function openResearch(id, quiet) {
   const prev = rs.detail && rs.detail.research.id === id ? rs.detail.research : null;
   const same = !!prev && rs.current === id && prev.status === d.research.status
     && (prev.version || 0) === (d.research.version || 0);       // 版が上がっていたら（別の画面で更新した等）描き直す
-  if (rs.current !== id) { rs.view = "report"; rs.editKey = null; rs.planEdit = null; rs.openAspects = new Set(); rs.add = null; rs.diffOnly = false; rs.ver = null; rs.upd = null; }
+  if (rs.current !== id) { rs.view = "report"; rs.editKey = null; rs.planEdit = null; rs.openAspects = new Set(); rs.add = null; rs.diffOnly = false; rs.ver = null; rs.upd = null; rs.trace = null; rs.dropOpen = false; rsRenderTrace(); }
   rs.current = id; rs.detail = d;
   $("#rs-request").classList.add("hidden");
   $("#rs-view").classList.remove("hidden");
@@ -2736,7 +2736,7 @@ function rsDateLabel(d) {                 // research_forms.date_label と同じ
   return d.prec === "day" ? `${d.y} 年 ${d.m} 月 ${d.d} 日` : d.prec === "month" ? `${d.y} 年 ${d.m} 月` : `${d.y} 年`;
 }
 
-function rsFactItems(list, title) {
+function rsFactItems(list, title, acts) {
   const srcOf = Object.fromEntries(((rs.detail.research.sources) || []).map((s) => [s.key || s.chunk_id, s.ref]));
   return `<ul class="rs-facts">${list.map((f) => {
     const ref = srcOf[rsFactKey(f)];
@@ -2748,8 +2748,9 @@ function rsFactItems(list, title) {
       + (f.excluded ? '<span class="rs-f-gone" title="元の文書が範囲から無くなったため、節から外した事実">外した</span> '
         : f.gone ? '<span class="rs-f-gone" title="元の文書が範囲から無くなりました（削除・移動）。報告書の「前回からの変わった点」で節から外せます">元の文書が無い</span> ' : "")
       + (f.superseded ? '<span class="rs-f-sup" title="同じフォルダ・同じ名前の新しい文書が増えました。新しい版の内容も確かめてください">新しい版あり</span> ' : "");
-    return `<li class="${web ? "web" : ""} ${f.excluded ? "excluded" : ""}">${title ? `<span class="rs-f-aspect">${esc(title[f.group || f.aspect] || "")}</span> ` : ""}${web ? '<span class="rs-f-web" title="外部の事実（Web のページ・渡した資料）">🌐 外部</span> ' : ""}${marks}${tag}${esc(f.claim)}
-    <div class="muted">「${esc(clip(f.quote, 120))}」— ${esc(web ? `${f.doc_title}${f.site ? `（${f.site}）` : ""}` : factPlace(f))}${ref ? ` <span class="cite${ref[0] === "W" ? " web" : ""}" data-ref="${esc(ref)}" tabindex="0">${esc(ref)}</span>` : ""}</div></li>`;
+    const chk = acts ? rsCheckMarks(f, true) : "";
+    return `<li class="${web ? "web" : ""} ${f.excluded ? "excluded" : ""} ${f.wrong ? "wrong" : ""}">${title ? `<span class="rs-f-aspect">${esc(title[f.group || f.aspect] || "")}</span> ` : ""}${web ? '<span class="rs-f-web" title="外部の事実（Web のページ・渡した資料）">🌐 外部</span> ' : ""}${marks}${tag}${esc(f.claim)}
+    <div class="muted">「${esc(clip(f.quote, 120))}」— ${esc(web ? `${f.doc_title}${f.site ? `（${f.site}）` : ""}` : factPlace(f))}${ref ? ` <span class="cite${ref[0] === "W" ? " web" : ""}" data-ref="${esc(ref)}" tabindex="0">${esc(ref)}</span>` : ""}</div>${chk ? `<div class="rs-f-chks">${chk}</div>` : ""}</li>`;
   }).join("")}</ul>`;
 }
 
@@ -2839,12 +2840,13 @@ function rsTableHtml(text, tools) {
   const r = rs.detail.research;
   const idOf = Object.fromEntries((r.plan.aspects || []).map((a) => [rsLoose(a.title), a.id]));
   const busy = RS_ACTIVE.includes(r.status);
-  const rows = tools && rs.diffOnly ? t.rows.filter((x) => x.diff) : t.rows;
+  const all = t.rows.map((x, ri) => ({ ...x, ri }));
+  const rows = tools && rs.diffOnly ? all.filter((x) => x.diff) : all;
   return `<div class="rs-ctable-wrap" tabindex="0" aria-label="比較表（横に送れます）"><table class="rs-ctable">
     <thead><tr>${t.head.map((h, i) => `<th scope="col">${rsInline(h)}${tools && i && idOf[rsLoose(h)] && !busy
       ? ` <button class="rs-th-re" type="button" data-rerun="${esc(idOf[rsLoose(h)])}" title="「${esc(h)}」を調べ直す" aria-label="「${esc(h)}」を調べ直す">↻</button>` : ""}</th>`).join("")}</tr></thead>
     <tbody>${rows.map((x) => `<tr class="${x.diff ? "diff" : ""}"><th scope="row">${rsInline(x.cells[0] || "")}</th>${t.head.slice(1).map((_, i) =>
-      `<td class="${x.conflict[i] ? "c-conflict" : ""} ${x.empty[i] ? "c-empty" : ""}">${rsInline(x.cells[i + 1] || RS_EMPTY)}</td>`).join("")}</tr>`).join("")
+      `<td class="${x.conflict[i] ? "c-conflict" : ""} ${x.empty[i] ? "c-empty" : ""}"${x.empty[i] ? "" : ` data-cell="${x.ri},${i + 1}" title="押すと、このマスの根拠をたどれます"`}>${rsInline(x.cells[i + 1] || RS_EMPTY)}</td>`).join("")}</tr>`).join("")
       || `<tr><td colspan="${t.head.length}" class="muted">値の違う行はありません。</td></tr>`}</tbody></table></div>`;
 }
 
@@ -3160,6 +3162,7 @@ async function rsGoneAction(action) {
 async function rsOpenVersion(n) {         // 版を切り替える（前の版は読むだけ）
   const r = rs.detail.research;
   rs.editKey = null; rs.add = null;
+  if (rs.trace) rsCloseTrace();
   if (!n || n === r.version) { rs.ver = null; renderResearchHead(); renderResearchReport(); return; }
   const out = await api(`/api/research/${r.id}/versions/${n}`);
   if (out.error) { toast(out.error); return; }
@@ -3199,10 +3202,11 @@ function renderVersionView() {            // 前の版（読むだけ）と、�
         <button class="btn small" type="button" data-diff="${d.n}:${r.version}">いまの版と比べる</button>
         <button class="btn primary small" type="button" id="rs-ver-back">いまの版に戻る</button></div>
       <div class="rs-doc rs-oldver"><div class="rs-secs">${secs.map((x) => `<section class="rs-sec" id="rs-sec-${esc(x.key)}" data-key="${esc(x.key)}">
-          <div class="rs-sec-head"><h3>${esc(x.heading)}</h3>${x.rewritten ? '<span class="rs-badge re">書き直し済み</span>' : x.edited ? '<span class="rs-badge ed">手直し済み</span>' : ""}</div>
-          ${x.kind === "table" ? rsTableHtml(x.text, false) : `<div class="answer rs-sec-body">${rsRender(x.text)}</div>`}</section>`).join("")}
+          <div class="rs-sec-head"><h3>${esc(x.heading)}</h3>${rsTrustHtml(x)}${x.rewritten ? '<span class="rs-badge re">書き直し済み</span>' : x.edited ? '<span class="rs-badge ed">手直し済み</span>' : ""}</div>
+          ${rsWrongBand(x, true)}${rsSecBody(x)}</section>`).join("")}
         <section class="rs-sec rs-src-sec"><div class="rs-sec-head"><h3>出典</h3></div>${rsSourceList({ sources: d.sources })}</section></div></div>`;
     bindMessageEvents($("#rs-body"));
+    rsTraceMark();
     return;
   }
   const d = v.data;
@@ -3342,18 +3346,23 @@ function renderRsViewBody() {
     const aspects = r.plan.aspects || [];
     const kept = rs.detail.facts.filter((f) => f.verified && !f.dup && !f.excluded);
     const dups = rs.detail.facts.filter((f) => f.dup);
-    const dropped = rs.detail.facts.filter((f) => !f.verified);
+    const dropped = rs.detail.facts.filter((f) => !f.verified || f.adopted);
     const excluded = rs.detail.facts.filter((f) => f.verified && f.excluded);
+    const nWrong = rs.detail.facts.filter((f) => f.wrong).length;
+    const nAdopted = dropped.filter((f) => f.adopted).length;
     const title = Object.fromEntries(aspects.map((a) => [a.id, a.title]));
-    box.innerHTML = `<p class="hint">${esc(unit)}ごとに、資料から抜き出した事実です（引用が資料の本文にそのままあることを確かめた分）。番号を押すと元の文書を開きます。</p>
+    const acts = !busy;
+    box.innerHTML = `<p class="hint">${esc(unit)}ごとに、資料から抜き出した事実です（引用が資料の本文にそのままあることを確かめた分）。番号を押すと元の文書を開きます。${acts ? "誤りと分かった事実は［誤り］を押すと、使った文に黄色の印が付き、書き直しの材料から外します。" : ""}${nWrong ? `<b class="rs-f-wrong">誤り ${nWrong} 件</b>` : ""}</p>
       ${aspects.map((a) => { const fs = kept.filter((f) => (f.group || f.aspect) === a.id); return `<details class="rs-more" ${fs.length ? "open" : ""}><summary>${esc(a.title)}（${fs.length} 件）${busy ? ""
-        : ` <button class="btn small rs-sum-btn" type="button" data-rerun="${esc(a.id)}" title="この${esc(unit)}の事実を集め直す">調べ直す</button>`}</summary>${fs.length ? rsFactItems(fs) : `<p class="hint">ありません${rsForm(r) === "overview" ? "（重なった事実はほかの観点の節で使いました）" : ""}。</p>`}</details>`; }).join("")}
+        : ` <button class="btn small rs-sum-btn" type="button" data-rerun="${esc(a.id)}" title="この${esc(unit)}の事実を集め直す">調べ直す</button>`}</summary>${fs.length ? rsFactItems(fs, null, acts) : `<p class="hint">ありません${rsForm(r) === "overview" ? "（重なった事実はほかの観点の節で使いました）" : ""}。</p>`}</details>`; }).join("")}
       ${dups.length ? `<details class="rs-more"><summary>観点の間で重なった事実 ${dups.length} 件</summary>
-        <p class="hint">同じ事実（同じ段落の同じ引用、または同じ主張）が複数の観点で見つかったものです。報告書では、いちばん関係の深い観点の節でだけ使いました。</p>${rsFactItems(dups, title)}</details>` : ""}
+        <p class="hint">同じ事実（同じ段落の同じ引用、または同じ主張）が複数の観点で見つかったものです。報告書では、いちばん関係の深い観点の節でだけ使いました。</p>${rsFactItems(dups, title, acts)}</details>` : ""}
       ${excluded.length ? `<details class="rs-more"><summary>節から外した事実 ${excluded.length} 件</summary>
         <p class="hint">元の文書が範囲から無くなったため、報告書の節から外した事実です。</p>${rsFactItems(excluded, title)}</details>` : ""}
-      ${dropped.length ? `<details class="rs-more"><summary>引用を本文で確かめられず捨てた事実 ${dropped.length} 件</summary>
-        <p class="hint">LLM が示した引用が、資料の本文にそのまま見つからなかった事実です。報告書には使っていません。</p>${rsFactItems(dropped, title)}</details>` : ""}`;
+      ${dropped.length ? `<details class="rs-more rs-dropped" ${rs.dropOpen ? "open" : ""}><summary>確かめで落ちた事実 ${dropped.length - nAdopted} 件${nAdopted ? `・人が確かめて使う ${nAdopted} 件` : ""}</summary>
+        <p class="hint">LLM が示した引用が、資料の本文にそのまま見つからなかった事実です（言い換え・写し間違い・作り話のおそれ）。報告書には使っていません。
+          LLM の引用と資料の本文を見比べ、正しければ［使う］を押すと「人が確かめた」印を付けて、次に節を書き直すときから使います（誰が・いつを残します。取り消せます）。</p>
+        ${acts ? rsDroppedHtml(dropped, title) : rsFactItems(dropped, title)}</details>` : ""}`;
   } else if (rs.view === "sources") {
     const used = (r.sources || []).filter((s) => s.used);
     const unused = (r.sources || []).filter((s) => !s.used);
@@ -3385,6 +3394,7 @@ function renderRsViewBody() {
     if (first) first.scrollIntoView({ block: "start", behavior: "smooth" });
   }
   rs.flashKeys = [];
+  rsTraceMark();
 }
 
 function rsSourceList(r) {                // 報告書の末尾の出典: 社内資料と外部（URL・サイト・種類・取得日）に分ける
@@ -3458,7 +3468,7 @@ function rsSectionHtml(x) {
         <button class="btn small" data-cancel type="button">取り消し</button>
         <span class="muted">出典の番号 [S1]・[W1] を残すと出典として数えます（知らない番号は消します）。Ctrl＋Enter で保存・Esc で取り消し</span></div>`;
   } else {
-    body = x.kind === "table" ? rsTableHtml(x.text, false) : `<div class="answer rs-sec-body">${rsRender(x.text)}</div>`;
+    body = (editing ? "" : rsWrongBand(x, locked)) + rsSecBody(x);
     if (editing && rs.editMode === "rewrite") {
       body += `<div class="rs-rewrite">
         <input type="text" class="rs-rw-text" placeholder="どう書き直しますか（例: 短く・箇条書きに・結論を先に）" maxlength="300" aria-label="書き直しの指示">
@@ -3473,7 +3483,259 @@ function rsSectionHtml(x) {
   if (x.busy) body += '<div class="rs-busy" role="status">✍ 書き直しています…（終わると入れ替わります）</div>';
   if (x.error) body += `<div class="warn-text">⚠ ${esc(x.error)}</div>`;
   return `<section class="rs-sec ${x.busy ? "busy" : ""} ${editing ? "editing" : ""}" id="rs-sec-${key}" data-key="${key}">
-    <div class="rs-sec-head"><h3>${esc(x.heading)}</h3>${badge}${tools}</div>${body}</section>`;
+    <div class="rs-sec-head"><h3>${esc(x.heading)}</h3>${rsTrustHtml(x)}${badge}${tools}</div>${body}</section>`;
+}
+
+// ---- 根拠マップ（報告書。v0.18.0）: 文 → 使った事実 → 引用 → 文書の場所。節ごとの確かさ・人の確かめ
+const RS_HOW = {
+  llm: "執筆のとき LLM が文に付けた事実の番号から出しています。",
+  ref: "この文には事実の番号が無いため（手直しした文など）、出典の番号が同じ事実のうち、文とよく重なるものを出しています。",
+  none: "この文には出典がありません。資料で確かめてください。",
+  cell: "表のマスの値です。対象と項目が合い、マスの出典の番号にある事実を出しています。",
+  section: "この節で使った事実です。",
+};
+
+function rsSentBody(x) {                   // 文を押せる本文（誤りの事実を使った文は黄色の印）
+  const sents = x.sents || [];
+  return rsRender(x.marked).replace(/(\d+)/g, (m, i) => {
+    const s = sents[Number(i)] || {};
+    const tip = s.wrong ? "誤りの印の付いた事実を使っている文です。押すと根拠をたどれます"
+      : s.how === "none" ? "出典の無い文です" : "押すと、この文の根拠（事実・引用・文書の場所）をたどれます";
+    return `<span class="rs-sent${s.wrong ? " wrong" : ""}${s.checked ? " checked" : ""}" data-si="${i}" tabindex="0" role="button" title="${tip}">`;
+  }).replace(//g, "</span>");
+}
+
+function rsSecBody(x) {                    // 節の本文（表・文を押せる本文）
+  if (x.kind === "table") return rsTableHtml(x.text, false);
+  return `<div class="answer rs-sec-body">${x.marked ? rsSentBody(x) : rsRender(x.text)}</div>`;
+}
+
+function rsTrustHtml(x) {                  // 節の見出しの横: 出典の数（社内・外部）・食い違い・推定・人の確かめ
+  const t = x.trust;
+  if (!t) return "";
+  const lvl = t.wrong ? "bad" : !t.sources ? "none" : t.conflicts || t.estimates ? "mid" : "ok";
+  const parts = [`出典 ${t.sources}${t.external ? `（社内 ${t.internal}・外部 ${t.external}）` : ""}`];
+  if (t.conflicts) parts.push(`食い違い ${t.conflicts}`);
+  if (t.estimates) parts.push(`推定 ${t.estimates}`);
+  if (t.checked) parts.push(`人が確かめた ${t.checked}`);
+  if (t.wrong) parts.push(`誤り ${t.wrong}`);
+  const tip = `この節の確かさ: ${parts.join("・")}。押すと、この節で使った事実 ${t.facts.length} 件を出します`;
+  return `<button class="rs-trust t-${lvl}" type="button" data-trust="${esc(x.key)}" title="${esc(tip)}"><i aria-hidden="true"></i>${esc(parts.join("・"))}</button>`;
+}
+
+function rsWrongBand(x, locked) {          // 誤りの事実を使った節の上の帯
+  const t = x.trust || {};
+  if (!t.wrong || x.busy) return "";
+  const prog = ["table", "timeline"].includes(x.kind);
+  return `<div class="rs-wrong-band" role="note"><span>⚠ 誤りの事実を使っています（${t.wrong} 件）</span>
+    ${locked ? "" : `<button class="btn small" type="button" data-fixwrong="${esc(x.key)}">${prog ? `この${x.kind === "table" ? "表" : "年表"}を組み直す` : "この節を書き直す"}</button>`}
+    <span class="muted">${prog ? `誤りの事実を除いてプログラムで組み直します（LLM 0 回${x.edited ? "。手直しは消えます" : ""}）` : "誤りの事実を除いて書き直します（LLM 1 回）"}</span></div>`;
+}
+
+function rsChecker() { return String(store("dv-checker") || "").trim(); }
+
+function rsCheckMarks(f, acts) {          // 事実の印: 人が確かめた（誰・いつ）・誤り（誰・いつ）と、その操作
+  const out = [];
+  if (f.adopted) out.push(`<span class="rs-f-chk" title="引用を本文で機械的に確かめられなかった事実を、人が資料と見比べて使うことにしました">✔ 人が確かめた（${esc(f.checked_by)}・${esc(rsWhen(f.checked_at))}）</span>`
+    + (acts ? ` <button class="link-btn" type="button" data-fadopt="${esc(f.id)}" data-undo="1">取り消す</button>` : ""));
+  if (f.wrong) out.push(`<span class="rs-f-wrong" title="人が誤りと印を付けた事実です。執筆・書き直しの材料から外します">誤り（${esc(f.wrong_by)}・${esc(rsWhen(f.wrong_at))}）</span>`);
+  if (acts && f.verified && !f.excluded) out.push(`<button class="rs-f-act${f.wrong ? " on" : ""}" type="button" data-fwrong="${esc(f.id)}" data-undo="${f.wrong ? 1 : 0}"
+    title="${f.wrong ? "誤りの印を外します" : "この事実は誤り。使った文に黄色の印を付け、材料から外します"}">${f.wrong ? "誤りを外す" : "誤り"}</button>`);
+  return out.join(" ");
+}
+
+function rsDroppedHtml(list, title) {     // 確かめで落ちた事実: LLM の引用と資料の本文を見比べ、正しければ［使う］
+  return `<div class="rs-who"><label for="rs-checker">確かめる人</label>
+      <input type="text" id="rs-checker" maxlength="40" value="${esc(rsChecker())}" placeholder="名前（空ならこの PC のログイン名）" autocomplete="name"></div>
+    <ul class="rs-drops">${list.map((f) => {
+      const o = f.original || {};
+      return `<li class="${f.adopted ? "adopted" : ""}">
+        <div class="rs-drop-claim">${title ? `<span class="rs-f-aspect">${esc(title[f.group || f.aspect] || "")}</span> ` : ""}${f.origin === "web" ? '<span class="rs-f-web">🌐 外部</span> ' : ""}${esc(f.claim)}</div>
+        <div class="rs-drop-cmp">
+          <div><div class="rs-drop-k">LLM の引用</div><q>${esc(f.quote)}</q></div>
+          <div><div class="rs-drop-k">資料の本文（いちばん近いところ）— <button class="link-btn" type="button" data-fopen="${esc(f.id)}">${esc(clip(f.origin === "web" ? f.doc_title : factPlace(f), 40))}</button></div>
+            <p>${o.head ? "…" : ""}${esc(o.text || "（本文を読めませんでした）")}${o.tail ? "…" : ""}</p></div>
+        </div>
+        <div class="rs-drop-acts">${f.adopted ? rsCheckMarks(f, true)
+          : `<button class="btn small" type="button" data-fadopt="${esc(f.id)}">使う</button><span class="muted">資料と見比べて正しければ。次に節を書き直すときから使います</span>`}</div></li>`;
+    }).join("")}</ul>`;
+}
+
+function rsTraceList() {                   // 前の文・次の文へ移るための、報告書の文の並び
+  const secs = rs.ver && rs.ver.mode === "old" ? ((rs.ver.data.body || {}).sections || []) : ((rs.detail.research.body || {}).sections || []);
+  return secs.flatMap((x) => (x.sents || []).map((s, i) => ({ key: x.key, si: i })));
+}
+
+async function rsOpenTrace(q, reveal = true) {   // q: {key, si} 文・{key, cell} 表のマス・{key} 節
+  const r = rs.detail.research;
+  const ver = rs.ver && rs.ver.mode === "old" ? rs.ver.n : null;
+  const qs = new URLSearchParams({ section: q.key });
+  if (q.si != null) qs.set("sentence", q.si);
+  if (q.cell) qs.set("cell", q.cell);
+  if (ver) qs.set("version", ver);
+  const out = await api(`/api/research/${r.id}/trace?${qs}`);
+  if (out.error) { toast(out.error); return; }
+  rs.trace = { ...q, data: out };
+  rsRenderTrace();
+  if (reveal) rsRevealTraced();
+}
+
+function rsRevealTraced() {                 // たどっている文・マスを見える所へ（狭い画面では下の欄に隠れないよう上へ）
+  const el = $(".rs-sent.on, .rs-ctable td.on, .rs-trust.on");
+  if (el) el.scrollIntoView({ block: matchMedia("(max-width: 1100px)").matches ? "start" : "nearest", behavior: "smooth" });
+}
+
+function rsCloseTrace() {
+  rs.trace = null;
+  rsRenderTrace();
+}
+
+function rsTraceMark() {                    // 本文で、いまたどっている文・マス・節に印
+  $$(".rs-sent.on, .rs-trust.on, .rs-ctable td.on").forEach((el) => el.classList.remove("on"));
+  const t = rs.trace;
+  if (!t) return;
+  const sec = document.getElementById(`rs-sec-${t.key}`);
+  let el = null;
+  if (t.si != null && sec) el = sec.querySelector(`.rs-sent[data-si="${t.si}"]`);
+  else if (t.cell) el = (sec || document).querySelector(`.rs-ctable td[data-cell="${t.cell}"]`);
+  else if (sec) el = sec.querySelector(".rs-trust");
+  if (el) el.classList.add("on");
+}
+
+function rsRenderTrace() {
+  const box = $("#rs-trace");
+  const t = rs.trace;
+  $("#rs-view").classList.toggle("tracing", !!t);
+  rsTraceMark();
+  if (!t) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+  const d = t.data, s = d.sentence || {}, sec = d.section || {};
+  const refs = [...new Set(d.facts.map((f) => f.ref || f.place.doc_id))];
+  const color = (f) => EvidenceMap.COLORS[refs.indexOf(f.ref || f.place.doc_id) % EvidenceMap.COLORS.length];
+  const list = rsTraceList();
+  const pos = t.si != null ? list.findIndex((x) => x.key === t.key && x.si === t.si) : -1;
+  const old = rs.ver && rs.ver.mode === "old";
+  const head = s.how === "section" ? `節「${esc(sec.heading)}」で使った事実 ${d.facts.length} 件`
+    : s.how === "cell" ? `表のマス「${esc(s.label)}」` : `文（節「${esc(sec.heading)}」の ${Number(s.n) + 1} 文目）`;
+  const tr = sec.trust || {};
+  box.innerHTML = `<div class="rs-tr-head">
+      <b>根拠をたどる</b><span class="muted">LLM 0 回</span><span class="spacer"></span>
+      ${pos >= 0 ? `<button class="btn small" type="button" data-trgo="${pos - 1}" ${pos <= 0 ? "disabled" : ""} aria-label="前の文">‹</button>
+        <button class="btn small" type="button" data-trgo="${pos + 1}" ${pos >= list.length - 1 ? "disabled" : ""} aria-label="次の文">›</button>` : ""}
+      <button class="btn small" type="button" id="rs-tr-close" aria-label="根拠の欄を閉じる">閉じる</button></div>
+    <div class="rs-tr-scroll">
+    <div class="rs-tr-sent"><div class="rs-tr-k">${head}</div>${s.text ? `<div class="rs-tr-st">${rsInline(s.text)}</div>` : ""}
+      ${s.how === "section" ? `<div class="rs-tr-st muted">出典 ${tr.sources || 0}（社内 ${tr.internal || 0}・外部 ${tr.external || 0}）・食い違い ${tr.conflicts || 0}・推定 ${tr.estimates || 0}・人が確かめた ${tr.checked || 0}・誤り ${tr.wrong || 0}</div>` : ""}</div>
+    <p class="rs-tr-how">${esc(RS_HOW[s.how] || "")}</p>
+    ${d.facts.length ? `<ol class="rs-tr-map">${d.facts.map((f, i) => {
+      const p = f.place, a = p.around || {};
+      const web = f.origin === "web";
+      return `<li class="rs-tr-chain${f.wrong ? " wrong" : ""}" style="--c:${color(f)}">
+        <div class="rs-tr-node fact"><div class="rs-tr-k">事実${f.ref ? ` <span class="cite${web ? " web" : ""}" data-ref="${esc(f.ref)}">${esc(f.ref)}</span>` : ""}${web ? ' <span class="rs-f-web">🌐 外部</span>' : ""}</div>
+          <div class="rs-tr-claim">${esc(f.claim)}</div>${f.same ? `<div class="rs-tr-same muted">ほかの観点でも同じ事実が ${f.same} 件見つかりました（印はまとめて付きます）</div>` : ""}
+          <div class="rs-tr-marks">${rsCheckMarks(f, !old)}</div></div>
+        <div class="rs-tr-edge" aria-hidden="true"><i></i></div>
+        <button class="rs-tr-node quote" type="button" data-tropen="${i}" title="押すと、文書のこの場所を開きます">
+          <span class="rs-tr-k">引用${a.found ? "" : '<span class="rs-tr-nf">本文にそのままは無い引用</span>'}</span>
+          <span class="rs-tr-q">${esc(a.before || "")}${a.hit ? `<mark>${esc(a.hit)}</mark>` : ""}${esc(a.after || "")}</span>
+          ${a.found ? "" : `<span class="rs-tr-lq">LLM の引用:「${esc(clip(f.quote, 120))}」</span>`}</button>
+        <div class="rs-tr-edge" aria-hidden="true"><i></i></div>
+        <button class="rs-tr-node place" type="button" data-tropen="${i}" title="押すと、文書を開きます">
+          <span class="rs-tr-k">文書の場所</span>
+          <span class="rs-tr-doc">${web ? "🌐" : "📄"} ${esc(p.doc_title)}</span>
+          <span class="muted rs-tr-loc">${esc([web ? (p.file ? "依頼で渡したファイル" : p.site) : p.folder, p.locator && p.locator !== p.doc_title ? p.locator : "",
+            p.page ? `${p.page} ページ` : "", web && p.fetched ? `取得 ${p.fetched}` : ""].filter(Boolean).join("・"))}</span></button></li>`;
+    }).join("")}</ol>` : '<p class="hint">この文に結び付いた事実はありません。</p>'}
+    ${old ? '<p class="hint">前の版を表示しています。事実の印（誤り・人が確かめた）は、いまの印です。</p>' : ""}</div>`;
+  box.classList.remove("hidden");
+  bindMessageEvents(box);
+}
+
+async function rsCheckFact(fid, kind, undo) {   // 人の確かめ: kind = adopt・wrong
+  const r = rs.detail.research;
+  const out = await api(`/api/research/${r.id}/facts/${encodeURIComponent(fid)}/${kind}`, { undo: !!undo, by: rsChecker() });
+  if (out.error) { toast(out.error); return; }
+  const f = out.facts.find((x) => x.id === fid) || {};
+  rs.detail = { ...rs.detail, research: out.research, facts: out.facts, log: out.log };
+  if (rs.ver) { rs.ver = null; renderResearchHead(); }
+  renderRsViewBody();
+  rsRenderStatline();
+  if (rs.trace) {
+    const q = { key: rs.trace.key, si: rs.trace.si, cell: rs.trace.cell };
+    if (q.si == null) delete q.si;
+    if (!q.cell) delete q.cell;
+    rsOpenTrace(q, false);
+  }
+  toast(kind === "adopt" ? (undo ? "使うのを取り消しました" : `「${clip(f.claim || "", 20)}」を使います（${f.checked_by}・次に節を書き直すときから）`)
+    : undo ? "誤りの印を外しました" : "誤りの印を付けました。使った文に黄色の印が付きます");
+}
+
+async function rsFixWrong(key, btn) {       // 誤りの事実を除いて書き直す（表・年表は組み直す）
+  const r = rs.detail.research;
+  const x = rsSection(key);
+  if (x && ["table", "timeline"].includes(x.kind) && x.edited && !confirm("手直しした表です。組み直すと手直しは消えます。組み直しますか？")) return;
+  if (btn) btn.disabled = true;
+  const out = await api(`/api/research/${r.id}/sections/${encodeURIComponent(key)}/rewrite`, { wrong: true });
+  if (btn) btn.disabled = false;
+  if (!rsApply(out)) return;
+  const y = rsSection(key);
+  if (y) rsReplaceSection(y);
+  if (y && y.busy) {
+    toast("誤りの事実を除いて書き直しています（LLM 1 回）");
+    clearTimeout(rs.timer);
+    rs.timer = setTimeout(() => { if (rs.current === r.id) openResearch(r.id, true); }, 1200);
+  } else {
+    toast("誤りの事実を除いて組み直しました");
+  }
+}
+
+$("#rs-trace").addEventListener("click", (ev) => {
+  const t = rs.trace;
+  if (!t) return;
+  if (ev.target.closest("#rs-tr-close")) { rsCloseTrace(); return; }
+  const go = ev.target.closest("[data-trgo]");
+  if (go) { const x = rsTraceList()[Number(go.dataset.trgo)]; if (x) rsOpenTrace(x); return; }
+  const op = ev.target.closest("[data-tropen]");
+  if (op) {
+    const f = t.data.facts[Number(op.dataset.tropen)];
+    if (f) openSource({ ...f.place, ref: f.ref });
+    return;
+  }
+  const w = ev.target.closest("[data-fwrong]");
+  if (w) { rsCheckFact(w.dataset.fwrong, "wrong", w.dataset.undo === "1"); return; }
+  const a = ev.target.closest("[data-fadopt]");
+  if (a) rsCheckFact(a.dataset.fadopt, "adopt", a.dataset.undo === "1");
+});
+
+function rsBodyTraceClick(ev) {            // 報告書の本文から: 文・節の確かさ・表のマス・事実の操作（処理したら true）
+  const r = rs.detail && rs.detail.research;
+  if (!r) return false;
+  const fw = ev.target.closest("[data-fwrong]");
+  if (fw) { rsCheckFact(fw.dataset.fwrong, "wrong", fw.dataset.undo === "1"); return true; }
+  const fa = ev.target.closest("[data-fadopt]");
+  if (fa) { rsCheckFact(fa.dataset.fadopt, "adopt", fa.dataset.undo === "1"); return true; }
+  const fo = ev.target.closest("[data-fopen]");
+  if (fo) {
+    const f = rs.detail.facts.find((y) => y.id === fo.dataset.fopen);
+    if (f) openSource({ kind: f.origin === "web" ? "web" : "chunk", doc_id: f.doc_id, chunk_id: f.chunk_id, page: f.page, site: f.site, url: f.url });
+    return true;
+  }
+  const fix = ev.target.closest("[data-fixwrong]");
+  if (fix) { rsFixWrong(fix.dataset.fixwrong, fix); return true; }
+  const tb = ev.target.closest("[data-trust]");
+  if (tb) { rsOpenTrace({ key: tb.dataset.trust }); return true; }
+  if (ev.target.closest(".cite, a, button, input, textarea, select")) return false;
+  const sent = ev.target.closest(".rs-sent");
+  if (sent) {
+    const sec = sent.closest(".rs-sec");
+    if (sec) { rsOpenTrace({ key: sec.dataset.key, si: Number(sent.dataset.si) }); return true; }
+  }
+  const cell = ev.target.closest(".rs-ctable td[data-cell]");
+  if (cell) {
+    const sec = cell.closest(".rs-sec");
+    rsOpenTrace({ key: sec ? sec.dataset.key : "table", cell: cell.dataset.cell });
+    return true;
+  }
+  return false;
 }
 
 function rsSection(key) { return (((rs.detail || {}).research || {}).body || {}).sections?.find((x) => x.key === key); }
@@ -3485,6 +3747,7 @@ function rsReplaceSection(x) {
   const next = el.nextElementSibling;
   el.remove();
   bindMessageEvents(next);
+  rsTraceMark();
   return next;
 }
 
@@ -3499,6 +3762,7 @@ function rsRefreshReport(prev) {          // 書き直しを待つ間: 変わっ
     if (rs.editKey !== x.key) rsReplaceSection(x);
   }
   rsRenderStatline(); rsRenderToc(); renderUpdateBand();      // 範囲に増えた文書は開き直すたびに確かめる
+  rsTraceMark();
 }
 
 function rsApply(out) {                    // 節を直した結果（サーバーの最新）を画面に入れる
@@ -3720,8 +3984,15 @@ $("#rs-body").addEventListener("click", async (ev) => {
     if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
+  if (rsBodyTraceClick(ev)) return;
   rsSectionAction(ev);
 });
+$("#rs-body").addEventListener("input", (ev) => {
+  if (ev.target.id === "rs-checker") store("dv-checker", ev.target.value.trim());
+});
+$("#rs-body").addEventListener("toggle", (ev) => {
+  if (ev.target.classList && ev.target.classList.contains("rs-dropped")) rs.dropOpen = ev.target.open;
+}, true);
 
 $("#rs-head").addEventListener("click", (ev) => {
   const b = ev.target.closest("[data-open-chat]");
@@ -3736,6 +4007,11 @@ $("#rs-head").addEventListener("change", (ev) => {
 $("#rs-body").addEventListener("keydown", (ev) => {
   const r = rs.detail && rs.detail.research;
   if (!r) return;
+  if ((ev.key === "Enter" || ev.key === " ") && ev.target.classList.contains("rs-sent")) {     // 文から根拠へ
+    ev.preventDefault();
+    rsBodyTraceClick(ev);
+    return;
+  }
   const pe = rs.planEdit;
   if (pe && r.status === "plan") {
     if (ev.target.classList.contains("rs-chip-in")) {
@@ -3985,6 +4261,7 @@ $("#viewer-ask").addEventListener("click", async () => {
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
     if (speech.active) { speech.active.cancel(); return; }
+    if (rs.trace && $("#viewer").classList.contains("hidden") && !document.querySelector(".modal:not(.hidden)")) rsCloseTrace();
     $("#viewer").classList.add("hidden"); $("#doc-modal").classList.add("hidden");
     $("#scope-modal").classList.add("hidden"); hideWhy();
     if (!$("#dict-modal").classList.contains("hidden")) closeDict();
