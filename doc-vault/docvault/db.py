@@ -236,6 +236,7 @@ CREATE TABLE IF NOT EXISTS research (
   origin TEXT NOT NULL DEFAULT '{}',
   external TEXT NOT NULL DEFAULT '{}',
   job TEXT NOT NULL DEFAULT '{}',
+  version INTEGER NOT NULL DEFAULT 0,
   sources TEXT NOT NULL DEFAULT '[]',
   stats TEXT NOT NULL DEFAULT '{}',
   warnings TEXT NOT NULL DEFAULT '[]',
@@ -262,9 +263,25 @@ CREATE TABLE IF NOT EXISTS research_facts (
   why TEXT NOT NULL DEFAULT '{}',
   origin TEXT NOT NULL DEFAULT 'vault',
   data TEXT NOT NULL DEFAULT '{}',
+  version INTEGER NOT NULL DEFAULT 1,
+  excluded INTEGER NOT NULL DEFAULT 0,
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rf_research ON research_facts(research_id, aspect);
+-- 報告書の版（v0.16.0）: 版ごとに、範囲の文書（id と中身の sha256）・節・出典・統計と、前の版からの変わった点
+CREATE TABLE IF NOT EXISTS research_versions (
+  research_id TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  docs TEXT NOT NULL DEFAULT '{}',
+  body TEXT NOT NULL DEFAULT '{}',
+  sources TEXT NOT NULL DEFAULT '[]',
+  stats TEXT NOT NULL DEFAULT '{}',
+  report TEXT NOT NULL DEFAULT '',
+  changes TEXT NOT NULL DEFAULT '{}',
+  calls INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  PRIMARY KEY (research_id, n)
+);
 CREATE TABLE IF NOT EXISTS research_log (
   research_id TEXT NOT NULL,
   at REAL NOT NULL,
@@ -366,11 +383,17 @@ def _migrate(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE research ADD COLUMN external TEXT NOT NULL DEFAULT '{}'")
     if "job" not in rcols:               # v0.15.0: 調べ直し・追調査（終わった調査で一部の観点だけ調べる）
         c.execute("ALTER TABLE research ADD COLUMN job TEXT NOT NULL DEFAULT '{}'")
+    if "version" not in rcols:           # v0.16.0: 報告書の版（0 = まだ版が無い。報告書を開いたときに第 1 版にする）
+        c.execute("ALTER TABLE research ADD COLUMN version INTEGER NOT NULL DEFAULT 0")
     fcols = {r[1] for r in c.execute("PRAGMA table_info(research_facts)")}
     if "origin" not in fcols:            # vault / web
         c.execute("ALTER TABLE research_facts ADD COLUMN origin TEXT NOT NULL DEFAULT 'vault'")
     if "data" not in fcols:              # v0.15.0: 形ごとの中身（比較表: 対象・項目・値、時系列: 日付）
         c.execute("ALTER TABLE research_facts ADD COLUMN data TEXT NOT NULL DEFAULT '{}'")
+    if "version" not in fcols:           # v0.16.0: 事実を見つけた版
+        c.execute("ALTER TABLE research_facts ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+    if "excluded" not in fcols:          # v0.16.0: 元の文書が範囲から無くなり、人が節から外した事実
+        c.execute("ALTER TABLE research_facts ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0")
     c.execute("CREATE INDEX IF NOT EXISTS idx_em_reading ON entity_mentions(reading_id)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_rm_reading ON relation_mentions(reading_id)")
     if not c.execute("SELECT 1 FROM meta WHERE key='readings_v1'").fetchone():

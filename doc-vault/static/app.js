@@ -851,6 +851,7 @@ function whyHtml(s) {
 }
 
 function sourceOf(el) {
+  if (el.closest(".rs-oldver") && rs.ver && rs.ver.data) return (rs.ver.data.sources || []).find((x) => x.ref === el.dataset.ref);
   if (el.closest("#rs-body")) return rs.detail && (rs.detail.research.sources || []).find((x) => x.ref === el.dataset.ref);
   const msgEl = el.closest(".msg");
   const m = msgEl && state.messages[Number(msgEl.dataset.idx)];
@@ -1184,7 +1185,7 @@ const rs = { list: [], depths: [], forms: {}, formHints: {}, defaultDepth: "stan
   planEdit: null, planTimer: null, menu: null, openAspects: new Set(), pendingDelete: new Map(),
   web: { enabled: false, max_urls: 10, folder: "外部資料" }, extFiles: [], sentOpen: false,
   limits: { targets: [2, 5], items: [3, 8], events: [1, 8] }, eventSuggest: [], genericItems: [],
-  add: null, diffOnly: false, flashKeys: [],
+  add: null, diffOnly: false, flashKeys: [], upd: null, ver: null, chHide: new Set(store("dv-rs-chhide") || []),
   watch: new Set(store("dv-rs-watch") || []), unseen: new Set(store("dv-rs-unseen") || []) };
 
 async function loadResearch(keepView) {
@@ -1229,13 +1230,15 @@ function renderResearchList() {
     const active = RS_ACTIVE.includes(x.status);
     const job = active && x.job;            // 調べ直し・追調査（報告書はそのまま読める）
     const prog = x.status === "running" && !job ? (x.writing ? "・執筆中" : x.aspects ? ` ${x.aspects_done}/${x.aspects}` : "") : "";
-    const label = job ? (x.status === "queued" ? "調べ直し待ち" : "調べ直し中") : x.status_label;
+    const upd = job && /^報告書の更新/.test(x.job);
+    const label = job ? (x.status === "queued" ? (upd ? "更新待ち" : "調べ直し待ち") : (upd ? "更新中" : "調べ直し中")) : x.status_label;
     return `<div class="chat-item rs-item ${rs.current === x.id ? "active" : ""}" data-id="${esc(x.id)}" tabindex="0" role="button">
       <span class="rs-ficon" title="${esc((rs.forms[x.form] || {}).label || "")}" aria-hidden="true">${RS_FORM_ICON[x.form] || "📝"}</span>
       <div class="t-wrap"><span class="t" data-full="${esc(x.title || x.theme)}">${esc(x.title || x.theme)}</span>
         <span class="chat-scope"><span class="rs-fbadge f-${esc(x.form)}" title="報告書の形: ${esc((rs.forms[x.form] || {}).label || "")}">${esc(RS_FORM_BADGE[x.form] || "概要")}</span>
           <span class="rs-st st-${esc(x.status)} ${job ? "st-job" : ""}" ${job ? `title="${esc(x.job)}"` : ""}>${esc(label)}${prog}</span>
-          ${x.origin === "chat" ? '<span title="相談から始めた調査">💬</span>' : ""}<span>${esc(fmtDate(x.updated_at).slice(5))}</span></span>
+          ${x.origin === "chat" ? '<span title="相談から始めた調査">💬</span>' : ""}${x.version >= 2 ? `<span class="rs-vtag" title="報告書の版">第 ${x.version} 版</span>` : ""}
+          ${x.news && !active ? `<span class="rs-news" title="前の版の後に、範囲に増えた文書（開いて「更新する」で次の版を作れます）">新しい文書 ${x.news}</span>` : ""}<span>${esc(fmtDate(x.updated_at).slice(5))}</span></span>
         ${active ? `<span class="rs-mini" title="${Math.round((x.progress || 0) * 100)}%"><span style="width:${Math.round((x.progress || 0) * 100)}%"></span></span>` : ""}</div>
       ${rs.unseen.has(x.id) ? '<span class="rs-new-dot" title="できたばかりの報告書（まだ開いていません）">新着</span>' : ""}
       ${x.sensitivity === "public" ? "" : '<span class="badge internal" title="社外秘の資料を含む調査">秘</span>'}
@@ -1663,8 +1666,9 @@ async function openResearch(id, quiet) {
   const d = await api(`/api/research/${id}`);
   if (d.error) { if (!quiet) toast(d.error); rs.current = null; showResearchRequest(); return; }
   const prev = rs.detail && rs.detail.research.id === id ? rs.detail.research : null;
-  const same = !!prev && rs.current === id && prev.status === d.research.status;
-  if (rs.current !== id) { rs.view = "report"; rs.editKey = null; rs.planEdit = null; rs.openAspects = new Set(); rs.add = null; rs.diffOnly = false; }
+  const same = !!prev && rs.current === id && prev.status === d.research.status
+    && (prev.version || 0) === (d.research.version || 0);       // 版が上がっていたら（別の画面で更新した等）描き直す
+  if (rs.current !== id) { rs.view = "report"; rs.editKey = null; rs.planEdit = null; rs.openAspects = new Set(); rs.add = null; rs.diffOnly = false; rs.ver = null; rs.upd = null; }
   rs.current = id; rs.detail = d;
   $("#rs-request").classList.add("hidden");
   $("#rs-view").classList.remove("hidden");
@@ -1672,12 +1676,24 @@ async function openResearch(id, quiet) {
   if (!RS_ACTIVE.includes(st) && st !== "plan") rsMarkSeen(id);
   if (same && st === "plan") renderResearchHead();                // 計画のカードは手元で直している
   else if (same && rsJob(d.research) && $("#rs-view-body")) { renderResearchHead(); renderJobBand(); }   // 調べ直しの途中
+  else if (same && !RS_ACTIVE.includes(st) && rs.ver) renderResearchHead();     // 前の版・版の比べを見ている
   else if (same && !RS_ACTIVE.includes(st) && $("#rs-view-body")) rsRefreshReport(prev);
   else {
     if (prev && rsJob(prev) && !RS_ACTIVE.includes(st)) {          // 調べ直し・追調査が終わった: 入れ替わった節に印を付ける
       const job = prev.job;
+      rs.ver = null;
       if (rs.jobQuiet === id) toast(`${job.label}を取りやめました（報告書はそのままです）`);
-      else {
+      else if (job.kind === "update") {          // 報告書の更新: 書き直した節に印。中止なら前の版のまま
+        const v = d.research.version || 0;
+        if (v <= (prev.version || 0)) toast(`${job.label}を中止しました（報告書は第 ${prev.version} 版のままです）`);
+        else {
+          const ch = d.research.changes || {}, c = ch.counts || {};
+          rs.flashKeys = [...(ch.renewed || [])];
+          rs.chHide.delete(`${id}:${v}`);
+          toast(ch.nothing ? `第 ${v} 版: 新しい文書に、この調査に関係する記述はありませんでした`
+            : `第 ${v} 版ができました（新しい事実 ${c.facts || 0} 件・書き直した節 ${c.renewed || 0}${c.candidates ? `・足せる事実 ${c.candidates}` : ""}）`);
+        }
+      } else {
         rs.flashKeys = (rsForm(d.research) === "timeline" ? ["timeline"] : job.kind === "item" ? ["table"] : [...(job.aspects || [])]).concat(["summary"]);
         toast(`${job.label}が終わりました（入れ替わった節に印を付けました）`);
       }
@@ -1734,7 +1750,9 @@ function renderResearchHead() {
     <div class="row wrap gap-s"><h2 class="rs-title">${esc(r.title || r.theme)}</h2>
       <span class="rs-st st-${esc(r.status)}">${esc(r.status_label)}${r.queue_position ? `（${r.queue_position} 番目）` : ""}</span>
       ${r.sensitivity === "public" ? sensBadge("public") : '<span class="badge internal" title="社外秘の資料を含みます。書き出した Word・Markdown にも印が入ります">社外秘</span>'}
-      ${o.kind === "chat" ? `<button class="link-btn" type="button" data-open-chat="${esc(o.chat_id)}" title="元の相談を開く">💬 相談「${esc(clip(o.title || "", 20))}」から</button>` : ""}</div>
+      ${o.kind === "chat" ? `<button class="link-btn" type="button" data-open-chat="${esc(o.chat_id)}" title="元の相談を開く">💬 相談「${esc(clip(o.title || "", 20))}」から</button>` : ""}
+      ${(r.versions || []).length >= 2 && r.report ? `<span class="rs-ver"><select id="rs-ver-sel" aria-label="報告書の版（前の版は読むだけ）">${rsVerOptions(r, rs.ver && rs.ver.mode === "old" ? rs.ver.n : r.version)}</select>
+        <button class="btn small" type="button" id="rs-ver-diff" title="2 つの版を節ごとに比べる（足した文・消えた文）">版を比べる</button></span>` : ""}</div>
     <div class="rs-meta muted">テーマ: ${esc(r.theme)}${r.purpose ? ` ／ 目的: ${esc(r.purpose)}` : ""}</div>
     <div class="rs-meta muted"><span data-full="${esc(info.full || "")}">範囲: ${esc(info.label || "")}（${info.docs ?? "?"} 文書）</span>・深さ: ${esc(r.depth_label)}・LLM ${r.calls}/${r.budget} 回${prof ? `・${prof}` : ""}${r.started_at ? `・${r.finished_at ? "かかった時間" : "経過"} ${rsElapsed(r)}` : ""}</div>
     ${r.error ? `<div class="warn-text">❌ ${esc(r.error)}</div>` : ""}`;
@@ -2287,7 +2305,11 @@ function rsFactItems(list, title) {
     const d = (f.data || {}).date;
     const tag = d && d.y ? `<span class="rs-f-tag" title="資料から読んだ日付">${esc(rsDateLabel(d))}${d.inferred ? " 推定" : ""}</span> `
       : (f.data || {}).item ? `<span class="rs-f-tag" title="比べる項目">${esc(f.data.item)}</span> ` : "";
-    return `<li class="${web ? "web" : ""}">${title ? `<span class="rs-f-aspect">${esc(title[f.group || f.aspect] || "")}</span> ` : ""}${web ? '<span class="rs-f-web" title="外部の事実（Web のページ・渡した資料）">🌐 外部</span> ' : ""}${tag}${esc(f.claim)}
+    const marks = (f.new ? `<span class="rs-f-new" title="第 ${f.version} 版の更新で見つけた事実">🆕 第 ${f.version} 版</span> ` : "")
+      + (f.excluded ? '<span class="rs-f-gone" title="元の文書が範囲から無くなったため、節から外した事実">外した</span> '
+        : f.gone ? '<span class="rs-f-gone" title="元の文書が範囲から無くなりました（削除・移動）。報告書の「前回からの変わった点」で節から外せます">元の文書が無い</span> ' : "")
+      + (f.superseded ? '<span class="rs-f-sup" title="同じフォルダ・同じ名前の新しい文書が増えました。新しい版の内容も確かめてください">新しい版あり</span> ' : "");
+    return `<li class="${web ? "web" : ""} ${f.excluded ? "excluded" : ""}">${title ? `<span class="rs-f-aspect">${esc(title[f.group || f.aspect] || "")}</span> ` : ""}${web ? '<span class="rs-f-web" title="外部の事実（Web のページ・渡した資料）">🌐 外部</span> ' : ""}${marks}${tag}${esc(f.claim)}
     <div class="muted">「${esc(clip(f.quote, 120))}」— ${esc(web ? `${f.doc_title}${f.site ? `（${f.site}）` : ""}` : factPlace(f))}${ref ? ` <span class="cite${ref[0] === "W" ? " web" : ""}" data-ref="${esc(ref)}" tabindex="0">${esc(ref)}</span>` : ""}</div></li>`;
   }).join("")}</ul>`;
 }
@@ -2441,13 +2463,16 @@ function renderJobBand() {                // 調べ直し・追調査の帯（�
   const used = Math.max(0, r.calls - (job.base || 0));
   const left = (job.allot || 0) - used;
   const min = Math.round(rsMinutes(r, left));
+  const upd = job.kind === "update";
   const st = r.status === "queued" ? `順番待ち${r.queue_position ? `（${r.queue_position} 番目）` : ""}`
-    : done < as.length ? `${done}/${as.length} ${rsForm(r) === "timeline" ? "種類" : rsUnit(r)}を調べています` : "節を書き直しています";
+    : done < as.length ? `${upd ? `新しい文書 ${(job.new || []).length} 件を ` : ""}${done}/${as.length} ${rsForm(r) === "timeline" ? "種類" : rsUnit(r)}で調べています` : "節を書き直しています";
   const remain = r.status !== "running" ? "" : left <= 0 ? "・まもなく終わります" : min < 1 ? "・残り 1 分足らず" : `・残り約 ${min} 分`;
   const what = job.kind === "item" ? "表・各対象の節" : rsForm(r) === "timeline" ? "年表・出来事の変わった時期の節" : rsForm(r) === "compare" ? "表・この対象の節" : "この節";
+  const after = upd ? `終わると第 ${job.to} 版になり、新しい事実の入る節と要旨が入れ替わります（人が直した節はそのまま。第 ${job.from} 版は残ります）。中止すると第 ${job.from} 版のままです。`
+    : `終わると、${what}・要旨が入れ替わります（人が手直しした要旨はそのまま）。`;
   el.innerHTML = `<div class="rs-job-main"><div><b>↻ ${esc(job.label)}</b> <span class="muted">${esc(st + remain)}・LLM ${used}/${job.allot} 回</span></div>
       <div class="rs-bar" title="${Math.round((r.progress || 0) * 100)}%"><span style="width:${Math.round((r.progress || 0) * 100)}%"></span></div>
-      <div class="muted">いまの報告書はそのまま読めます。終わると、${what}・要旨が入れ替わります（人が手直しした要旨はそのまま）。</div></div>
+      <div class="muted">いまの報告書はそのまま読めます。${after}</div></div>
     <button class="btn small danger" type="button" id="rs-job-stop">${r.status === "queued" ? "取りやめる" : "中止"}</button>`;
 }
 
@@ -2529,9 +2554,248 @@ async function rsAddGo() {
   loadResearch(true);
 }
 
+// ---- 報告書の更新と版（v0.16.0）: 範囲に増えた文書だけを調べて次の版を作る。前回からの変わった点・
+//      人が直した節の「足せる事実」・版の切り替え（前の版は読むだけ）と、2 つの版の比べ
+function rsRefOf(sources) { return Object.fromEntries((sources || []).map((s) => [s.key || s.chunk_id, s.ref])); }
+function rsCiteHtml(ref) { return ref ? ` <span class="cite${ref[0] === "W" ? " web" : ""}" data-ref="${esc(ref)}" tabindex="0">${esc(ref)}</span>` : ""; }
+function rsWhen(t) { return t ? fmtDate(t).slice(5).replace("-", "/") : ""; }
+function rsVerAt(r, n) { return ((r.versions || []).find((v) => v.n === n) || {}).at || 0; }
+function rsFactTag(f) {
+  const d = (f.data || {}).date;
+  return d && d.y ? `<span class="rs-f-tag">${esc(rsDateLabel(d))}${d.inferred ? " 推定" : ""}</span> `
+    : (f.data || {}).item ? `<span class="rs-f-tag">${esc(f.data.item)}</span> ` : "";
+}
+
+function renderUpdateBand() {             // 範囲に文書が増えた・無くなった: 「更新する」と、確かめてから始める欄
+  const el = $("#rs-update");
+  if (!el) return;
+  const r = rs.detail.research, n = r.news || {};
+  const nNew = (n.new || []).length, nGone = (n.gone || []).length, nWait = (n.waiting || []).length;
+  const show = !RS_ACTIVE.includes(r.status) && !rs.ver && (nNew || nGone || nWait);
+  el.classList.toggle("hidden", !show);
+  if (!show) { el.innerHTML = ""; return; }
+  if (!rs.upd || rs.upd.id !== r.id) rs.upd = { id: r.id, open: false, docs: false, web: false };
+  const u = rs.upd, e = n.estimate || {};
+  const goneFacts = (n.gone || []).reduce((s, g) => s + (g.facts || 0), 0);
+  const what = [nNew ? `範囲の文書が <b>${nNew} 件</b>増えました` : "",
+    nGone ? `範囲から無くなった文書が <b>${nGone} 件</b>あります（報告書で事実 ${goneFacts} 件を使っています）` : ""].filter(Boolean).join("。");
+  const can = nNew || nGone;
+  const wait = nWait ? `取り込み中の文書が ${nWait} 件あります（取り込みが済むと更新に入ります）` : "";
+  const calls = u.web ? e.calls_web || e.calls || 0 : e.calls || 0;
+  const unit = rsForm(r) === "timeline" ? "出来事の種類" : rsUnit(r);
+  const webOn = (r.web || {}).enabled && e.web_aspects > 0;
+  const plan = nNew ? `新しい文書 ${nNew} 件を ${e.aspects || 0} つの${unit}で調べます。` : "新しい文書はありません。";
+  el.innerHTML = `<div class="rs-upd-main">
+      <div class="rs-upd-msg">🆕 ${can ? `前回（第 ${n.version} 版・${esc(rsWhen(n.since))}）の後に、${what}。` : ""}${wait ? `<span class="muted">${esc(wait)}</span>` : ""}</div>
+      <div class="rs-upd-btns">${can ? `<button class="btn primary small" type="button" id="rs-upd-open" aria-expanded="${u.open}" aria-controls="rs-upd-panel">更新する</button>` : ""}
+        <button class="btn small" type="button" id="rs-upd-docs" aria-expanded="${u.docs}" aria-controls="rs-upd-list">どの文書か</button></div></div>
+    ${u.docs ? `<ul class="rs-upd-list" id="rs-upd-list">${(n.new || []).map((d) => {
+      const rep = (n.replaced || []).find((x) => x.new === d.id);
+      return `<li><span class="rs-upd-ic" aria-hidden="true">📄</span> ${esc(d.title)} <span class="muted">${esc(d.folder || "（フォルダなし）")}・取り込み ${esc(rsWhen(d.created_at))}</span>
+        ${d.sensitivity === "public" ? "" : '<span class="badge internal">秘</span>'}${rep ? ` <span class="rs-upd-rep" title="同じフォルダ・同じ名前の文書が前の版にあります。前の版の事実に「新しい版あり」の印を付けます">差し替え（前の版の文書の新しい版）</span>` : ""}</li>`; }).join("")}
+      ${(n.gone || []).map((g) => `<li class="gone"><span class="rs-upd-ic" aria-hidden="true">🗑</span> ${esc(g.title)} <span class="muted">範囲から無くなった（削除・移動）・使っている事実 ${g.facts} 件</span></li>`).join("")}
+      ${(n.waiting || []).map((d) => `<li class="wait"><span class="rs-upd-ic" aria-hidden="true">⏳</span> ${esc(d.title)} <span class="muted">取り込み中</span></li>`).join("")}</ul>` : ""}
+    ${u.open && can ? `<div class="rs-upd-panel" id="rs-upd-panel">
+      <div><b>${esc(plan)}</b> <span id="rs-upd-est">${calls ? esc(rsCallsText(r, calls)) : "LLM は使いません"}</span></div>
+      ${webOn ? `<label class="check"><input type="checkbox" id="rs-upd-web" ${u.web ? "checked" : ""}> 🌐 Web も検索し直す（「社内＋Web」の ${e.web_aspects} ${esc(unit)}・前に読んだページの段落は読み直しません）</label>` : ""}
+      <ul class="rs-upd-notes">
+        <li>新しい文書に${esc(unit)}の言葉を含む段落が無ければ、その${esc(unit)}では LLM を使いません。</li>
+        <li>新しい事実の入る節と要旨だけを書き直します${rsForm(r) === "overview" ? "" : "（表・年表はプログラムで組み直します）"}。<b>人が直した節は書き直さず</b>、入れられる事実を節の下に出します。</li>
+        ${nGone ? "<li>範囲から無くなった文書の事実は、印を付けて残します（節から外すかは、終わってから選べます）。</li>" : ""}
+        <li>いまの報告書は<b>第 ${n.version} 版</b>として残り、版を切り替えて読めます。更新の間も報告書は読めます。</li></ul>
+      <div class="rs-add-acts"><button class="btn primary" type="button" id="rs-upd-go">第 ${(n.version || 1) + 1} 版を作る</button>
+        <button class="btn" type="button" id="rs-upd-cancel">やめる</button></div>
+      <div class="warn-text" id="rs-upd-msg2" role="status"></div></div>` : ""}`;
+}
+
+async function rsUpdateGo() {
+  const r = rs.detail.research, u = rs.upd || {};
+  const b = $("#rs-upd-go");
+  if (b) b.disabled = true;
+  const out = await api(`/api/research/${r.id}/update`, { web: !!u.web });
+  if (out.error) { const m = $("#rs-upd-msg2"); if (m) m.textContent = `❌ ${out.error}`; if (b) b.disabled = false; return; }
+  rs.upd = null;
+  rs.watch.add(r.id); rsSave();
+  toast(`第 ${(r.version || 1) + 1} 版を作っています。報告書はそのまま読めます`);
+  await openResearch(r.id, true);
+  loadResearch(true);
+}
+
+function rsChangesHtml(r) {               // 前回からの変わった点（いまの版を作った更新で変わったこと）
+  const ch = r.changes;
+  if (!ch || !ch.to || ch.to !== r.version) return "";
+  const hideKey = `${r.id}:${ch.to}`;
+  const head = `前回からの変わった点（第 ${ch.from} 版 → 第 ${ch.to} 版・${rsWhen(rsVerAt(r, ch.to))}）`;
+  if (rs.chHide.has(hideKey)) {
+    return `<div class="rs-ch rs-ch-min"><button class="link-btn" type="button" id="rs-ch-show" aria-expanded="false">▸ ${esc(head)}</button></div>`;
+  }
+  const c = ch.counts || {};
+  const refOf = rsRefOf(r.sources);
+  const secs = Object.fromEntries(((r.body || {}).sections || []).map((x) => [x.key, x]));
+  const jump = (key) => secs[key] ? `<a href="#rs-sec-${esc(key)}" class="rs-jump" data-jump="${esc(key)}">${esc(secs[key].heading)}</a>` : "";
+  const chips = [[c.docs, "新しい文書"], [c.facts, "新しい事実"], [c.renewed, "書き直した節"], [c.candidates, "足せる事実"],
+    [c.cells, "変わったマス"], [c.events, "新しい出来事"], [c.gone, "範囲から無くなった文書"]]
+    .filter(([v]) => v).map(([v, l]) => `<span class="rs-ch-chip">${esc(l)} <b>${v}</b></span>`).join("") + `<span class="rs-ch-chip muted">LLM ${ch.calls || 0} 回</span>`;
+  const secList = (ch.sections || []).filter((x) => secs[x.key]).map((x) => `<li>${jump(x.key)}
+      ${x.renewed ? '<span class="rs-badge nw">書き直した</span>' : ""}
+      ${x.new ? `<span class="muted">${x.kind === "table" ? `変わったマス ${x.new}` : x.kind === "timeline" ? `新しい出来事 ${x.new}` : `新しい事実 ${x.new}`}</span>` : ""}
+      ${(secs[x.key].candidates || []).length ? `<span class="rs-badge cand" title="手直し済みの節なので書き直していません。節の下で入れるか選べます">足せる事実 ${secs[x.key].candidates.length}</span>` : ""}
+      ${secs[x.key].outdated ? '<span class="muted">（手直し済みの要旨なので書き直していません）</span>' : ""}</li>`).join("");
+  const facts = (ch.new_facts || []).filter((f) => refOf[f.key]);
+  const factList = facts.length ? `<details class="rs-ch-more" ${facts.length <= 6 ? "open" : ""}><summary>新しい事実 ${facts.length} 件</summary><ul class="rs-ch-facts">${facts.slice(0, 60).map((f) =>
+    `<li>${f.origin === "web" ? '<span class="rs-f-web">🌐 外部</span> ' : ""}${esc(f.claim)}${rsCiteHtml(refOf[f.key])}${f.section && secs[f.section] ? ` <span class="muted">→ ${jump(f.section)}</span>` : ""}</li>`).join("")}</ul></details>` : "";
+  const val = (vs) => (vs || []).length ? vs.map((v) => `${esc(v.value)}${(v.keys || []).map((k) => rsCiteHtml(refOf[k])).join("")}`).join(" ／ ") : `<span class="muted">${RS_EMPTY}</span>`;
+  const cells = (ch.cells || []).length ? `<details class="rs-ch-more" open><summary>表で変わったマス ${ch.cells.length} か所</summary>
+    <div class="rs-ch-tw"><table class="rs-ch-cells"><thead><tr><th>項目</th><th>対象</th><th>前の版</th><th>この版</th></tr></thead><tbody>${ch.cells.map((x) =>
+      `<tr><th>${esc(x.item)}</th><td>${esc(x.target)}</td><td class="before">${val(x.before)}</td><td class="after">${x.conflict ? '<span class="conflict">食い違い</span> ' : ""}${val(x.after)}</td></tr>`).join("")}</tbody></table></div></details>` : "";
+  const events = (ch.events || []).length ? `<details class="rs-ch-more" open><summary>年表の新しい出来事 ${ch.events.length} 件</summary><ul class="rs-ch-facts">${ch.events.map((x) =>
+    `<li><b>${esc(x.date)}</b>${x.inferred ? ' <span class="rs-inf">推定</span>' : ""}: ${esc(x.text)}${(x.keys || []).map((k) => rsCiteHtml(refOf[k])).join("")}</li>`).join("")}</ul></details>` : "";
+  const gone = ch.gone_docs || [];
+  const goneFacts = gone.reduce((s, g) => s + (g.facts || 0), 0);
+  const goneSecs = [...new Set(gone.flatMap((g) => g.sections || []))];
+  const goneHtml = gone.length ? `<div class="rs-ch-gone ${ch.gone_state || "ask"}">
+      <div>⚠ 範囲から無くなった文書 ${gone.length} 件（${gone.map((g) => `「${esc(clip(g.title, 30))}」`).join("")}）の事実 ${goneFacts} 件${goneSecs.length ? `を、${goneSecs.map(esc).join("・")} で使っています` : "があります"}。</div>
+      ${ch.gone_state === "excluded" ? '<div class="muted">節から外しました（その事実だけで書いた文を除き、表・年表を組み直しました）。</div>'
+        : `<div class="rs-add-acts"><button class="btn small" type="button" data-gone="exclude" title="その事実だけで書いた文を除き、表・年表を組み直します（LLM は使いません）">節から外す</button>
+          ${ch.gone_state === "kept" ? '<span class="muted">残しています（事実の画面で「元の文書が無い」の印）。</span>' : '<button class="btn small" type="button" data-gone="keep" title="そのまま残します（事実に「元の文書が無い」の印を付けたまま）">残す</button>'}
+          <span class="muted">外した事実は事実の画面の「節から外した事実」で見られます。</span></div>`}</div>` : "";
+  const rep = (ch.replaced || []).length ? `<div class="rs-ch-rep">↺ 差し替わった文書: ${ch.replaced.map((x) => `「${esc(clip(x.title, 30))}」`).join("")}。前の版の同じ名前の文書から抜き出した事実に「新しい版あり」の印を付けました（事実の画面）。</div>` : "";
+  return `<section class="rs-ch" id="rs-changes" aria-label="前回からの変わった点">
+    <div class="rs-ch-head"><h3>${esc(head)}</h3><span class="spacer"></span>
+      <button class="btn small" type="button" data-diff="${ch.from}:${ch.to}" title="2 つの版を節ごとに比べる">第 ${ch.from} 版と比べる</button>
+      <button class="btn small" type="button" id="rs-ch-hide" aria-expanded="true">閉じる</button></div>
+    <div class="rs-ch-chips">${chips}</div>
+    ${ch.nothing ? `<p class="rs-ch-none">新しい文書 ${c.docs || 0} 件に、この調査に関係する記述はありませんでした${ch.calls ? "" : "（LLM は使っていません）"}。報告書の中身は前の版と同じです。</p>` : ""}
+    ${secList ? `<ul class="rs-ch-secs">${secList}</ul>` : ""}
+    ${factList}${cells}${events}${goneHtml}${rep}
+    ${ch.web ? `<div class="muted">Web も検索し直しました（外部の新しい事実 ${c.web || 0} 件）。</div>` : ""}</section>`;
+}
+
+function rsCandsHtml(x) {                 // 人が直した節の「足せる事実」: 入れる・捨てる・事実を入れて書き直す（表は組み直す）
+  const r = rs.detail.research;
+  const refOf = rsRefOf(r.sources);
+  const byId = Object.fromEntries(rs.detail.facts.map((f) => [f.id, f]));
+  const list = (x.candidates || []).map((id) => byId[id]).filter(Boolean);
+  if (!list.length) return "";
+  const table = ["table", "timeline"].includes(x.kind);
+  const what = x.kind === "table" ? "表" : x.kind === "timeline" ? "年表" : "節";
+  return `<div class="rs-cands" role="group" aria-label="足せる事実">
+    <div class="rs-cands-head"><b>🆕 足せる事実 ${list.length} 件</b> <span class="muted">この${what}は手直し済みのため、更新で${table ? "組み直して" : "書き直して"}いません。入れるかを選んでください。</span></div>
+    <ul>${list.map((f) => `<li><span class="rs-cand-text">${f.origin === "web" ? '<span class="rs-f-web">🌐 外部</span> ' : ""}${rsFactTag(f)}${esc(f.claim)}${rsCiteHtml(refOf[rsFactKey(f)])}</span>
+      <span class="rs-cand-acts">${table ? "" : `<button class="btn small" type="button" data-cand="add" data-fact="${esc(f.id)}" title="節の末尾に箇条書きで足します（出典つき）">入れる</button>`}
+        <button class="btn small" type="button" data-cand="drop" data-fact="${esc(f.id)}" title="この事実は節に入れません">捨てる</button></span></li>`).join("")}</ul>
+    <div class="rs-cands-acts">${table ? `<button class="btn small" type="button" data-cand="rebuild" title="事実から${what}をプログラムで組み直します（手直しは消えます）">${what}を組み直す</button>
+        <span class="muted">組み直すと、この${what}の手直しは消えます（LLM は使いません）。</span>`
+      : `<button class="btn small" type="button" data-cand="rewrite" title="足せる事実を入れて、LLM に節を書き直させます（LLM 1 回）">事実を入れて書き直す</button>
+        <span class="muted">入れる: 末尾に箇条書きで足します。書き直す: ${r.sensitivity === "public" ? "" : "ローカル LLM で"}LLM 1 回（調査の回数には数えません・元の文に戻せます）。</span>`}</div></div>`;
+}
+
+async function rsCandAction(t) {
+  const r = rs.detail.research;
+  const key = t.closest(".rs-sec").dataset.key;
+  const act = t.dataset.cand;
+  if (act === "rebuild" && !confirm("事実から組み直しますか？ この表の手直しは消えます。")) return;
+  t.disabled = true;
+  const out = await api(`/api/research/${r.id}/sections/${encodeURIComponent(key)}/candidates`, { action: act, fact: t.dataset.fact || "" });
+  t.disabled = false;
+  if (out.error) { toast(out.error); return; }
+  if (act === "rebuild") { await openResearch(r.id, true); toast("組み直しました"); return; }
+  if (!rsApply(out)) return;
+  rsReplaceSection(rsSection(key));
+  if (act === "rewrite") {
+    toast("足せる事実を入れて書き直しています…");
+    clearTimeout(rs.timer);
+    rs.timer = setTimeout(() => { if (rs.current === r.id) openResearch(r.id, true); }, 1200);
+  } else toast(act === "add" ? "節の末尾に足しました（戻すで元の文に戻せます）" : "捨てました");
+}
+
+async function rsGoneAction(action) {
+  const r = rs.detail.research;
+  if (action === "exclude" && !confirm("範囲から無くなった文書の事実を、節から外しますか？\nその事実だけで書いた文を除き、表・年表を組み直します（LLM は使いません）。")) return;
+  const out = await api(`/api/research/${r.id}/gone`, { action });
+  if (out.error) { toast(out.error); return; }
+  toast(action === "exclude" ? "節から外しました" : "残しました");
+  await openResearch(r.id, true);
+}
+
+async function rsOpenVersion(n) {         // 版を切り替える（前の版は読むだけ）
+  const r = rs.detail.research;
+  rs.editKey = null; rs.add = null;
+  if (!n || n === r.version) { rs.ver = null; renderResearchHead(); renderResearchReport(); return; }
+  const out = await api(`/api/research/${r.id}/versions/${n}`);
+  if (out.error) { toast(out.error); return; }
+  rs.ver = { mode: "old", n, data: out.version };
+  rs.view = "report";
+  renderResearchHead(); renderResearchReport();
+}
+
+async function rsOpenDiff(a, b) {
+  const r = rs.detail.research;
+  const vs = (r.versions || []).map((v) => v.n);
+  if (vs.length < 2) return;
+  b = b || r.version; a = a || vs.filter((n) => n < b).pop() || vs[0];
+  const out = await api(`/api/research/${r.id}/diff?a=${a}&b=${b}`);
+  if (out.error) { toast(out.error); return; }
+  rs.ver = { mode: "diff", a, b, data: out, changed: rs.ver && rs.ver.mode === "diff" ? rs.ver.changed : true };
+  rs.editKey = null; rs.add = null;
+  renderResearchHead(); renderResearchReport();
+}
+
+function rsVerOptions(r, sel) {             // 版の選択肢（新しい版から）
+  return (r.versions || []).slice().reverse().map((v) =>
+    `<option value="${v.n}" ${v.n === sel ? "selected" : ""}>第 ${v.n} 版${v.n === r.version ? "（いま）" : ""}・${esc(rsWhen(v.at))}</option>`).join("");
+}
+
+function renderVersionView() {            // 前の版（読むだけ）と、版の比べ
+  const r = rs.detail.research, v = rs.ver, id = esc(r.id);
+  if (v.mode === "old") {
+    const d = v.data, secs = (d.body || {}).sections || [];
+    const q = `&version=${d.n}`;
+    $("#rs-body").innerHTML = `<div class="rs-band rs-old-band">
+        <span>📜 <b>第 ${d.n} 版</b>（${esc(rsWhen(d.at))}）を表示しています。いまの版は第 ${r.version} 版です。前の版は読むだけで、直せません。</span>
+        <span class="spacer"></span>
+        <a class="btn small" href="/api/research/${id}/export?format=docx${q}" download>Word</a>
+        ${rsForm(r) === "compare" ? `<a class="btn small" href="/api/research/${id}/export?format=xlsx${q}" download>Excel</a>` : ""}
+        <a class="btn small" href="/api/research/${id}/export?format=md${q}" download>Markdown</a>
+        <button class="btn small" type="button" data-diff="${d.n}:${r.version}">いまの版と比べる</button>
+        <button class="btn primary small" type="button" id="rs-ver-back">いまの版に戻る</button></div>
+      <div class="rs-doc rs-oldver"><div class="rs-secs">${secs.map((x) => `<section class="rs-sec" id="rs-sec-${esc(x.key)}" data-key="${esc(x.key)}">
+          <div class="rs-sec-head"><h3>${esc(x.heading)}</h3>${x.rewritten ? '<span class="rs-badge re">書き直し済み</span>' : x.edited ? '<span class="rs-badge ed">手直し済み</span>' : ""}</div>
+          ${x.kind === "table" ? rsTableHtml(x.text, false) : `<div class="answer rs-sec-body">${rsRender(x.text)}</div>`}</section>`).join("")}
+        <section class="rs-sec rs-src-sec"><div class="rs-sec-head"><h3>出典</h3></div>${rsSourceList({ sources: d.sources })}</section></div></div>`;
+    bindMessageEvents($("#rs-body"));
+    return;
+  }
+  const d = v.data;
+  const shown = (d.sections || []).filter((x) => !v.changed || x.added || x.removed);
+  $("#rs-body").innerHTML = `<div class="rs-band rs-old-band rs-diff-band">
+      <b>版を比べる</b> <select id="rs-diff-a" aria-label="前の版">${rsVerOptions(r, d.a)}</select> <span aria-hidden="true">→</span> <select id="rs-diff-b" aria-label="後の版">${rsVerOptions(r, d.b)}</select>
+      <label class="check"><input type="checkbox" id="rs-diff-changed" ${v.changed ? "checked" : ""}> 違いのある節だけ（${d.changed}/${(d.sections || []).length} 節）</label>
+      <span class="spacer"></span><button class="btn primary small" type="button" id="rs-ver-back">いまの版に戻る</button></div>
+    <p class="hint">文の単位で比べます。<span class="rs-d add">＋ 足した文</span> <span class="rs-d del">－ 消えた文</span>　出典の番号は第 ${d.b} 版のものです（第 ${d.b} 版に無い出典は「第 ${d.a} 版 S3」のように示します）。番号の振り直しは違いに数えません。</p>
+    ${shown.length ? shown.map((x) => `<section class="rs-dsec"><h3>${esc(x.heading)} <span class="muted">${x.only === "a" ? `（第 ${d.b} 版には無い節）` : x.only === "b" ? `（第 ${d.a} 版には無い節）` : ""}${x.added || x.removed ? `＋${x.added} －${x.removed}` : "違いなし"}</span></h3>
+      <ul class="rs-dops">${rsDiffOps(x.ops)}</ul></section>`).join("") : `<p class="hint">第 ${d.a} 版と第 ${d.b} 版の本文に違いはありません。</p>`}`;
+}
+
+function rsDiffOps(ops) {                 // 同じ文が長く続くところは畳む
+  const out = [];
+  for (let i = 0; i < ops.length;) {
+    if (ops[i].op !== "same") { const o = ops[i++]; out.push(`<li class="rs-d ${o.op}"><span class="rs-d-mark" aria-label="${o.op === "add" ? "足した文" : "消えた文"}">${o.op === "add" ? "＋" : "－"}</span>${esc(o.text)}</li>`); continue; }
+    let j = i;
+    while (j < ops.length && ops[j].op === "same") j++;
+    const run = ops.slice(i, j);
+    const keep = run.length > 4 ? [run[0], null, run[run.length - 1]] : run;
+    keep.forEach((o) => out.push(o ? `<li class="rs-d same">${esc(o.text)}</li>` : `<li class="rs-d skip muted">… 同じ文 ${run.length - 2} 件 …</li>`));
+    i = j;
+  }
+  return out.join("");
+}
+
 function renderResearchReport() {
   const r = rs.detail.research;
   const id = esc(r.id);
+  if (rs.ver && r.report && !RS_ACTIVE.includes(r.status)) { renderVersionView(); return; }
+  rs.ver = null;
   const nFacts = rs.detail.facts.filter((f) => f.verified && !f.dup).length;
   const nSrc = (r.sources || []).length;
   const form = rsForm(r);
@@ -2557,6 +2821,7 @@ function renderResearchReport() {
       <span class="seg-btns" role="tablist" aria-label="表示">${views
         .map(([k, l]) => `<button type="button" role="tab" aria-selected="${rs.view === k}" class="seg ${rs.view === k ? "on" : ""}" data-view="${k}">${esc(l)}</button>`).join("")}</span>
     </div>
+    <div class="rs-update hidden" id="rs-update" role="region" aria-label="報告書の更新"></div>
     <div class="rs-job hidden" id="rs-job" role="status"></div>
     <div class="rs-addpanel hidden" id="rs-addpanel"></div>
     <div class="rs-statline muted" id="rs-statline"></div>
@@ -2565,7 +2830,7 @@ function renderResearchReport() {
     ${r.status === "failed" ? `<p class="warn-text">調査は途中で失敗しました。集めた事実で作った報告書です。${esc(r.error || "")}</p>` : ""}
     ${r.sensitivity === "public" ? "" : '<div class="rs-secret">【社外秘】この報告書は社外秘の資料を含みます。社外へ出さないでください（書き出した Word・Markdown にも印が入ります）。</div>'}
     <div id="rs-view-body"></div>`;
-  renderJobBand(); renderAddPanel();
+  renderJobBand(); renderAddPanel(); renderUpdateBand();
   rsRenderStatline();
   renderRsViewBody();
 }
@@ -2636,15 +2901,18 @@ function renderRsViewBody() {
       <p class="hint">日付は資料の文からプログラムで読みました。「資料では」は資料での日付の書き方です。番号を押すと元の文書を開きます。</p>`;
   } else if (rs.view === "facts") {
     const aspects = r.plan.aspects || [];
-    const kept = rs.detail.facts.filter((f) => f.verified && !f.dup);
+    const kept = rs.detail.facts.filter((f) => f.verified && !f.dup && !f.excluded);
     const dups = rs.detail.facts.filter((f) => f.dup);
     const dropped = rs.detail.facts.filter((f) => !f.verified);
+    const excluded = rs.detail.facts.filter((f) => f.verified && f.excluded);
     const title = Object.fromEntries(aspects.map((a) => [a.id, a.title]));
     box.innerHTML = `<p class="hint">${esc(unit)}ごとに、資料から抜き出した事実です（引用が資料の本文にそのままあることを確かめた分）。番号を押すと元の文書を開きます。</p>
       ${aspects.map((a) => { const fs = kept.filter((f) => (f.group || f.aspect) === a.id); return `<details class="rs-more" ${fs.length ? "open" : ""}><summary>${esc(a.title)}（${fs.length} 件）${busy ? ""
         : ` <button class="btn small rs-sum-btn" type="button" data-rerun="${esc(a.id)}" title="この${esc(unit)}の事実を集め直す">調べ直す</button>`}</summary>${fs.length ? rsFactItems(fs) : `<p class="hint">ありません${rsForm(r) === "overview" ? "（重なった事実はほかの観点の節で使いました）" : ""}。</p>`}</details>`; }).join("")}
       ${dups.length ? `<details class="rs-more"><summary>観点の間で重なった事実 ${dups.length} 件</summary>
         <p class="hint">同じ事実（同じ段落の同じ引用、または同じ主張）が複数の観点で見つかったものです。報告書では、いちばん関係の深い観点の節でだけ使いました。</p>${rsFactItems(dups, title)}</details>` : ""}
+      ${excluded.length ? `<details class="rs-more"><summary>節から外した事実 ${excluded.length} 件</summary>
+        <p class="hint">元の文書が範囲から無くなったため、報告書の節から外した事実です。</p>${rsFactItems(excluded, title)}</details>` : ""}
       ${dropped.length ? `<details class="rs-more"><summary>引用を本文で確かめられず捨てた事実 ${dropped.length} 件</summary>
         <p class="hint">LLM が示した引用が、資料の本文にそのまま見つからなかった事実です。報告書には使っていません。</p>${rsFactItems(dropped, title)}</details>` : ""}`;
   } else if (rs.view === "sources") {
@@ -2661,7 +2929,7 @@ function renderRsViewBody() {
     box.innerHTML = `<p class="hint">古い形式の報告書のため、節ごとの手直しはできません。</p><div class="answer rs-report">${rsRender(body)}</div>`;
   } else {
     const wide = window.matchMedia("(min-width: 1100px)").matches;
-    box.innerHTML = `<div class="rs-doc">
+    box.innerHTML = `${rsChangesHtml(r)}<div class="rs-doc">
       <details class="rs-toc" ${wide ? "open" : ""}><summary>目次</summary><nav aria-label="報告書の目次" id="rs-toc"></nav></details>
       <div class="rs-secs">${secs.map(rsSectionHtml).join("")}
         <section class="rs-sec rs-src-sec" id="rs-sec-sources" data-key="sources"><div class="rs-sec-head"><h3>出典</h3></div>
@@ -2729,8 +2997,10 @@ function rsSectionHtml(x) {
   const r = rs.detail.research;
   const key = esc(x.key);
   const editing = rs.editKey === x.key;
-  const badge = x.rewritten ? `<span class="rs-badge re" title="指示「${esc(x.instruction || "")}」で LLM が書き直した節">書き直し済み</span>`
-    : x.edited ? '<span class="rs-badge ed" title="人が手直しした節（〔出典なし〕の印は付けていません）">手直し済み</span>' : "";
+  const renewed = r.changes && r.changes.to === r.version && (r.changes.renewed || []).includes(x.key);
+  const badge = (x.rewritten ? `<span class="rs-badge re" title="指示「${esc(x.instruction || "")}」で LLM が書き直した節">書き直し済み</span>`
+    : x.edited ? '<span class="rs-badge ed" title="人が手直しした節（〔出典なし〕の印は付けていません）">手直し済み</span>' : "")
+    + (renewed && !x.edited && !x.rewritten ? `<span class="rs-badge nw" title="第 ${r.version} 版で、新しい事実を入れて書き直した節">🆕 第 ${r.version} 版で更新</span>` : "");
   const canRewrite = x.kind === "summary" || x.kind === "period" || (x.kind === "aspect" && x.facts > 0);
   const locked = RS_ACTIVE.includes(r.status);              // 調べ直し・追調査の途中
   const canRerun = !locked && x.kind === "aspect" && x.aspect && (r.plan.aspects || []).some((a) => a.id === x.aspect);
@@ -2759,6 +3029,8 @@ function rsSectionHtml(x) {
           <span class="muted">${r.sensitivity === "public" ? "" : "社外秘を含むためローカル LLM で"}書き直します（LLM 1 回・調査の回数には数えません）。元の文に戻せます。</span></div></div>`;
     }
   }
+  if (!editing && !x.busy && !locked && (x.candidates || []).length) body += rsCandsHtml(x);
+  if (!editing && !locked && x.outdated && (x.edited || x.rewritten)) body += '<div class="rs-outdated">ⓘ 更新で節が変わりましたが、この要旨は手直し済みのため書き直していません。「書き直す」でいまの節から書き直せます。</div>';
   if (x.busy) body += '<div class="rs-busy" role="status">✍ 書き直しています…（終わると入れ替わります）</div>';
   if (x.error) body += `<div class="warn-text">⚠ ${esc(x.error)}</div>`;
   return `<section class="rs-sec ${x.busy ? "busy" : ""} ${editing ? "editing" : ""}" id="rs-sec-${key}" data-key="${key}">
@@ -2787,7 +3059,7 @@ function rsRefreshReport(prev) {          // 書き直しを待つ間: 変わっ
     if (p && p.busy && !x.busy) toast(x.error ? `「${clip(x.heading, 20)}」は書き直せませんでした` : `「${clip(x.heading, 20)}」を書き直しました`);
     if (rs.editKey !== x.key) rsReplaceSection(x);
   }
-  rsRenderStatline(); rsRenderToc();
+  rsRenderStatline(); rsRenderToc(); renderUpdateBand();      // 範囲に増えた文書は開き直すたびに確かめる
 }
 
 function rsApply(out) {                    // 節を直した結果（サーバーの最新）を画面に入れる
@@ -2947,6 +3219,33 @@ $("#rs-body").addEventListener("click", async (ev) => {
   }
   if (ev.target.closest("#rs-fmt")) { rsFmtMenu(); return; }
   if (ev.target.closest("#rs-to-chat")) { researchToChat(); return; }
+  // 報告書の更新と版
+  if (ev.target.closest("#rs-upd-open")) { rs.upd.open = !rs.upd.open; renderUpdateBand(); ($("#rs-upd-go") || $("#rs-upd-open")).focus(); return; }
+  if (ev.target.closest("#rs-upd-docs")) { rs.upd.docs = !rs.upd.docs; renderUpdateBand(); $("#rs-upd-docs").focus(); return; }
+  if (ev.target.closest("#rs-upd-go")) { rsUpdateGo(); return; }
+  if (ev.target.closest("#rs-upd-cancel")) { rs.upd.open = false; renderUpdateBand(); $("#rs-upd-open")?.focus(); return; }
+  if (ev.target.closest("#rs-ch-hide, #rs-ch-show")) {
+    const k = `${r.id}:${(r.changes || {}).to}`;
+    if (rs.chHide.has(k)) rs.chHide.delete(k); else rs.chHide.add(k);
+    store("dv-rs-chhide", [...rs.chHide].slice(-200));
+    renderRsViewBody();
+    $("#rs-ch-hide, #rs-ch-show")?.focus();
+    return;
+  }
+  const jump = ev.target.closest("[data-jump]");
+  if (jump) {
+    ev.preventDefault();
+    const sec = document.getElementById(`rs-sec-${jump.dataset.jump}`);
+    if (sec) { sec.scrollIntoView({ behavior: "smooth", block: "start" }); sec.classList.remove("flash"); void sec.offsetWidth; sec.classList.add("flash"); }
+    return;
+  }
+  const gone = ev.target.closest("[data-gone]");
+  if (gone) { rsGoneAction(gone.dataset.gone); return; }
+  const cand = ev.target.closest("[data-cand]");
+  if (cand) { rsCandAction(cand); return; }
+  const dv = ev.target.closest("[data-diff]");
+  if (dv) { const [a, b] = dv.dataset.diff.split(":").map(Number); rsOpenDiff(a, b); return; }
+  if (ev.target.closest("#rs-ver-back")) { rsOpenVersion(0); return; }
   const rerun = ev.target.closest("[data-rerun]");
   if (rerun) { ev.preventDefault(); rsRerun(rerun.dataset.rerun); return; }
   if (ev.target.closest("#rs-add-open")) { rsAddOpen(); return; }
@@ -2964,8 +3263,11 @@ $("#rs-body").addEventListener("click", async (ev) => {
   }
   if (ev.target.closest("#rs-job-stop")) {
     const queued = r.status === "queued";
-    if (!confirm(queued ? "調べ直しを取りやめますか？ 足した観点・項目は外し、報告書はそのままにします。"
-      : "調べ直しを中止しますか？ ここまでに集めた事実で、節を書き直します。")) return;
+    const upd = (r.job || {}).kind === "update";
+    if (!confirm(upd ? (queued ? "報告書の更新を取りやめますか？ 報告書はそのままです。"
+      : `報告書の更新を中止しますか？ 報告書は第 ${r.job.from} 版のままにします（ここまでに見つけた事実は消します）。`)
+      : queued ? "調べ直しを取りやめますか？ 足した観点・項目は外し、報告書はそのままにします。"
+        : "調べ直しを中止しますか？ ここまでに集めた事実で、節を書き直します。")) return;
     if (queued) rs.jobQuiet = r.id;
     const out = await api(`/api/research/${r.id}/stop`, {});
     if (out.error) { toast(out.error); rs.jobQuiet = null; }
@@ -2985,6 +3287,10 @@ $("#rs-body").addEventListener("click", async (ev) => {
 $("#rs-head").addEventListener("click", (ev) => {
   const b = ev.target.closest("[data-open-chat]");
   if (b) { showTab("chat"); openChat(b.dataset.openChat); }
+  if (ev.target.closest("#rs-ver-diff")) rsOpenDiff();
+});
+$("#rs-head").addEventListener("change", (ev) => {
+  if (ev.target.id === "rs-ver-sel") rsOpenVersion(Number(ev.target.value));
 });
 
 $("#rs-body").addEventListener("keydown", (ev) => {
@@ -3053,6 +3359,17 @@ $("#rs-body").addEventListener("keydown", (ev) => {
 });
 $("#rs-body").addEventListener("change", (ev) => {
   if (ev.target.id === "rs-diff-only") { rs.diffOnly = ev.target.checked; renderRsViewBody(); $("#rs-diff-only")?.focus(); }
+  else if (ev.target.id === "rs-upd-web" && rs.upd) {
+    rs.upd.web = ev.target.checked;
+    const e = (rs.detail.research.news || {}).estimate || {};
+    const calls = rs.upd.web ? e.calls_web || e.calls || 0 : e.calls || 0;
+    const el = $("#rs-upd-est");
+    if (el) el.textContent = calls ? rsCallsText(rs.detail.research, calls) : "LLM は使いません";
+  } else if (ev.target.id === "rs-diff-a" || ev.target.id === "rs-diff-b") {
+    rsOpenDiff(Number($("#rs-diff-a").value), Number($("#rs-diff-b").value));
+  } else if (ev.target.id === "rs-diff-changed" && rs.ver) {
+    rs.ver.changed = ev.target.checked; renderVersionView(); $("#rs-diff-changed")?.focus();
+  }
   else if (ev.target.id === "rs-add-web" && rs.add) {
     rs.add.web = ev.target.checked;
     const el = $("#rs-add-est");

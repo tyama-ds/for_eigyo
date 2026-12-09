@@ -591,23 +591,46 @@ class Handler(BaseHTTPRequestHandler):
             d = research.detail(parts[2])
             self._json(d if d else {"error": "調査が見つかりません"}, 200 if d else 404)
         elif len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "export":
-            self._research_export(parts[2], (qs.get("format") or ["md"])[0])
+            self._research_export(parts[2], (qs.get("format") or ["md"])[0], (qs.get("version") or [""])[0])
+        elif len(parts) in (4, 5) and parts[:2] == ["api", "research"] and parts[3] in ("changes", "versions", "diff"):
+            self._research_versions(parts, qs)
         else:
             self.send_error(404)
 
-    def _research_export(self, rid: str, fmt: str) -> None:
+    def _research_versions(self, parts: list[str], qs: dict) -> None:
+        """報告書の版: 前回からの変わった点と範囲の変化（/changes）・版の一覧（/versions）・
+        ある版の報告書（/versions/{n}）・2 つの版の違い（/diff?a=1&b=2）。"""
+        rid, action = parts[2], parts[3]
+        try:
+            if action == "changes" and len(parts) == 4:
+                self._json(research.changes_of(rid))
+            elif action == "versions" and len(parts) == 4:
+                self._json({"versions": research.versions_brief(rid)})
+            elif action == "versions" and len(parts) == 5:
+                self._json({"version": research.version_detail(rid, int(parts[4]))})
+            elif action == "diff" and len(parts) == 4:
+                self._json(research.diff_versions(rid, int((qs.get("a") or ["0"])[0]), int((qs.get("b") or ["0"])[0])))
+            else:
+                self.send_error(404)
+        except LookupError as e:
+            self._json({"error": str(e)}, 404)
+        except ValueError as e:
+            self._json({"error": f"版の番号が正しくありません: {e}"}, 400)
+
+    def _research_export(self, rid: str, fmt: str, version: str = "") -> None:
         if fmt not in ("md", "docx", "xlsx"):
             self._json({"error": "書き出せる形式は docx（Word）・xlsx（Excel。比較表だけ）・md（Markdown）です"}, 400)
             return
         try:
+            ver = int(version) if version.strip() else None
             if fmt == "docx":
-                name, body = research.export_docx(rid)
+                name, body = research.export_docx(rid, ver)
                 ctype = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             elif fmt == "xlsx":
-                name, body = research.export_xlsx(rid)
+                name, body = research.export_xlsx(rid, ver)
                 ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             else:
-                name, text = research.export_markdown(rid)
+                name, text = research.export_markdown(rid, ver)
                 body, ctype = text.encode("utf-8"), "text/markdown; charset=utf-8"
         except LookupError as e:
             self._json({"error": str(e)}, 404)
@@ -626,7 +649,8 @@ class Handler(BaseHTTPRequestHandler):
     def _research_post(self, parts: list[str], body: dict) -> None:
         """調査の操作: 依頼（計画を作る）・計画を直す（観点を飛ばす）・始める・止める・削除・名前を変える・
         報告書について相談する・節を直す（PUT /sections/{key}）・戻す（/revert）・書き直す（/rewrite）・
-        観点を足して追調査（/aspects）・観点 1 つを調べ直す（/aspects/{id}/rerun）。"""
+        観点を足して追調査（/aspects）・観点 1 つを調べ直す（/aspects/{id}/rerun）・報告書の更新（/update）・
+        範囲から無くなった文書の事実（/gone）・足せる事実（/sections/{key}/candidates）。"""
         try:
             if len(parts) == 2:
                 self._json({"research": research.create(body)})
@@ -634,7 +658,10 @@ class Handler(BaseHTTPRequestHandler):
             rid, action = parts[2], parts[3]
             if action == "sections" and len(parts) in (5, 6):
                 key = parts[4]
-                if len(parts) == 6 and parts[5] == "rewrite":
+                if len(parts) == 6 and parts[5] == "candidates":     # 人が直した節の「足せる事実」
+                    research.candidate_action(rid, key, str(body.get("action") or ""), str(body.get("fact") or ""),
+                                              str(body.get("instruction") or ""))
+                elif len(parts) == 6 and parts[5] == "rewrite":
                     research.rewrite_section(rid, key, str(body.get("instruction") or ""))
                 elif len(parts) == 6 and parts[5] == "revert":
                     research.revert_section(rid, key)
@@ -670,6 +697,12 @@ class Handler(BaseHTTPRequestHandler):
                 r = research.start(rid)
             elif action == "stop":
                 r = research.stop(rid)
+            elif action == "update":         # 報告書の更新: 範囲に増えた文書だけを調べて次の版を作る
+                research.start_update(rid, body)
+                r = research.detail(rid)["research"]
+            elif action == "gone":           # 範囲から無くなった文書の事実を節から外す・残す
+                research.gone_action(rid, str(body.get("action") or ""))
+                r = research.detail(rid)["research"]
             elif action == "delete":
                 research.delete(rid)
                 self._json({"ok": True})
