@@ -488,11 +488,14 @@ async function setScope(scope, { asNew = false } = {}) {
 }
 
 // 相談先の選択ダイアログ
-const scopeDraft = { folders: new Set(), docs: new Set(), target: "chat" };
-function openScopeModal(target) {
-  scopeDraft.target = target === "research" ? "research" : "chat";       // 調査の依頼でも同じダイアログで範囲を選ぶ
-  const forResearch = scopeDraft.target === "research";
-  const scope = forResearch ? rs.scope : currentScope();
+const scopeDraft = { folders: new Set(), docs: new Set(), target: "chat", onApply: null };
+function openScopeModal(target, initial) {
+  // 調査の依頼・ひな形で始めるときも同じダイアログで範囲を選ぶ（ひな形は onApply に渡す）
+  scopeDraft.target = ["research", "template"].includes(target) ? target : "chat";
+  if (target !== "template") scopeDraft.onApply = null;
+  const forResearch = scopeDraft.target !== "chat";
+  const scope = target === "template" ? initial || {} : forResearch ? rs.scope : currentScope();
+  $("#scope-modal").classList.toggle("over", target === "template");
   scopeDraft.folders = new Set(scopeFolders(scope));
   scopeDraft.docs = new Set(scope.doc_ids || []);
   $("#sp-doc-q").value = "";
@@ -548,6 +551,7 @@ $("#sp-close").addEventListener("click", () => $("#scope-modal").classList.add("
 $("#sp-all").addEventListener("click", () => { scopeDraft.folders.clear(); scopeDraft.docs.clear(); renderScopeModal(); });
 $("#sp-apply").addEventListener("click", async () => {
   $("#scope-modal").classList.add("hidden");
+  if (scopeDraft.target === "template") { if (scopeDraft.onApply) scopeDraft.onApply(draftScope()); return; }
   if (scopeDraft.target === "research") { rs.scope = draftScope(); renderResearchRequest(); return; }
   await setScope(draftScope());
 });
@@ -1186,7 +1190,8 @@ const rs = { list: [], depths: [], forms: {}, formHints: {}, defaultDepth: "stan
   web: { enabled: false, max_urls: 10, folder: "外部資料" }, extFiles: [], sentOpen: false,
   limits: { targets: [2, 5], items: [3, 8], events: [1, 8] }, eventSuggest: [], genericItems: [],
   add: null, diffOnly: false, flashKeys: [], upd: null, ver: null, chHide: new Set(store("dv-rs-chhide") || []),
-  watch: new Set(store("dv-rs-watch") || []), unseen: new Set(store("dv-rs-unseen") || []) };
+  watch: new Set(store("dv-rs-watch") || []), unseen: new Set(store("dv-rs-unseen") || []),
+  autoSeen: store("dv-rs-auto") || {}, templates: [], auto: { daily_limit: 60, used_today: 0 } };
 
 async function loadResearch(keepView) {
   const r = await api("/api/research");
@@ -1200,6 +1205,8 @@ async function loadResearch(keepView) {
   rs.limits = r.form_limits || rs.limits;
   rs.eventSuggest = r.event_suggest || [];
   rs.genericItems = r.generic_items || [];
+  rs.templates = r.templates || [];
+  rs.auto = r.auto || rs.auto;
   if (!rs.depth) rs.depth = rs.defaultDepth;
   renderResearchList();
   if (!keepView) {
@@ -1232,15 +1239,18 @@ function renderResearchList() {
     const prog = x.status === "running" && !job ? (x.writing ? "・執筆中" : x.aspects ? ` ${x.aspects_done}/${x.aspects}` : "") : "";
     const upd = job && /^報告書の更新/.test(x.job);
     const label = job ? (x.status === "queued" ? (upd ? "更新待ち" : "調べ直し待ち") : (upd ? "更新中" : "調べ直し中")) : x.status_label;
+    const autoNew = rs.unseen.has(x.id) && x.schedule && (x.schedule.last || {}).status === "updated";   // 自動の更新でできた版（未読）
     return `<div class="chat-item rs-item ${rs.current === x.id ? "active" : ""}" data-id="${esc(x.id)}" tabindex="0" role="button">
       <span class="rs-ficon" title="${esc((rs.forms[x.form] || {}).label || "")}" aria-hidden="true">${RS_FORM_ICON[x.form] || "📝"}</span>
       <div class="t-wrap"><span class="t" data-full="${esc(x.title || x.theme)}">${esc(x.title || x.theme)}</span>
         <span class="chat-scope"><span class="rs-fbadge f-${esc(x.form)}" title="報告書の形: ${esc((rs.forms[x.form] || {}).label || "")}">${esc(RS_FORM_BADGE[x.form] || "概要")}</span>
           <span class="rs-st st-${esc(x.status)} ${job ? "st-job" : ""}" ${job ? `title="${esc(x.job)}"` : ""}>${esc(label)}${prog}</span>
           ${x.origin === "chat" ? '<span title="相談から始めた調査">💬</span>' : ""}${x.version >= 2 ? `<span class="rs-vtag" title="報告書の版">第 ${x.version} 版</span>` : ""}
-          ${x.news && !active ? `<span class="rs-news" title="前の版の後に、範囲に増えた文書（開いて「更新する」で次の版を作れます）">新しい文書 ${x.news}</span>` : ""}<span>${esc(fmtDate(x.updated_at).slice(5))}</span></span>
-        ${active ? `<span class="rs-mini" title="${Math.round((x.progress || 0) * 100)}%"><span style="width:${Math.round((x.progress || 0) * 100)}%"></span></span>` : ""}</div>
-      ${rs.unseen.has(x.id) ? '<span class="rs-new-dot" title="できたばかりの報告書（まだ開いていません）">新着</span>' : ""}
+          ${x.news && !active ? `<span class="rs-news" title="前の版の後に、範囲に増えた文書（開いて「更新する」で次の版を作れます）">新しい文書 ${x.news}</span>` : ""}${rsSchedChip(x)}
+          ${autoNew ? '<span class="rs-new-dot rs-upd-dot" title="自動の更新で新しい版ができました（まだ開いていません）">更新あり</span>' : ""}<span>${esc(fmtDate(x.updated_at).slice(5))}</span></span>
+        ${active ? `<span class="rs-mini" title="${Math.round((x.progress || 0) * 100)}%"><span style="width:${Math.round((x.progress || 0) * 100)}%"></span></span>` : ""}
+        ${x.schedule && (x.schedule.last || {}).late ? `<span class="rs-late" title="予定の時刻に Doc Vault が止まっていたため、次の起動時に 1 回だけ更新しました">⏰ ${esc(RS_LATE)}</span>` : ""}</div>
+      ${rs.unseen.has(x.id) && !autoNew ? '<span class="rs-new-dot" title="できたばかりの報告書（まだ開いていません）">新着</span>' : ""}
       ${x.sensitivity === "public" ? "" : '<span class="badge internal" title="社外秘の資料を含む調査">秘</span>'}
       <button class="rs-more-btn" type="button" data-menu="${esc(x.id)}" title="名前を変える・この依頼を元に新しく・消す" aria-label="その他の操作" aria-haspopup="menu">…</button>
     </div>`;
@@ -1275,8 +1285,12 @@ function openRsMenu(btn) {
   const m = document.createElement("div");
   m.className = "rs-menu";
   m.setAttribute("role", "menu");
+  const ready = !active && x.version >= 1;
+  const why = 'title="報告書ができてから使えます"';
   m.innerHTML = `<button role="menuitem" type="button" data-act="rename">名前を変える</button>
     <button role="menuitem" type="button" data-act="again">この依頼を元に新しく</button>
+    <button role="menuitem" type="button" data-act="template" ${x.version >= 1 ? "" : `disabled ${why}`}>🧩 ひな形にする…</button>
+    <button role="menuitem" type="button" data-act="schedule" ${ready || x.schedule ? "" : `disabled ${why}`}>⏰ ${x.schedule ? "自動の更新を変える…" : "自動で更新する…"}</button>
     <button role="menuitem" type="button" data-act="delete" class="danger" ${active ? 'disabled title="調査中・順番待ちの調査は消せません（先に中止してください）"' : ""}>消す</button>`;
   document.body.appendChild(m);
   const r = btn.getBoundingClientRect();
@@ -1290,6 +1304,8 @@ function openRsMenu(btn) {
     closeRsMenu();
     if (b.dataset.act === "rename") renameResearchInline(id);
     else if (b.dataset.act === "again") researchAgain(id);
+    else if (b.dataset.act === "template") openTplMake(id);
+    else if (b.dataset.act === "schedule") openSchedule(id);
     else deleteResearchWithUndo(id);
   });
   m.addEventListener("keydown", (ev) => {
@@ -1391,17 +1407,41 @@ function rsOpenFromAnywhere(id) { rs.current = id; showTab("research"); }
 function rsWatchStatus(brief) {               // pollStatus（2.5 秒ごと）から
   if (!brief) return;
   let changed = false;
+  const auto = brief.auto || {};               // この 1 日の自動の更新（変化があったときだけ知らせる）
   for (const id of brief.active || []) if (!rs.watch.has(id)) { rs.watch.add(id); changed = true; }
   const known = new Set(brief.active || []);
   for (const f of brief.finished || []) {
     known.add(f.id);
     if (!rs.watch.has(f.id)) continue;
+    const a = auto[f.id];
+    if (a && a.status === "running") continue;                      // 自動の更新の結果を書いている途中: 次の確認で
     rs.watch.delete(f.id); changed = true;
+    if (a && a.at >= (f.finished_at || 0) - 120) continue;           // 自動の更新は下でまとめて
     rsAnnounce(f);
   }
   for (const id of [...rs.watch]) if (!known.has(id)) { rs.watch.delete(id); changed = true; }   // 計画待ち・削除
+  for (const [id, a] of Object.entries(auto)) {
+    if (a.status === "updated" && rs.autoSeen[id] !== a.at) rsAnnounceAuto(id, a);
+  }
+  const keep = Object.fromEntries(Object.entries(rs.autoSeen).filter(([id]) => auto[id]));
+  if (Object.keys(keep).length !== Object.keys(rs.autoSeen).length) { rs.autoSeen = keep; store("dv-rs-auto", keep); }
   if (changed) rsSave();
   rsBadge();
+}
+
+function rsAnnounceAuto(id, a) {
+  rs.autoSeen[id] = a.at; store("dv-rs-auto", rs.autoSeen);
+  const viewing = rs.current === id && researchVisible() && document.visibilityState === "visible";
+  if (!viewing) { rs.unseen.add(id); rsSave(); }
+  const what = `第 ${a.version} 版・新しい事実 ${a.facts} 件`;
+  if (!viewing) toast(`報告書を自動で更新しました: ${clip(a.title, 24)}（${what}）`, { label: "開く", ms: 12000, onClick: () => rsOpenFromAnywhere(id) });
+  if (rsNotifyReady() && Notification.permission === "granted" && document.visibilityState !== "visible") {
+    try {
+      const n = new Notification("Doc Vault: 報告書を自動で更新しました", { body: `${a.title}（${what}）`, tag: `dv-rs-auto-${id}` });
+      n.onclick = () => { window.focus(); rsOpenFromAnywhere(id); n.close(); };
+    } catch (e) { /* 通知を出せない環境 */ }
+  }
+  if (researchVisible()) loadResearch(true);
 }
 
 function rsAnnounce(f) {
@@ -1417,6 +1457,388 @@ function rsAnnounce(f) {
     } catch (e) { /* 通知を出せない環境 */ }
   }
   if (researchVisible()) loadResearch(true);
+}
+
+// ---- ひな形（v0.17.0）: 依頼の画面の「ひな形から始める」・空欄だけを入れて計画の確認へ・報告書からひな形を作る
+const RS_LATE = "前回の予定に間に合わず、起動時に更新";
+const tpl = { mode: "", t: null, rid: "", draft: null, blanks: [], scope: null, busy: false };
+
+function rsTplBlankText(text) {            // ［顧客］を印にして見せる
+  return esc(text).replace(/［([^［］]{1,20})］/g, '<span class="tpl-blank">［$1］</span>');
+}
+
+function renderTemplateCards() {
+  const box = $("#rs-tpls");
+  const list = rs.templates.slice(0, 6);
+  box.classList.toggle("hidden", !list.length);
+  if (!list.length) return;
+  box.innerHTML = `<div class="rs-tpl-head"><span class="field-label">ひな形から始める</span>
+      <span class="muted">空欄だけ入れると、計画の確認から始めます</span><span class="spacer"></span>
+      <button class="link-btn" type="button" data-tpl-manage>ひな形を管理</button></div>
+    <div class="rs-tpl-row">${list.map((t) => `<button class="rs-tpl" type="button" data-tpl="${esc(t.id)}"
+        title="${esc(t.theme)}（${esc(t.form_label)}・${esc(t.summary)}・範囲 ${esc(t.scope_label)}）">
+      <span class="rs-tpl-ic" aria-hidden="true">${RS_FORM_ICON[t.form] || "📝"}</span>
+      <span class="rs-tpl-t"><b>${esc(t.name)}</b><span class="rs-tpl-s">${esc(t.form_label)}・${esc(t.summary)}${t.web ? "・🌐" : ""}</span>
+        <span class="rs-tpl-b">${t.blanks.length ? t.blanks.map((b) => `［${esc(b.label)}］`).join("") + " を入れる" : "そのまま始める"}</span></span></button>`).join("")}</div>`;
+}
+
+$("#rs-tpls").addEventListener("click", (ev) => {
+  if (ev.target.closest("[data-tpl-manage]")) { rsOpenTplSettings(); return; }
+  const b = ev.target.closest("[data-tpl]");
+  if (b) openTplUse(b.dataset.tpl);
+});
+
+function rsOpenTplSettings() {
+  showTab("settings");
+  setTimeout(() => { const el = $("#rc-tpl-label"); if (el) el.scrollIntoView({ block: "center", behavior: "smooth" }); }, 60);
+}
+
+function tplOpen() {
+  $("#tpl-msg").textContent = "";
+  $("#tpl-modal").classList.remove("hidden");
+}
+function tplClose() { $("#tpl-modal").classList.add("hidden"); tpl.mode = ""; }
+
+function openTplUse(id) {
+  const t = rs.templates.find((x) => x.id === id);
+  if (!t) return;
+  Object.assign(tpl, { mode: "use", t, scope: null, busy: false, values: {} });
+  $("#tpl-title").textContent = `ひな形で始める: ${t.name}`;
+  $("#tpl-ok").textContent = "計画の確認へ";
+  renderTplUse();
+  tplOpen();
+  setTimeout(() => { const el = $("#tpl-body input"); (el || $("#tpl-ok")).focus(); }, 0);
+}
+
+function tplScope() { return tpl.scope || { folders: (tpl.t.scope.folders || []).slice(), doc_ids: [], tags: (tpl.t.scope.tags || []).slice() }; }
+
+function renderTplUse() {
+  const t = tpl.t;
+  const vals = tpl.values;
+  const fill = (s) => esc(s).replace(/［([^［］]{1,20})］/g, (m, k) => vals[k] ? `<b class="tpl-val">${esc(vals[k])}</b>` : `<span class="tpl-blank">［${k}］</span>`);
+  const scope = tplScope();
+  const have = new Set(state.folders.map((f) => f.path));
+  const missing = tpl.scope ? [] : (scope.folders || []).filter((f) => !have.has(f));
+  const info = describeScope({ ...scope, folders: (scope.folders || []).filter((f) => have.has(f)) });
+  const depth = rs.depths.find((d) => d.id === t.depth) || {};
+  const unit = (rs.forms[t.form] || {}).unit || "観点";
+  $("#tpl-body").innerHTML = `
+    <div class="tpl-theme" aria-live="polite">${fill(t.theme)}</div>
+    ${t.blanks.map((b, i) => `<label class="field-label" for="tpl-v${i}">［${esc(b.label)}］</label>
+      <input type="text" id="tpl-v${i}" data-blank="${esc(b.label)}" value="${esc(vals[b.label] || "")}" placeholder="${esc(b.hint || `${b.label}を入れる`)}" maxlength="40" autocomplete="off">`).join("")}
+    <ul class="tpl-facts">
+      <li><span class="rs-sum-k">形</span>${esc(t.form_label)}（${esc(t.summary)}）</li>
+      <li><span class="rs-sum-k">${esc(unit)}</span>${t.plan.aspects.map((a) => fill(a.title)).join("・")}</li>
+      <li><span class="rs-sum-k">範囲</span><span>${esc(info.label)}（${info.docs} 文書） <button class="link-btn" type="button" id="tpl-scope">変える</button></span></li>
+      <li><span class="rs-sum-k">深さ</span>${esc(depth.label || t.depth_label)}${t.web ? `・🌐 社内＋Web の${esc(unit)}あり${rs.web.enabled ? "" : "（Web 検索は切ってあるため社内だけ）"}` : ""}</li>
+    </ul>
+    ${missing.length ? `<div class="warn-text">ひな形の範囲のフォルダ「${esc(missing.join("」「"))}」がありません。範囲から外します${(scope.folders || []).length === missing.length ? "（すべての文書を調べます）" : ""}。</div>` : ""}
+    ${info.internal ? `<div class="hint">🔒 範囲に社外秘の文書が ${info.internal} 件あるため、ローカル LLM だけで調べます。</div>` : ""}
+    <p class="hint">次の画面（計画の確認）で${esc(unit)}を直せます。計画を作る LLM は使いません。</p>`;
+}
+
+$("#tpl-body").addEventListener("input", (ev) => {
+  const el = ev.target.closest("[data-blank]");
+  if (!el || tpl.mode !== "use") return;
+  tpl.values[el.dataset.blank] = el.value;
+  const theme = $("#tpl-body .tpl-theme");                      // 入力中の欄は描き直さない
+  const fill = (s) => esc(s).replace(/［([^［］]{1,20})］/g, (m, k) => tpl.values[k] ? `<b class="tpl-val">${esc(tpl.values[k])}</b>` : `<span class="tpl-blank">［${k}］</span>`);
+  if (theme) theme.innerHTML = fill(tpl.t.theme);
+});
+$("#tpl-body").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && !ev.isComposing && ev.target.matches("input[type=text]")) {
+    ev.preventDefault();
+    if (tpl.mode === "make" && ev.target.id === "tpl-add-text") { tplAddCustom(); return; }
+    $("#tpl-ok").click();
+  }
+});
+$("#tpl-body").addEventListener("click", (ev) => {
+  if (ev.target.id === "tpl-scope") {
+    scopeDraft.onApply = (sc) => { tpl.scope = sc; renderTplUse(); };
+    openScopeModal("template", tplScope());
+    return;
+  }
+  const chip = ev.target.closest("[data-cand]");
+  if (chip && tpl.mode === "make") {
+    const b = tpl.blanks[Number(chip.dataset.cand)];
+    b.on = !b.on;
+    renderTplMake();
+    return;
+  }
+  const rm = ev.target.closest("[data-rm-blank]");
+  if (rm && tpl.mode === "make") { tpl.blanks.splice(Number(rm.dataset.rmBlank), 1); renderTplMake(); return; }
+  if (ev.target.id === "tpl-add") tplAddCustom();
+});
+$("#tpl-cancel").addEventListener("click", tplClose);
+$("#tpl-modal").addEventListener("keydown", (ev) => { if (ev.key === "Escape" && $("#scope-modal").classList.contains("hidden")) tplClose(); });
+
+$("#tpl-ok").addEventListener("click", async () => {
+  if (tpl.busy) return;
+  const msg = $("#tpl-msg");
+  if (tpl.mode === "use") {
+    const t = tpl.t;
+    const values = {};
+    for (const b of t.blanks) {
+      const v = (tpl.values[b.label] || "").trim();
+      if (!v) { msg.textContent = `［${b.label}］を入れてください`; const el = $(`#tpl-body [data-blank="${CSS.escape(b.label)}"]`); if (el) el.focus(); return; }
+      values[b.label] = v;
+    }
+    tpl.busy = true; $("#tpl-ok").disabled = true;
+    const body = { values };
+    if (tpl.scope) body.scope = tpl.scope;
+    const r = await api(`/api/research/templates/${encodeURIComponent(t.id)}/use`, body);
+    tpl.busy = false; $("#tpl-ok").disabled = false;
+    if (r.error) { msg.textContent = `❌ ${r.error}`; return; }
+    tplClose();
+    rs.current = r.research.id;
+    await loadResearch();
+    return;
+  }
+  if (tpl.mode === "make") {
+    const name = $("#tpl-name").value.trim();
+    if (!name) { msg.textContent = "ひな形の名前を入れてください"; $("#tpl-name").focus(); return; }
+    const blanks = tpl.blanks.filter((b) => b.on).map((b) => ({ text: b.text, label: b.label.trim() }));
+    const bad = blanks.find((b) => !b.label);
+    if (bad) { msg.textContent = `「${bad.text}」の空欄の名前を入れてください`; return; }
+    tpl.busy = true; $("#tpl-ok").disabled = true;
+    const r = await api("/api/research/templates", { from: tpl.rid, name, blanks });
+    tpl.busy = false; $("#tpl-ok").disabled = false;
+    if (r.error) { msg.textContent = `❌ ${r.error}`; return; }
+    tplClose();
+    rs.templates = r.templates || rs.templates;
+    toast(`ひな形「${clip(r.template.name, 24)}」を作りました。依頼の画面の「ひな形から始める」に出ます`, { label: "依頼の画面へ", onClick: () => { rs.current = null; showResearchRequest(); } });
+  }
+});
+
+async function openTplMake(rid) {
+  const r = await api(`/api/research/${encodeURIComponent(rid)}/template`);
+  if (r.error) { toast(`❌ ${r.error}`); return; }
+  const d = r.draft;
+  Object.assign(tpl, { mode: "make", rid, draft: d, busy: false,
+    blanks: d.candidates.map((c, i) => ({ ...c, on: d.form !== "overview" || i === 0 })) });
+  $("#tpl-title").textContent = "ひな形にする";
+  $("#tpl-ok").textContent = "ひな形にする";
+  renderTplMake(true);
+  tplOpen();
+  setTimeout(() => $("#tpl-name").focus(), 0);
+}
+
+function tplMadeTheme() {                 // 空欄にした後のテーマ（長い言葉から置き換える。サーバーと同じ）
+  let s = tpl.draft.theme;
+  const on = tpl.blanks.filter((b) => b.on && b.label.trim()).sort((a, b) => b.text.length - a.text.length);
+  for (const b of on) s = s.split(b.text).join(`［${b.label.trim()}］`);
+  return s;
+}
+
+function renderTplMake(first) {
+  const d = tpl.draft;
+  const name = first ? d.name : ($("#tpl-name") || {}).value || "";
+  const unit = (rs.forms[d.form] || {}).unit || "観点";
+  $("#tpl-body").innerHTML = `
+    <label class="field-label" for="tpl-name">ひな形の名前</label>
+    <input type="text" id="tpl-name" value="${esc(name)}" maxlength="40" autocomplete="off">
+    <div class="field-label">空欄にする言葉（使うときに入れ替える名前。顧客名・製品名など）</div>
+    <div class="tpl-cands">${tpl.blanks.map((b, i) => `<button type="button" class="tpl-cand ${b.on ? "on" : ""}" data-cand="${i}" aria-pressed="${b.on}">${b.on ? "✓ " : "＋ "}${esc(b.text)}</button>`).join("")
+      || '<span class="muted">候補はありません。下の欄でテーマの中の言葉を入れてください。</span>'}</div>
+    ${tpl.blanks.some((b) => b.on) ? `<ul class="tpl-blanks">${tpl.blanks.map((b, i) => b.on ? `<li><span class="tpl-from">${esc(b.text)}</span> → ［<input type="text" class="tpl-label" data-label="${i}" value="${esc(b.label)}" maxlength="20" aria-label="「${esc(b.text)}」の空欄の名前">］
+        <button class="rs-x" type="button" data-rm-blank="${i}" title="空欄にしない" aria-label="「${esc(b.text)}」を空欄にしない">×</button></li>` : "").join("")}</ul>` : ""}
+    <div class="row gap-s wrap tpl-add"><input type="text" id="tpl-add-text" placeholder="ほかの言葉（テーマの中の言葉）" aria-label="空欄にするほかの言葉" maxlength="40">
+      <button class="btn small" type="button" id="tpl-add">空欄にする</button></div>
+    <div class="field-label">ひな形のテーマ</div>
+    <div class="tpl-theme" id="tpl-made">${rsTplBlankText(tplMadeTheme())}</div>
+    <ul class="tpl-facts">
+      <li><span class="rs-sum-k">入るもの</span>形（${esc(d.form_label)}）・${esc(unit)}の計画（${esc(d.summary)}）・範囲（${d.scope.length ? `📁 ${esc(d.scope.join("、"))}` : "すべての文書"}）・深さ（${esc(d.depth_label)}）${d.web ? "・Web の設定" : ""}</li>
+      <li><span class="rs-sum-k">入らないもの</span>文書の中身・集めた事実・報告書の本文${d.dropped_docs ? `・個別に選んだ文書 ${d.dropped_docs} 件（範囲はフォルダだけ）` : ""}</li>
+    </ul>`;
+}
+
+$("#tpl-body").addEventListener("change", (ev) => {
+  const el = ev.target.closest("[data-label]");
+  if (!el || tpl.mode !== "make") return;
+  tpl.blanks[Number(el.dataset.label)].label = el.value.replace(/[［］\[\]\s]/g, "");
+  const made = $("#tpl-made");
+  if (made) made.innerHTML = rsTplBlankText(tplMadeTheme());
+});
+
+function tplAddCustom() {
+  const box = $("#tpl-add-text");
+  const text = box.value.trim();
+  const msg = $("#tpl-msg");
+  if (!text) { box.focus(); return; }
+  if (!tpl.draft.theme.includes(text)) { msg.textContent = `「${text}」はテーマにありません（空欄にできるのはテーマの中の言葉です）`; return; }
+  msg.textContent = "";
+  const old = tpl.blanks.find((b) => b.text === text);
+  if (old) old.on = true;
+  else tpl.blanks.push({ text, label: tpl.blanks.some((b) => b.label === "対象") ? `言葉${tpl.blanks.length + 1}` : "対象", on: true });
+  renderTplMake();
+  const last = $$("#tpl-body .tpl-label").pop();
+  if (last) { last.focus(); last.select(); }
+}
+
+// ---- 自動の更新（v0.17.0）: 毎日・毎週（曜日）・毎月（日）と時刻。Web・置き場。前回の結果と記録
+const sc = { rid: "", r: null, every: "weekly", busy: false };
+const RS_WD = "月火水木金土日";
+
+function rsWhenShort(ts) {
+  const d = new Date(ts * 1000);
+  return `${d.getMonth() + 1}/${d.getDate()}（${RS_WD[(d.getDay() + 6) % 7]}）${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function rsSchedChip(x) {
+  const s = x.schedule;
+  if (!s) return "";
+  const last = s.last || {};
+  const title = `自動の更新: ${s.label}・次は ${s.next_label}` + (last.label ? `・前回 ${last.label}` : "");
+  return `<span class="rs-sched" title="${esc(title)}">⏰ ${esc(s.next_label.replace(/（.）/, " "))}</span>`;
+}
+
+function scNext(every, wd, day, time) {     // 次の予定（research_auto.next_run と同じ決まり。この PC の時刻）
+  const [h, m] = (time || "08:00").split(":").map(Number);
+  const now = new Date();
+  let c;
+  if (every === "daily") {
+    c = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, m);
+    if (c <= now) c.setDate(c.getDate() + 1);
+  } else if (every === "weekly") {
+    const add = (wd - ((now.getDay() + 6) % 7) + 7) % 7;
+    c = new Date(now.getFullYear(), now.getMonth(), now.getDate() + add, h, m);
+    if (c <= now) c.setDate(c.getDate() + 7);
+  } else {
+    for (let k = 0; k < 14; k++) {
+      const y = now.getFullYear(), mo = now.getMonth() + k;
+      const last = new Date(y, mo + 1, 0).getDate();
+      c = new Date(y, mo, Math.min(day, last), h, m);
+      if (c > now) break;
+    }
+  }
+  return c.getTime() / 1000;
+}
+
+async function openSchedule(rid) {
+  const d = await api(`/api/research/${encodeURIComponent(rid)}`);
+  if (d.error) { toast(`❌ ${d.error}`); return; }
+  const r = d.research;
+  Object.assign(sc, { rid, r, busy: false });
+  const s = r.schedule || {};
+  sc.every = s.every || "weekly";
+  $("#sc-weekday").value = String(s.weekday ?? 0);
+  $("#sc-day").innerHTML = Array.from({ length: 31 }, (_, i) => `<option value="${i + 1}">${i + 1} 日${i + 1 >= 29 ? "（無い月は月末）" : ""}</option>`).join("");
+  $("#sc-day").value = String(s.day || 1);
+  $("#sc-time").value = s.time || "08:00";
+  $("#sc-web").checked = !!s.web;
+  $("#sc-export-on").checked = !!(s.export && s.export.dir);
+  $("#sc-dir").value = (s.export && s.export.dir) || "";
+  $("#sc-confirm-ok").checked = false;
+  $("#sc-title").textContent = r.schedule ? "自動の更新を変える" : "自動で更新する";
+  $("#sc-lead").textContent = `「${clip(r.title || r.theme, 30)}」を決まった間隔で更新します。範囲に増えた文書だけを調べて次の版を作り、新しい文書が無ければ LLM を使わずに「変化なし」と記録します。`;
+  $("#sc-off").classList.toggle("hidden", !r.schedule);
+  $("#sc-ok").textContent = r.schedule ? "この予定に変える" : "この予定で自動にする";
+  $("#sc-msg").textContent = "";
+  renderSchedule();
+  $("#sched-modal").classList.remove("hidden");
+  setTimeout(() => $(`#sc-every [data-every="${sc.every}"]`).focus(), 0);
+}
+
+function renderSchedule() {
+  const r = sc.r;
+  $$("#sc-every [data-every]").forEach((b) => { const on = b.dataset.every === sc.every; b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on)); b.tabIndex = on ? 0 : -1; });
+  $("#sc-weekday").classList.toggle("hidden", sc.every !== "weekly");
+  $("#sc-day").classList.toggle("hidden", sc.every !== "monthly");
+  const next = scNext(sc.every, Number($("#sc-weekday").value), Number($("#sc-day").value), $("#sc-time").value);
+  $("#sc-next").textContent = `次は ${rsWhenShort(next)}`;
+  const unit = rsUnit(r);
+  const nWeb = (r.plan.aspects || []).filter((a) => !a.skip && a.web).length;
+  $("#sc-web").disabled = !rs.web.enabled || !nWeb;
+  $("#sc-web-text").innerHTML = !rs.web.enabled ? '🌐 Web も検索し直す <span class="muted">（設定 › 外部の事実（Web）で Web 検索を入れると選べます）</span>'
+    : !nWeb ? `🌐 Web も検索し直す <span class="muted">（「社内＋Web」の${esc(unit)}がありません）</span>`
+      : `🌐 Web も検索し直す（「社内＋Web」の ${nWeb} ${esc(unit)}。計画で確かめた検索語だけを送り、社外秘の文書にしか出ない語は送りません）`;
+  $("#sc-export-what").textContent = r.form === "compare" ? "Word と Excel" : "Word";
+  const on = $("#sc-export-on").checked;
+  $("#sc-export").classList.toggle("hidden", !on);
+  const depth = rs.depths.find((d) => d.id === r.depth) || {};
+  const half = Math.floor((depth.calls || 26) / 2);
+  const n = (r.plan.aspects || []).filter((a) => !a.skip).length;
+  const floor = n + (r.form === "timeline" ? 6 : n + 1);        // 観点ごとに 1 回読む分と執筆（research.auto_allot と同じ）
+  const lim = rs.auto.daily_limit;
+  $("#sc-notes").innerHTML = [
+    floor > half ? `1 回の更新で使う LLM は ${floor} 回まで（深さ「${esc(r.depth_label || depth.label || "")}」の上限の半分は ${half} 回ですが、${esc(unit)}ごとに 1 回読む分と執筆の分は使います）。新しい文書が無ければ 0 回です。`
+      : `1 回の更新で使う LLM は ${half} 回まで（深さ「${esc(r.depth_label || depth.label || "")}」の上限の半分）。新しい文書が無ければ 0 回です。`,
+    `すべての自動の更新の合計は 1 日 ${lim} 回まで（今日は ${rs.auto.used_today} 回）。超える分は翌日に回します（設定 › 調査）。`,
+    "予定の時刻に Doc Vault が止まっていたら、次に起動したときに 1 回だけ更新します。相談の回答中・取り込み中は終わるまで待ちます。",
+    "変化があったときだけ、右下の知らせ・調査タブの数・ブラウザの通知（許可があれば）で知らせます。",
+  ].map((x) => `<li>${x}</li>`).join("");
+  const hist = (r.schedule || {}).history || [];
+  $("#sc-hist").innerHTML = hist.length ? `<details class="sc-hist"><summary>これまでの自動の更新（${hist.length} 件）</summary><ul>${hist.map((h) =>
+    `<li><span class="sc-st st-${esc(h.status)}">${esc(RS_AUTO_LABEL[h.status] || h.status)}</span> ${esc(rsWhenShort(h.at))}`
+    + `${h.status === "updated" ? `・第 ${h.version} 版・新しい事実 ${h.facts} 件` : ""}${h.calls ? `・LLM ${h.calls} 回` : ""}`
+    + `${h.late ? `・<span class="rs-late-t">${esc(RS_LATE)}</span>` : ""}${h.note ? ` <span class="muted">${esc(h.note)}</span>` : ""}`
+    + `${(h.files || []).length ? ` <span class="muted">置いたファイル: ${esc(h.files.join("、"))}</span>` : ""}${h.export_error ? ` <span class="warn-text">${esc(h.export_error)}</span>` : ""}</li>`).join("")}</ul></details>` : "";
+}
+const RS_AUTO_LABEL = { running: "更新中", updated: "更新あり", nochange: "変化なし", deferred: "翌日に回した", stopped: "中止", error: "できなかった" };
+
+$("#sc-every").addEventListener("click", (ev) => {
+  const b = ev.target.closest("[data-every]");
+  if (!b) return;
+  sc.every = b.dataset.every; renderSchedule(); b.focus();
+});
+$("#sc-every").addEventListener("keydown", (ev) => {
+  if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(ev.key)) return;
+  ev.preventDefault();
+  const order = ["daily", "weekly", "monthly"];
+  const i = order.indexOf(sc.every) + (["ArrowRight", "ArrowDown"].includes(ev.key) ? 1 : -1);
+  sc.every = order[(i + 3) % 3]; renderSchedule();
+  $(`#sc-every [data-every="${sc.every}"]`).focus();
+});
+for (const id of ["#sc-weekday", "#sc-day", "#sc-time", "#sc-export-on"]) $(id).addEventListener("change", renderSchedule);
+$("#sc-dir").addEventListener("input", () => { $("#sc-confirm").classList.add("hidden"); $("#sc-confirm-ok").checked = false; });
+$("#sc-cancel").addEventListener("click", () => $("#sched-modal").classList.add("hidden"));
+$("#sched-modal").addEventListener("keydown", (ev) => { if (ev.key === "Escape") $("#sched-modal").classList.add("hidden"); });
+
+async function scSend(method, body) {
+  const res = await fetch(`/api/research/${encodeURIComponent(sc.rid)}/schedule`, { method,
+    headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  let data = {};
+  try { data = await res.json(); } catch (e) { data = { error: `HTTP ${res.status}` }; }
+  if (!res.ok && !data.error) data.error = `HTTP ${res.status}`;
+  return data;
+}
+
+$("#sc-ok").addEventListener("click", async () => {
+  if (sc.busy) return;
+  const on = $("#sc-export-on").checked;
+  const dir = $("#sc-dir").value.trim();
+  if (on && !dir) { $("#sc-msg").textContent = "置き場のフォルダを入れてください"; $("#sc-dir").focus(); return; }
+  const body = { every: sc.every, weekday: Number($("#sc-weekday").value), day: Number($("#sc-day").value),
+    time: $("#sc-time").value || "08:00", web: $("#sc-web").checked && !$("#sc-web").disabled,
+    export: on ? { dir, confirm: $("#sc-confirm-ok").checked } : {} };
+  sc.busy = true; $("#sc-ok").disabled = true;
+  const r = await scSend("PUT", body);
+  sc.busy = false; $("#sc-ok").disabled = false;
+  if (r.need_confirm) {
+    $("#sc-confirm-text").textContent = `🔒 ${r.message || r.error}`;
+    $("#sc-confirm").classList.remove("hidden");
+    $("#sc-msg").textContent = $("#sc-confirm-ok").checked ? "" : "確かめたら、チェックを入れてもう一度押してください";
+    $("#sc-confirm-ok").focus();
+    return;
+  }
+  if (r.error) { $("#sc-msg").textContent = `❌ ${r.error}`; return; }
+  $("#sched-modal").classList.add("hidden");
+  const s = r.research.schedule;
+  toast(`⏰ ${s.label} に自動で更新します（次は ${s.next_label}）`);
+  await rsAfterSchedule();
+});
+
+$("#sc-off").addEventListener("click", async () => {
+  const r = await scSend("DELETE");
+  if (r.error) { $("#sc-msg").textContent = `❌ ${r.error}`; return; }
+  $("#sched-modal").classList.add("hidden");
+  toast("自動の更新をやめました（報告書はそのままです）");
+  await rsAfterSchedule();
+});
+
+async function rsAfterSchedule() {
+  await loadResearch(true);
+  if (rs.current === sc.rid && rs.detail) await openResearch(sc.rid);
 }
 
 // ---- 依頼: テーマ 1 行＋例。形はテーマから選ぶ。範囲・深さ・モード・目的はたたんだ 1 行から開く
@@ -1534,6 +1956,7 @@ function renderResearchRequest() {
   $("#rs-origin").classList.toggle("hidden", !o);
   $("#rs-origin").innerHTML = o ? `${o.chat_id ? `💬 相談「${esc(clip(o.title, 30))}」から。範囲とモードを引き継ぎました。`
     : `↻ 「${esc(clip(o.again, 30))}」の依頼を元にしています。`} <button class="link-btn" id="rs-origin-clear" type="button">外す</button>` : "";
+  renderTemplateCards();
   $("#rs-examples").innerHTML = '<span class="muted">例:</span>' + rsExamples().map((e) =>
     `<button class="example" type="button" data-q="${esc(e)}">${esc(e)}</button>`).join("");
   const guess = rsGuessForm(theme);
@@ -1751,11 +2174,27 @@ function renderResearchHead() {
       <span class="rs-st st-${esc(r.status)}">${esc(r.status_label)}${r.queue_position ? `（${r.queue_position} 番目）` : ""}</span>
       ${r.sensitivity === "public" ? sensBadge("public") : '<span class="badge internal" title="社外秘の資料を含みます。書き出した Word・Markdown にも印が入ります">社外秘</span>'}
       ${o.kind === "chat" ? `<button class="link-btn" type="button" data-open-chat="${esc(o.chat_id)}" title="元の相談を開く">💬 相談「${esc(clip(o.title || "", 20))}」から</button>` : ""}
+      ${o.kind === "template" ? `<span class="muted" title="ひな形から始めた調査">🧩 ひな形「${esc(clip(o.title || "", 20))}」から</span>` : ""}
       ${(r.versions || []).length >= 2 && r.report ? `<span class="rs-ver"><select id="rs-ver-sel" aria-label="報告書の版（前の版は読むだけ）">${rsVerOptions(r, rs.ver && rs.ver.mode === "old" ? rs.ver.n : r.version)}</select>
         <button class="btn small" type="button" id="rs-ver-diff" title="2 つの版を節ごとに比べる（足した文・消えた文）">版を比べる</button></span>` : ""}</div>
     <div class="rs-meta muted">テーマ: ${esc(r.theme)}${r.purpose ? ` ／ 目的: ${esc(r.purpose)}` : ""}</div>
     <div class="rs-meta muted"><span data-full="${esc(info.full || "")}">範囲: ${esc(info.label || "")}（${info.docs ?? "?"} 文書）</span>・深さ: ${esc(r.depth_label)}・LLM ${r.calls}/${r.budget} 回${prof ? `・${prof}` : ""}${r.started_at ? `・${r.finished_at ? "かかった時間" : "経過"} ${rsElapsed(r)}` : ""}</div>
+    ${rsAutoLine(r)}
     ${r.error ? `<div class="warn-text">❌ ${esc(r.error)}</div>` : ""}`;
+}
+
+function rsAutoLine(r) {                  // 報告書の頭: 自動の更新の予定・前回の結果（無ければ付けるボタン）
+  const s = r.schedule;
+  if (!s) {
+    return r.report && r.version >= 1 && !RS_ACTIVE.includes(r.status)
+      ? `<div class="rs-meta"><button class="link-btn rs-auto-add" type="button" data-sched-open>⏰ 自動で更新する…</button></div>` : "";
+  }
+  const last = s.last || {};
+  const lastText = last.status && last.status !== "running" ? `・前回 ${rsWhenShort(last.at)} ${RS_AUTO_LABEL[last.status] || last.status}`
+    + (last.status === "updated" ? `（第 ${last.version} 版）` : "") : last.status === "running" ? "・いま更新中" : "";
+  return `<div class="rs-meta rs-auto-line"><span>⏰ 自動の更新: <b>${esc(s.label)}</b>・次は ${esc(s.next_label)}${esc(lastText)}${s.web ? "・🌐 Web も" : ""}${(s.export || {}).dir ? "・置き場あり" : ""}</span>
+    ${last.late ? `<span class="rs-late">${esc(RS_LATE)}</span>` : ""}
+    <button class="link-btn" type="button" data-sched-open>変える</button></div>`;
 }
 
 // ---- 計画の確認: カードを押して直す（Enter で確定・Esc で取り消し）。ドラッグか Alt＋↑↓ で並べ替え。消しても 5 秒は戻せる
@@ -3288,6 +3727,7 @@ $("#rs-head").addEventListener("click", (ev) => {
   const b = ev.target.closest("[data-open-chat]");
   if (b) { showTab("chat"); openChat(b.dataset.openChat); }
   if (ev.target.closest("#rs-ver-diff")) rsOpenDiff();
+  if (ev.target.closest("[data-sched-open]") && rs.detail) openSchedule(rs.detail.research.id);
 });
 $("#rs-head").addEventListener("change", (ev) => {
   if (ev.target.id === "rs-ver-sel") rsOpenVersion(Number(ev.target.value));
@@ -4929,7 +5369,9 @@ async function loadSettings() {
   const rc = cfg.research || {};
   $("#rc-depth").value = rc.depth || "standard";
   for (const d of ["shallow", "standard", "deep"]) $(`#rc-calls_${d}`).value = rc[`calls_${d}`] ?? "";
+  $("#rc-auto_daily_limit").value = rc.auto_daily_limit ?? 60;
   syncResearchNote();
+  loadTplSettings();
   const wc = rc.web || {};
   $("#rw-enabled").checked = !!wc.enabled;
   $("#rw-engine").value = wc.engine || "duckduckgo";
@@ -4983,6 +5425,91 @@ function syncResearchNote() {
     + "既定（10・26・42 回）は、観点の数・段落の数に足りる回数です。減らすと調べる段落が減ります。";
 }
 for (const d of ["shallow", "standard", "deep"]) $(`#rc-calls_${d}`).addEventListener("input", syncResearchNote);
+
+// 設定 › 調査 › ひな形: 名前を変える・書き出す・消す（5 秒は戻せる）・ファイルから読み込む・最初のひな形を入れ直す
+const tplSet = { list: [], editing: "", pending: new Map() };
+async function loadTplSettings() {
+  const r = await api("/api/research/templates");
+  if (r.error) return;
+  tplSet.list = r.templates || [];
+  rs.templates = tplSet.list;
+  renderTplSettings();
+}
+function renderTplSettings() {
+  const list = tplSet.list.filter((t) => !tplSet.pending.has(t.id));
+  $("#rc-tpls").innerHTML = list.map((t) => `<li class="rc-tpl" data-id="${esc(t.id)}">
+      <span class="rs-tpl-ic" aria-hidden="true">${RS_FORM_ICON[t.form] || "📝"}</span>
+      <span class="rc-tpl-main">${tplSet.editing === t.id
+        ? `<input type="text" class="rc-tpl-name" value="${esc(t.name)}" maxlength="40" aria-label="ひな形の名前">`
+        : `<b>${esc(t.name)}</b>`}
+        <span class="muted">${esc(t.form_label)}・${esc(t.summary)}・範囲 ${esc(t.scope_label)}${t.blanks.length ? `・空欄 ${t.blanks.map((b) => `［${esc(b.label)}］`).join("")}` : ""}${t.builtin ? "・最初から" : ""}</span></span>
+      <span class="rc-tpl-acts"><button class="btn small" type="button" data-tpl-rename>名前を変える</button>
+        <a class="btn small" href="/api/research/templates/${encodeURIComponent(t.id)}/export" download>書き出す</a>
+        <button class="btn small danger" type="button" data-tpl-del>消す</button></span></li>`).join("")
+    || '<li class="muted">ひな形はありません。「最初のひな形を入れ直す」か、報告書の「…」→「ひな形にする」で作れます。</li>';
+  const input = $("#rc-tpls .rc-tpl-name");
+  if (input) { input.focus(); input.select(); }
+}
+async function tplRename(id, name) {
+  tplSet.editing = "";
+  const t = tplSet.list.find((x) => x.id === id);
+  if (!t || !name.trim() || name.trim() === t.name) { renderTplSettings(); return; }
+  const res = await fetch(`/api/research/templates/${encodeURIComponent(id)}`, { method: "PUT",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) });
+  const r = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (r.error) $("#rc-tpl-msg").textContent = `❌ ${r.error}`;
+  else { tplSet.list = r.templates; rs.templates = r.templates; $("#rc-tpl-msg").textContent = ""; }
+  renderTplSettings();
+}
+$("#rc-tpls").addEventListener("click", (ev) => {
+  const li = ev.target.closest(".rc-tpl");
+  if (!li) return;
+  const id = li.dataset.id;
+  if (ev.target.closest("[data-tpl-rename]")) { tplSet.editing = id; renderTplSettings(); return; }
+  if (ev.target.closest("[data-tpl-del]")) {
+    const t = tplSet.list.find((x) => x.id === id);
+    const timer = setTimeout(async () => {
+      tplSet.pending.delete(id);
+      const res = await fetch(`/api/research/templates/${encodeURIComponent(id)}`, { method: "DELETE" });
+      const r = await res.json().catch(() => ({}));
+      if (r.templates) { tplSet.list = r.templates; rs.templates = r.templates; }
+      renderTplSettings();
+    }, 5000);
+    tplSet.pending.set(id, timer);
+    renderTplSettings();
+    toast(`ひな形「${clip(t ? t.name : "", 24)}」を消しました`, { label: "元に戻す", ms: 5000, onClick: () => {
+      clearTimeout(tplSet.pending.get(id)); tplSet.pending.delete(id); renderTplSettings(); } });
+  }
+});
+$("#rc-tpls").addEventListener("keydown", (ev) => {
+  if (!ev.target.matches(".rc-tpl-name")) return;
+  const id = ev.target.closest(".rc-tpl").dataset.id;
+  if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); tplRename(id, ev.target.value); }
+  else if (ev.key === "Escape") { ev.preventDefault(); tplSet.editing = ""; renderTplSettings(); }
+});
+$("#rc-tpls").addEventListener("focusout", (ev) => {
+  if (ev.target.matches(".rc-tpl-name") && tplSet.editing) tplRename(ev.target.closest(".rc-tpl").dataset.id, ev.target.value);
+});
+$("#rc-tpl-import").addEventListener("click", () => $("#rc-tpl-file").click());
+$("#rc-tpl-file").addEventListener("change", async () => {
+  const f = $("#rc-tpl-file").files[0];
+  $("#rc-tpl-file").value = "";
+  if (!f) return;
+  let data;
+  try { data = JSON.parse(await f.text()); } catch (e) { $("#rc-tpl-msg").textContent = "❌ JSON のファイルではありません"; return; }
+  const r = await api("/api/research/templates", { import: data });
+  if (r.error) { $("#rc-tpl-msg").textContent = `❌ ${r.error}`; return; }
+  tplSet.list = r.templates; rs.templates = r.templates;
+  $("#rc-tpl-msg").textContent = `✅ 「${r.template.name}」を読み込みました`;
+  renderTplSettings();
+});
+$("#rc-tpl-restore").addEventListener("click", async () => {
+  const r = await api("/api/research/templates/restore", {});
+  if (r.error) { $("#rc-tpl-msg").textContent = `❌ ${r.error}`; return; }
+  tplSet.list = r.templates; rs.templates = r.templates;
+  $("#rc-tpl-msg").textContent = r.added ? `✅ ${r.added} つ入れ直しました` : "最初のひな形はすべてあります";
+  renderTplSettings();
+});
 
 function syncModeCards() {
   $$("#graph-mode-cards .mode-card, #graph-method-cards .mode-card")
@@ -5043,6 +5570,7 @@ async function saveSettings(quiet) {
     allow_cloud: $("#sp-allow_cloud").checked, whisper };
   const research = { depth: $("#rc-depth").value, web: webForm() };
   for (const d of ["shallow", "standard", "deep"]) research[`calls_${d}`] = Number($(`#rc-calls_${d}`).value) || undefined;
+  if ($("#rc-auto_daily_limit").value !== "") research.auto_daily_limit = Number($("#rc-auto_daily_limit").value);
   const cfg = await api("/api/config", { profiles, policy, rag, decision_api, speech: speechCfg, research });
   rs.depth = null;           // 調査の依頼画面の深さを、新しい既定に合わせる
   state.config = cfg;

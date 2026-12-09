@@ -314,6 +314,47 @@ CREATE TABLE IF NOT EXISTS research_sent (
   note TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_rs_research ON research_sent(research_id, at);
+-- 調査のひな形（v0.17.0・research_auto.py）: 形・計画（観点・比較の項目・年表の出来事の種類）・範囲（フォルダ名だけ）・
+-- 深さ・Web の設定と、空欄（［顧客］のように、使うときに入れる言葉）。builtin は最初から入れておくもの
+CREATE TABLE IF NOT EXISTS research_templates (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  form TEXT NOT NULL DEFAULT 'overview',
+  theme TEXT NOT NULL DEFAULT '',
+  purpose TEXT NOT NULL DEFAULT '',
+  plan TEXT NOT NULL DEFAULT '{}',
+  scope TEXT NOT NULL DEFAULT '{}',
+  depth TEXT NOT NULL DEFAULT 'standard',
+  mode TEXT NOT NULL DEFAULT 'auto',
+  web INTEGER NOT NULL DEFAULT 0,
+  blanks TEXT NOT NULL DEFAULT '[]',
+  builtin TEXT NOT NULL DEFAULT '',
+  used_at REAL NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+-- 報告書の自動の更新（v0.17.0）: 間隔（毎日・毎週の曜日・毎月の日）と時刻、次の予定、前回の結果と記録、
+-- Web を検索し直すか、更新のたびに Word（比較表は Excel も）を置くフォルダ
+CREATE TABLE IF NOT EXISTS research_schedules (
+  research_id TEXT PRIMARY KEY,
+  every TEXT NOT NULL DEFAULT 'weekly',
+  weekday INTEGER NOT NULL DEFAULT 0,
+  day INTEGER NOT NULL DEFAULT 1,
+  time TEXT NOT NULL DEFAULT '08:00',
+  web INTEGER NOT NULL DEFAULT 0,
+  export TEXT NOT NULL DEFAULT '{}',
+  next_at REAL NOT NULL,
+  last TEXT NOT NULL DEFAULT '{}',
+  history TEXT NOT NULL DEFAULT '[]',
+  waiting_since REAL NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+-- 自動の更新が使った LLM の回数（日ごと。その日の上限を超える分は翌日に回す）
+CREATE TABLE IF NOT EXISTS research_auto_usage (
+  day TEXT PRIMARY KEY,
+  calls INTEGER NOT NULL DEFAULT 0
+);
 """
 
 _local = threading.local()

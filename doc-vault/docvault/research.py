@@ -184,6 +184,10 @@ class Budget(Exception):
     """LLM の呼び出し回数の上限に達した。"""
 
 
+class Deferred(ValueError):
+    """自動の更新: その日の上限（設定）では足りないため、翌日に回す。"""
+
+
 # ---------------------------------------------------------------- 上限と目安
 
 def budget_for(cfg: dict, depth: str) -> int:
@@ -611,6 +615,57 @@ def create(body: dict) -> dict:
     return get(rid)
 
 
+def create_planned(body: dict, plan: dict, warnings: list[str], origin: dict) -> dict:
+    """計画のできた依頼を登録する（ひな形から。計画を作る LLM は使わず、計画の確認から始める）。
+    plan: {aspects: [{title, question, keywords, web, web_queries}], items（比較表）, subject（時系列）}"""
+    cfg = load_config()
+    theme = str(body.get("theme") or "").strip()[:1000]
+    if not theme:
+        raise ValueError("テーマを入れてください")
+    depth = body.get("depth") if body.get("depth") in DEPTHS else cfg["research"].get("depth", "standard")
+    mode = body.get("mode") if body.get("mode") in ("auto", "local", "cloud") else cfg["policy"]["chat_mode"]
+    form = usable_form(body.get("form") if body.get("form") in FORMS else guess_form(theme))
+    scope = folders.clean_scope(body.get("scope") if isinstance(body.get("scope"), dict) else {})
+    allowed, doc_sens = scope_docs(scope, mode)
+    if not allowed:
+        raise ValueError("範囲に調べられる文書がありません（文書を取り込むか、範囲・モードを見直してください）")
+    raw = [dict(a) for a in plan.get("aspects") or [] if isinstance(a, dict)]
+    extra: dict = {}
+    if form == "compare":
+        items = clean_items(plan.get("items")) or list(forms.GENERIC_ITEMS)[:n_items(depth)]
+        aspects = compare_aspects([dict(a, name=a.get("title")) for a in raw], items)
+        extra = {"items": items}
+    elif form == "timeline":
+        subject = str(plan.get("subject") or "").strip()[:60] or theme.replace("\n", " ")[:60]
+        aspects = clean_aspects([dict(a, question=str(a.get("question") or "").strip()
+                                      or event_question(subject, str(a.get("title") or "")))
+                                 for a in raw], limit=forms.EVENTS[1])
+        extra = {"subject": subject, "period": {"from": "", "to": ""}}
+    else:
+        aspects = clean_aspects(raw)
+    if not aspects:
+        raise ValueError(f"ひな形に{FORMS[form]['unit']}がありません")
+    web_on = websearch.enabled(cfg)
+    fill_queries(theme, aspects, web_on)
+    rid = db.new_id("r")
+    t = db.now()
+    sens = data_sensitivity(allowed, doc_sens)
+    db.write("INSERT INTO research(id,title,theme,purpose,scope,form,depth,mode,status,plan,budget,sensitivity,"
+             "origin,warnings,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             (rid, theme.replace("\n", " ")[:40], theme, str(body.get("purpose") or "").strip()[:300],
+              json.dumps(scope, ensure_ascii=False), form, depth, mode, "plan",
+              json.dumps({"aspects": aspects, **extra}, ensure_ascii=False),
+              total_budget(cfg, depth, aspects, {}), sens, json.dumps(origin, ensure_ascii=False),
+              json.dumps(list(warnings), ensure_ascii=False), t, t))
+    unit = FORMS[form]["unit"]
+    log(rid, "依頼", f"テーマ「{theme[:80]}」・{DEPTHS[depth]['label']}・範囲 {len(allowed)} 文書"
+        + (f"・ひな形「{origin.get('title', '')[:30]}」から" if origin.get("kind") == "template" else ""))
+    log(rid, "計画", f"{unit} {len(aspects)} 件" + (f"・項目 {len(extra.get('items') or [])} 件" if form == "compare" else "")
+        + "（ひな形の計画。LLM は使いません）"
+        + (f"・社内＋Web {sum(1 for a in aspects if a.get('web'))} 件" if any(a.get("web") for a in aspects) else ""))
+    return get(rid)
+
+
 def clean_external(value, cfg: dict, old: dict | None = None) -> dict:
     """依頼で渡した URL（最大 10 件）・ファイル（取り込み済みの文書）。URL は Web を入れたときだけ受け付ける。"""
     value = value if isinstance(value, dict) else {}
@@ -883,6 +938,7 @@ def delete(rid: str) -> None:
                    ("DELETE FROM research_log WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_sent WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_versions WHERE research_id=?", (rid,)),
+                   ("DELETE FROM research_schedules WHERE research_id=?", (rid,)),
                    ("DELETE FROM research WHERE id=?", (rid,))])
 
 
@@ -2100,6 +2156,8 @@ def header_lines(r: dict) -> list[str]:
         out.append(f"目的: {r['purpose']}")
     if (r.get("origin") or {}).get("kind") == "chat":
         out.append(f"相談「{r['origin'].get('title', '')}」から始めた調査です")
+    elif (r.get("origin") or {}).get("kind") == "template":
+        out.append(f"ひな形「{r['origin'].get('title', '')}」から始めた調査です")
     plan = r.get("plan") or {}
     if r.get("form") == "compare":
         out.append(f"形: 比較表（対象 {len(plan_targets(r))}・項目 {len(plan.get('items') or [])}）")
@@ -2667,6 +2725,10 @@ def _cancel_job(rid: str, note: str = "") -> None:
         warnings = list(r["warnings"]) + ([note] if note else [])
         update(rid, plan=plan, job={}, status="done", finished_at=db.now(), warnings=warnings)
     log(rid, "中止", note or f"{job.get('label') or '調べ直し'}を取りやめました（報告書はそのままです）")
+    if job.get("auto"):
+        from . import research_auto
+        research_auto.finished(rid, job, "stopped", int(job.get("from") or 0), {}, 0,
+                               note or "始まる前に取りやめました")
 
 
 def rerun_aspect(rid: str, aid: str) -> dict:
@@ -2925,9 +2987,36 @@ def update_allot(r: dict, n_new: int, web: bool) -> int:
     return extract + ext + writing_calls(r["form"] if r["form"] in FORMS else "overview", len(active))
 
 
-def start_update(rid: str, body: dict) -> dict:
+def auto_allot(r: dict, n_new: int, web: bool, cap: int, left: int) -> dict:
+    """自動の更新に割り当てる回数: 1 回は cap（深さの上限の半分）まで。ただし観点ごとに 1 回読む分と執筆の分は
+    下回らない。その日の残り（left）に収まらなければ翌日に回す（Deferred）。足りなければ Web を省き、
+    観点ごとに読む段落を減らす。"""
+    depth = r["depth"] if r["depth"] in DEPTHS else "standard"
+    form = r["form"] if r["form"] in FORMS else "overview"
+    active = [a for a in r["plan"].get("aspects") or [] if not a.get("skip")]
+    n = len(active)
+    writing = writing_calls(form, n)
+    per_full = _update_per_aspect(r, n_new)
+    ext = sum(1 for a in active if a.get("web")) * web_calls(depth) if web else 0
+    floor = n + writing
+    limit = min(max(int(cap), floor), int(left))
+    if limit < floor:
+        raise Deferred(f"今日の自動の更新の残り（{max(0, int(left))} 回）では足りないため、翌日に回しました"
+                       f"（この報告書の更新には {floor} 回以上）")
+    notes = []
+    if ext and limit < floor + ext:
+        web, ext = False, 0
+        notes.append("上限のため、今回は Web を検索し直しません")
+    per = max(1, min(per_full, (limit - writing - ext) // n)) if n else per_full
+    if n and per < per_full:
+        notes.append(f"上限のため、観点ごとに新しい段落を {per * BATCH} 件まで読みます")
+    return {"allot": per * n + ext + writing, "per": per, "web": web, "notes": notes}
+
+
+def start_update(rid: str, body: dict, *, auto: dict | None = None) -> dict:
     """報告書を更新する: 前の版の後に範囲に増えた文書だけを調べて、次の版を作る（裏で進み、その間も報告書は読める）。
-    web=True なら「社内＋Web」の観点で Web も検索し直す（前に読んだページの段落は読み直さない）。"""
+    web=True なら「社内＋Web」の観点で Web も検索し直す（前に読んだページの段落は読み直さない）。
+    auto（自動の更新）: {cap, left, late, slot}。回数を auto_allot で決め、終わったら research_auto に知らせる。"""
     want_web = bool((body or {}).get("web"))
     with db._write_lock:
         r = _job_ready(rid)
@@ -2939,6 +3028,10 @@ def start_update(rid: str, body: dict) -> dict:
         cfg = load_config()
         web = want_web and websearch.enabled(cfg)
         allot = update_allot(r, len(info["new"]), web)
+        per, notes = 0, []
+        if auto is not None and allot:
+            got = auto_allot(r, len(info["new"]), web, int(auto.get("cap") or 0), int(auto.get("left") or 0))
+            allot, per, web, notes = got["allot"], got["per"], got["web"], got["notes"]
         if allot:
             allowed, doc_sens = scope_docs(r["scope"], r["mode"])
             sens = data_sensitivity(allowed, doc_sens)
@@ -2952,14 +3045,20 @@ def start_update(rid: str, body: dict) -> dict:
                "replaced": info["replaced"], "web": web, "aspects": active, "allot": allot,
                "base": int(r["calls"]), "at": db.now(),
                "prev": {a["id"]: a.get("status") for a in r["plan"].get("aspects") or [] if a["id"] in active}}
+        if per:
+            job["per"] = per
+        if auto is not None:
+            job["auto"] = {"slot": auto.get("slot"), "late": bool(auto.get("late")), "now": auto.get("now")}
         for a in r["plan"].get("aspects") or []:
             if a["id"] in active:
                 a.update(status="waiting", new_facts=0)
         update(rid, plan=r["plan"], job=job, status="queued", queued_at=db.now(), error="",
                budget=max(int(r["budget"]), int(r["calls"]) + allot))
-    log(rid, "更新", f"第 {n + 1} 版を作ります: 新しい文書 {len(info['new'])} 件"
+    log(rid, "自動の更新" if auto is not None else "更新", f"第 {n + 1} 版を作ります: 新しい文書 {len(info['new'])} 件"
         + (f"・範囲から無くなった文書 {len(info['gone'])} 件" if info["gone"] else "")
-        + ("・Web も検索し直す" if web else "") + f"（この分の上限 {allot} 回）")
+        + ("・Web も検索し直す" if web else "") + f"（この分の上限 {allot} 回）"
+        + "".join(f"・{x}" for x in notes)
+        + ("（前回の予定に間に合わず、起動時に更新）" if auto and auto.get("late") else ""))
     RUNNER.enqueue(rid)
     return get(rid)
 
@@ -3077,7 +3176,7 @@ def run_update(rid: str, r: dict, runner: "Runner", cfg: dict) -> None:
     caller = Caller(rid, cfg, prof, budget, r["calls"], check) if prof else None
     ctx = _search_ctx(r, cfg, sens)
     active = [a for a in r["plan"].get("aspects") or [] if a["id"] in set(job.get("aspects") or [])]
-    per = _update_per_aspect(r, len(new_docs))
+    per = int(job.get("per") or 0) or _update_per_aspect(r, len(new_docs))     # 自動の更新は上限で減らすことがある
     ext_per = web_calls(r["depth"]) if r["depth"] in DEPTHS else 1
     writing = writing_calls(form, len(active))
     read = {f["chunk_id"] for f in facts_of(rid, verified=None)}
@@ -3123,20 +3222,54 @@ def run_update(rid: str, r: dict, runner: "Runner", cfg: dict) -> None:
         _abort_update(rid, f"{job.get('label')}を中止しました（報告書は第 {frm} 版のままです）")
         return
     used = (caller.used - base) if caller else 0
+    auto = bool(job.get("auto"))
     with db._write_lock:
         changes = _update_changes(rid, job, used, web)
         prev_docs = _version_docs(rid, frm)
-        gone_ids = {g["id"] for g in job.get("gone") or []}
         now = _scope_now(get(rid))
-        snap = {i: b for i, b in prev_docs.items() if i not in gone_ids and i in now}
-        snap.update(_snap([now[i] for i in job.get("new") or [] if i in now]))
-        _set_version(rid, to)
-        cur = get(rid)
-        _recompose(cur)
-        update(rid, report=cur["report"], stats=cur["stats"], status="done", job={}, finished_at=db.now())
-        _save_version(rid, to, snap, changes, used)
+        if auto and not changes["counts"]["facts"]:
+            _auto_keep(rid, job, frm, now)              # 自動の更新で新しい事実が無い: 版を作らない
+        else:
+            gone_ids = {g["id"] for g in job.get("gone") or []}
+            snap = {i: b for i, b in prev_docs.items() if i not in gone_ids and i in now}
+            snap.update(_snap([now[i] for i in job.get("new") or [] if i in now]))
+            _set_version(rid, to)
+            cur = get(rid)
+            _recompose(cur)
+            update(rid, report=cur["report"], stats=cur["stats"], status="done", job={}, finished_at=db.now())
+            _save_version(rid, to, snap, changes, used)
+    if auto and not changes["counts"]["facts"]:
+        note = f"新しい文書 {len(new_docs)} 件に、報告書に足す事実はありませんでした（版はそのまま）"
+        log(rid, "完了", f"自動の更新: {note}・LLM {used} 回")
+        from . import research_auto
+        research_auto.finished(rid, job, "nochange", frm, changes["counts"], used, note)
+        return
     log(rid, "完了", f"第 {to} 版: 新しい事実 {changes['counts']['facts']} 件・書き直した節 {changes['counts']['renewed']} 件"
         f"・LLM {used} 回（上限 {job.get('allot')} 回）")
+    if auto:
+        from . import research_auto
+        research_auto.finished(rid, job, "updated", to, changes["counts"], used)
+
+
+def _auto_keep(rid: str, job: dict, frm: int, now: dict) -> None:
+    """自動の更新で新しい事実が無かった: 報告書を第 frm 版のままにし、確かめた新しい文書を第 frm 版の範囲の文書に
+    足す（次の更新で「新しい文書」に数えない）。引用を確かめられなかった事実は第 frm 版のものにする。"""
+    to = int(job.get("to") or 0)
+    r = get(rid)
+    row = _version_row(rid, frm)
+    fields = dict(body=row["body"], sources=row["sources"], stats=row["stats"], report=row["report"]) if row else {}
+    prev = job.get("prev") or {}
+    for a in r["plan"].get("aspects") or []:
+        if a["id"] in prev:
+            a["status"] = prev[a["id"]] or "done"
+            a.pop("new_facts", None)
+    db.write("UPDATE research_facts SET version=? WHERE research_id=? AND version=?", (int(frm), rid, to))
+    docs = dict(_version_docs(rid, frm))
+    docs.update(_snap([now[i] for i in job.get("new") or [] if i in now]))
+    db.write("UPDATE research_versions SET docs=? WHERE research_id=? AND n=?",
+             (json.dumps(docs, ensure_ascii=False), rid, int(frm)))
+    _VDOCS.pop((rid, int(frm)), None)
+    update(rid, plan=r["plan"], job={}, status="done", finished_at=db.now(), **fields)
 
 
 def _abort_update(rid: str, note: str, *, error: bool = False) -> None:
@@ -3160,6 +3293,10 @@ def _abort_update(rid: str, note: str, *, error: bool = False) -> None:
         warnings = list(r["warnings"]) + ([note] if error else [])
         update(rid, plan=r["plan"], job={}, status="done", finished_at=db.now(), warnings=warnings, **fields)
     log(rid, "中止", note)
+    if job.get("auto"):
+        from . import research_auto
+        research_auto.finished(rid, job, "error" if error else "stopped", frm, {},
+                               max(0, int(r.get("calls") or 0) - int(job.get("base") or 0)), note)
 
 
 def _update_changes(rid: str, job: dict, calls: int, web: bool) -> dict:
@@ -3570,15 +3707,24 @@ def progress_of(r: dict) -> float:
 
 
 def status_brief() -> dict:
-    """画面の上の段（数秒ごとに読む）向け: 進行中の調査と、この 1 日に終わった調査（終わったらお知らせする）。"""
+    """画面の上の段（数秒ごとに読む）向け: 進行中の調査と、この 1 日に終わった調査（終わったらお知らせする）。
+    auto はこの 1 日の自動の更新の結果（変化があったときだけ知らせる。変化なし・中止は知らせない）。"""
+    from . import research_auto
     rows = db.query("SELECT id,title,theme,status,finished_at FROM research WHERE status IN ('planning','queued','running') "
                     "OR finished_at > ? ORDER BY created_at DESC LIMIT 30", (db.now() - 86400,))
+    auto = research_auto.auto_brief()
+    titles = {r["id"]: r["title"] or r["theme"][:40] for r in rows}
+    for rid in [x for x in auto if x not in titles]:
+        row = db.one("SELECT title,theme FROM research WHERE id=?", (rid,))
+        if row:
+            titles[rid] = row["title"] or row["theme"][:40]
     return {"active": [r["id"] for r in rows if r["status"] in ACTIVE],
             "finished": [{"id": r["id"], "title": r["title"] or r["theme"][:40], "status": r["status"],
-                          "finished_at": r["finished_at"]} for r in rows if r["status"] not in ACTIVE]}
+                          "finished_at": r["finished_at"]} for r in rows if r["status"] not in ACTIVE],
+            "auto": {rid: dict(a, title=titles.get(rid, "")) for rid, a in auto.items() if rid in titles}}
 
 
-def summary_row(r: dict) -> dict:
+def summary_row(r: dict, schedule: dict | None = None) -> dict:
     aspects = r["plan"].get("aspects") or []
     return {"id": r["id"], "title": r["title"], "theme": r["theme"], "status": r["status"],
             "status_label": r["status_label"], "depth": r["depth"], "mode": r["mode"], "form": r["form"],
@@ -3588,13 +3734,16 @@ def summary_row(r: dict) -> dict:
             "items": len(r["plan"].get("items") or []),
             "progress": progress_of(r), "origin": (r.get("origin") or {}).get("kind", ""),
             "writing": bool(r["body"].get("draft")) and r["status"] == "running",
-            "version": int(r.get("version") or 0), "news": int(r.get("news_count") or 0),
+            "version": int(r.get("version") or 0), "news": int(r.get("news_count") or 0), "schedule": schedule,
+            "template": (r.get("origin") or {}).get("title", "") if (r.get("origin") or {}).get("kind") == "template" else "",
             "created_at": r["created_at"], "updated_at": r["updated_at"], "finished_at": r["finished_at"]}
 
 
 def list_all() -> dict:
+    from . import research_auto
     cfg = load_config()
     docs = db.list_docs()
+    scheds = research_auto.schedules_brief()
     rows = []
     for x in db.query("SELECT * FROM research ORDER BY created_at DESC LIMIT 200"):
         r = _row(x)
@@ -3604,14 +3753,17 @@ def list_all() -> dict:
                 r["news_count"] = len(news(r, docs, brief=True)["new"])
             except Exception:  # noqa: BLE001 - 一覧は止めない
                 traceback.print_exc()
-        rows.append(summary_row(r))
+        rows.append(summary_row(r, scheds.get(r["id"])))
     wc = websearch.settings(cfg)
     return {"research": rows, "depths": depth_catalog(cfg), "default_depth": cfg["research"]["depth"],
             "forms": FORMS, "form_hints": FORM_HINTS, "runner": RUNNER.status(),
             "form_limits": {"targets": forms.TARGETS, "items": forms.ITEMS, "events": forms.EVENTS},
             "event_suggest": forms.EVENT_SUGGEST, "generic_items": forms.GENERIC_ITEMS,
             "web": {"enabled": bool(wc.get("enabled")), "engine": wc.get("engine"), "max_urls": websearch.MAX_URLS,
-                    "folder": websearch.FOLDER}}
+                    "folder": websearch.FOLDER},
+            "templates": research_auto.list_templates(),
+            "auto": {"daily_limit": int(cfg["research"].get("auto_daily_limit", 60)),
+                     "used_today": research_auto.usage_today()}}
 
 
 def detail(rid: str) -> dict | None:
@@ -3626,6 +3778,8 @@ def detail(rid: str) -> dict | None:
     aspects = [a for a in r["plan"].get("aspects") or [] if not a.get("skip")]
     r["scope_info"] = folders.describe_scope(r["scope"], docs)
     r["versions"] = versions_brief(rid)
+    from . import research_auto
+    r["schedule"] = research_auto.get_schedule(rid)
     if r["status"] not in ACTIVE and r["version"] >= 1:
         r["news"] = news(r, docs)
     ch = {}

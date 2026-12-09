@@ -30,7 +30,7 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 from docvault import (__version__, config, db, decision_api, entitydict, folders, graph, rag,  # noqa: E402
-                      ragopts, readings, research, speech, websearch)
+                      ragopts, readings, research, research_auto, speech, websearch)
 from docvault.extract import SUPPORTED  # noqa: E402
 from docvault.indexer import ALL_STAGES, INDEXER, register_upload, resume_pending  # noqa: E402
 from docvault.llm import LLM, LLMError  # noqa: E402
@@ -581,6 +581,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"chat": chat, "messages": db.chat_messages(parts[2])})
         elif route == "/api/research":
             self._json(research.list_all())
+        elif self._is_auto_route(parts):
+            self._research_auto("GET", parts, {})
         elif route == "/api/research/prefill":
             try:
                 self._json({"prefill": research.prefill_from_chat((qs.get("chat") or [""])[0],
@@ -726,8 +728,89 @@ class Handler(BaseHTTPRequestHandler):
         if (len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "plan") or \
                 (len(parts) == 5 and parts[:2] == ["api", "research"] and parts[3] == "sections"):
             self._research_post(parts, self._body_json())
+        elif self._is_auto_route(parts):
+            self._research_auto("PUT", parts, self._body_json())
         else:
             self.send_error(404)
+
+    # -- DELETE（ひな形・自動の更新をやめる）---------------------------------
+    def do_DELETE(self) -> None:  # noqa: N802
+        route = urlparse(self.path).path
+        if not self._authorized():
+            self._json({"error": "アクセストークンが必要です"}, 401)
+            return
+        parts = [unquote(p) for p in route.strip("/").split("/")]
+        if self._is_auto_route(parts):
+            self._research_auto("DELETE", parts, {})
+        else:
+            self.send_error(404)
+
+    @staticmethod
+    def _is_auto_route(parts: list[str]) -> bool:
+        """調査のひな形（/api/research/templates…）と自動の更新（/api/research/{id}/schedule・/template）。"""
+        if parts[:2] != ["api", "research"] or len(parts) < 3:
+            return False
+        return parts[2] == "templates" or (len(parts) == 4 and parts[3] in ("schedule", "template"))
+
+    def _research_auto(self, method: str, parts: list[str], body: dict) -> None:
+        """ひな形: 一覧（GET /templates）・報告書から作る／読み込む（POST /templates）・最初のひな形を入れ直す
+        （POST /templates/restore）・使う（POST /templates/{id}/use）・名前を変える（PUT /templates/{id}）・
+        消す（DELETE /templates/{id}）・書き出す（GET /templates/{id}/export）・報告書から作る下書き
+        （GET /{id}/template）。自動の更新: 付ける・変える（PUT /{id}/schedule）・やめる（DELETE /{id}/schedule）。"""
+        try:
+            if parts[2] == "templates":
+                tid = parts[3] if len(parts) >= 4 else ""
+                action = parts[4] if len(parts) >= 5 else ""
+                if method == "GET" and not tid:
+                    self._json({"templates": research_auto.list_templates()})
+                elif method == "GET" and action == "export":
+                    name, data = research_auto.export_template(tid)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(name)}")
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif method == "POST" and not tid:
+                    if isinstance(body.get("import"), dict):
+                        t = research_auto.import_template(body["import"])
+                    else:
+                        t = research_auto.template_from_report(str(body.get("from") or ""), body)
+                    self._json({"template": t, "templates": research_auto.list_templates()})
+                elif method == "POST" and tid == "restore":
+                    n = research_auto.restore_builtins()
+                    self._json({"added": n, "templates": research_auto.list_templates()})
+                elif method == "POST" and action == "use":
+                    self._json({"research": research_auto.use_template(tid, body)})
+                elif method == "PUT" and tid and not action:
+                    t = research_auto.rename_template(tid, str(body.get("name") or ""))
+                    self._json({"template": t, "templates": research_auto.list_templates()})
+                elif method == "DELETE" and tid and not action:
+                    research_auto.delete_template(tid)
+                    self._json({"ok": True, "templates": research_auto.list_templates()})
+                else:
+                    self._json({"error": "不明な操作です"}, 400)
+                return
+            rid, action = parts[2], parts[3]
+            if action == "template" and method == "GET":
+                self._json({"draft": research_auto.template_draft(rid)})
+            elif action == "schedule" and method == "GET":
+                self._json({"schedule": research_auto.get_schedule(rid)})
+            elif action == "schedule" and method == "PUT":
+                research_auto.set_schedule(rid, body)
+                self._json({"research": research.detail(rid)["research"]})
+            elif action == "schedule" and method == "DELETE":
+                research_auto.delete_schedule(rid)
+                self._json({"research": research.detail(rid)["research"]})
+            else:
+                self._json({"error": "不明な操作です"}, 400)
+        except research_auto.NeedConfirm as e:      # 画面で確かめてもらう（エラーではないので 200）
+            self._json({"need_confirm": True, "message": str(e)})
+        except LookupError as e:
+            self._json({"error": str(e)}, 404)
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
 
     # -- POST ---------------------------------------------------------
     def do_POST(self) -> None:  # noqa: N802
@@ -825,6 +908,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "検索語を入れてください"}, 400)
             else:
                 self._json(websearch.try_search(cfg, query))
+        elif self._is_auto_route(parts):
+            self._research_auto("POST", parts, body)
         elif route == "/api/research" or (len(parts) in (4, 5, 6) and parts[:2] == ["api", "research"]):
             self._research_post(parts, body)
         elif route == "/api/chats":
@@ -965,6 +1050,7 @@ def startup() -> None:
     n = research.resume()
     if n:
         print(f"  中断していた調査を続きから進めます（{n} 件）")
+    research_auto.start_scheduler()       # 報告書の自動の更新（止まっていた間の予定は、ここで 1 回だけ）
 
 
 class Server(ThreadingHTTPServer):
