@@ -125,6 +125,7 @@
             <div class="rs-steps" aria-label="調査の流れ"><span class="on">① 依頼</span><span>② 計画の確認</span><span>③ 調査</span><span>④ 報告書</span></div>
             <h2 class="rs-ask">何を調べますか</h2>
             <div class="rs-origin hidden" id="rs-origin"></div>
+            <div class="rs-tpls hidden" id="rs-tpls" role="group" aria-label="ひな形から始める"></div>
             <textarea id="rs-theme" rows="2" placeholder="例: SkyEdge S-2 の品質問題の経緯と対策" aria-label="調べるテーマ"></textarea>
             <div class="rs-examples" id="rs-examples"></div>
             <div class="field-label">報告書の形</div>
@@ -443,6 +444,19 @@
           <div><label class="field-label" for="rc-calls_deep">深い: 上限（回）</label><input type="number" id="rc-calls_deep" min="4" max="200"></div>
         </div>
         <p class="hint" id="rc-note"></p>
+        <label class="field-label" for="rc-auto_daily_limit">自動の更新: 1 日に使う LLM の回数の上限（すべての報告書の合計）</label>
+        <input type="number" id="rc-auto_daily_limit" min="0" max="1000" class="rc-num">
+        <p class="hint">超える分は翌日に回します。1 回の自動の更新は、深さの上限の半分まで使います（観点ごとに 1 回読む分と執筆の分は下回りません。新しい文書が無ければ 0 回）。</p>
+        <div class="field-label" id="rc-tpl-label">ひな形</div>
+        <p class="hint">依頼の画面の「ひな形から始める」に、最近使った順に 6 つまで並びます。書き出したファイルには、範囲のフォルダ名と観点だけが入ります
+          （文書の中身・集めた事実は入りません）。人に渡して読み込んでもらえます。</p>
+        <ul class="rc-tpls" id="rc-tpls" aria-labelledby="rc-tpl-label"></ul>
+        <div class="row gap-s wrap">
+          <button class="btn small" id="rc-tpl-import" type="button">ファイルから読み込む…</button>
+          <input type="file" id="rc-tpl-file" accept=".json,application/json" hidden>
+          <button class="btn small" id="rc-tpl-restore" type="button" title="最初から入れてある 3 つ（顧客の概要・製品の比較・不具合の経緯）のうち、消したものを入れ直します">最初のひな形を入れ直す</button>
+          <span class="hint" id="rc-tpl-msg" role="status"></span>
+        </div>
       </div>
       <div class="card" id="web-card">
         <h2>外部の事実（Web）</h2>
@@ -560,6 +574,57 @@
       <span class="spacer"></span>
       <button class="btn" id="sp-close">キャンセル</button>
     </div>
+  </div>
+</div>
+
+<!-- 調査のひな形: 使う（空欄だけを入れる）・報告書から作る -->
+<div class="modal hidden" id="tpl-modal" role="dialog" aria-modal="true" aria-labelledby="tpl-title">
+  <div class="modal-box tpl-box">
+    <h2 id="tpl-title">ひな形で始める</h2>
+    <div id="tpl-body"></div>
+    <div class="warn-text" id="tpl-msg" role="status"></div>
+    <div class="row gap wrap top-space">
+      <button class="btn primary" id="tpl-ok" type="button">計画の確認へ</button>
+      <span class="spacer"></span>
+      <button class="btn" id="tpl-cancel" type="button">やめる</button>
+    </div>
+  </div>
+</div>
+
+<!-- 報告書の自動の更新: 間隔・時刻・Web・置き場 -->
+<div class="modal hidden" id="sched-modal" role="dialog" aria-modal="true" aria-labelledby="sc-title">
+  <div class="modal-box tpl-box">
+    <h2 id="sc-title">自動で更新する</h2>
+    <p class="hint" id="sc-lead"></p>
+    <div class="field-label" id="sc-every-label">間隔</div>
+    <div class="rs-seg" id="sc-every" role="radiogroup" aria-labelledby="sc-every-label">
+      <button type="button" role="radio" data-every="daily">毎日</button><button type="button" role="radio" data-every="weekly">毎週</button><button type="button" role="radio" data-every="monthly">毎月</button>
+    </div>
+    <div class="row gap-s wrap sc-when">
+      <select id="sc-weekday" aria-label="曜日"><option value="0">月曜</option><option value="1">火曜</option><option value="2">水曜</option><option value="3">木曜</option><option value="4">金曜</option><option value="5">土曜</option><option value="6">日曜</option></select>
+      <select id="sc-day" aria-label="日"></select>
+      <input type="time" id="sc-time" aria-label="時刻" value="08:00" step="300">
+      <span class="sc-next" id="sc-next" role="status"></span>
+    </div>
+    <label class="check" id="sc-web-row"><input type="checkbox" id="sc-web"> <span id="sc-web-text"></span></label>
+    <label class="check"><input type="checkbox" id="sc-export-on"> 更新のたびに、決めたフォルダへ <span id="sc-export-what">Word</span> を置く</label>
+    <div class="sc-export hidden" id="sc-export">
+      <input type="text" id="sc-dir" placeholder="例: C:\Users\yamada\Documents\報告書" aria-label="置き場のフォルダ" aria-describedby="sc-dir-note">
+      <div class="hint" id="sc-dir-note">この PC のフォルダ（共有フォルダも可）。ファイル名に版と日付を入れ、同じ名前があっても上書きしません。</div>
+    </div>
+    <div class="sc-confirm hidden" id="sc-confirm">
+      <div class="warn-text" id="sc-confirm-text"></div>
+      <label class="check"><input type="checkbox" id="sc-confirm-ok"> 社外秘の扱いに合うフォルダです</label>
+    </div>
+    <ul class="sc-notes" id="sc-notes"></ul>
+    <div class="warn-text" id="sc-msg" role="status"></div>
+    <div class="row gap wrap top-space">
+      <button class="btn primary" id="sc-ok" type="button">この予定で自動にする</button>
+      <button class="btn danger hidden" id="sc-off" type="button">自動の更新をやめる</button>
+      <span class="spacer"></span>
+      <button class="btn" id="sc-cancel" type="button">閉じる</button>
+    </div>
+    <div id="sc-hist"></div>
   </div>
 </div>
 

@@ -111,6 +111,8 @@ DEFAULT_CONFIG: dict = {
         "calls_shallow": 10,
         "calls_standard": 26,
         "calls_deep": 42,
+        # 自動の更新（v0.17.0）: 1 日に使う LLM の回数の合計の上限（超える分は翌日に回す）
+        "auto_daily_limit": 60,
         # 外部の事実（v0.14.0）: 社内の資料に無い事実を Web と依頼で渡した URL から補う。外へ出るのは検索語と URL だけ。
         # engine: duckduckgo（ddgs が入っていればそれ。Deep Research Tool と同じ）/ searxng（社内の SearXNG）。
         # use_proxy・proxy_url: 空なら環境変数、無ければ Windows のシステムのプロキシ。
@@ -319,6 +321,10 @@ def save_config(update: dict) -> dict:
                 val = _clamp(research[key], 4, 200, int)
                 if val is not None:
                     cfg["research"][key] = val
+        if "auto_daily_limit" in research:
+            val = _clamp(research["auto_daily_limit"], 0, 1000, int)
+            if val is not None:
+                cfg["research"]["auto_daily_limit"] = val
         web = research.get("web")
         if isinstance(web, dict):
             dst = cfg["research"]["web"]
