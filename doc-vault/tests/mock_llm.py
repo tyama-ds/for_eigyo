@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KNOWN_ENTITIES = [
@@ -20,6 +21,10 @@ WEB_TITLES = ("概要", "品質")     # 計画で「社内＋Web」にする観�
 EMBED_DIM = 48
 REQUESTS: list[dict] = []          # テストから送信内容を検査するための記録
 FACT_NUMS = [True]                 # 調査の執筆で、文の終わりに事実の番号 {F3} を付けるか（False: 付けない LLM）
+NEAR = [False]                     # 事実の抜き出しで、一字だけ言い換えた引用・数字を変えた引用を混ぜる（近い引用）
+DELAY = [0.0]                      # 調査の呼び出しごとに待つ秒数（点検: 遅い LLM）
+BROKEN_EVERY = [0]                 # 事実の抜き出しの N 回に 1 回、JSON の無い答えを返す（点検: 形の崩れ）
+_EXTRACTS = [0]
 
 
 def embed_vector(text: str) -> list[float]:
@@ -34,6 +39,12 @@ def embed_vector(text: str) -> list[float]:
 def respond(prompt: str) -> str:
     m = re.search(r"\[TASK:([a-z0-9_]+)\]", prompt)
     task = m.group(1) if m else ""
+    if task.startswith("research_") and DELAY[0]:
+        time.sleep(DELAY[0])
+    if task.startswith("research_extract") and BROKEN_EVERY[0]:
+        _EXTRACTS[0] += 1
+        if _EXTRACTS[0] % BROKEN_EVERY[0] == 0:
+            return "すみません、うまくまとめられませんでした。もう一度お願いします。"
     if task == "graph_extract":
         body = prompt.split("# テキスト", 1)[-1]
         found = [(n, t) for n, t in KNOWN_ENTITIES if n in body]
@@ -175,9 +186,32 @@ def research_extract(prompt: str) -> str:
             facts.append({"i": int(num), "claim": best, "quote": best})
     if parts:
         facts.append({"i": 1, "claim": "作り話の事実", "quote": FAKE_QUOTE})
+    if NEAR[0]:
+        facts += near_facts(parts)
     follow = "（追加の検索の結果です）" in prompt
     return json.dumps({"facts": facts, "missing": "" if follow else "詳しい経緯",
                        "query": "" if follow else q.strip().splitlines()[0][:30] + " 経緯"}, ensure_ascii=False)
+
+
+def near_facts(parts) -> list[dict]:
+    """近い引用: 段落の長い文の語尾を言い換えた引用（「た。」→「ました。」。使う）と、文の数字を 1 つ変えた引用（落とす）。"""
+    out = []
+    for num, text in parts:
+        sents = [x.strip() for x in re.split(r"(?<=[。！？])|\n", text)
+                 if len(x.strip()) >= 24 and x.strip().endswith("。") and not re.match(r"[）)(（#\-・|]", x.strip())]
+        plain = [x for x in sents if not re.search(r"\d|な[いくかし]|ませ|ず|未|不|無|非", x)]
+        plain.sort(key=lambda x: not x.endswith("た。"))
+        if plain and not any(f["claim"].startswith("近い:") for f in out):
+            x = plain[0]
+            q = x[:-2] + "ました。" if x.endswith("た。") else x[:-1] + "とのこと。"     # 語尾だけの言い換え
+            out.append({"i": int(num), "claim": "近い:" + x[:20], "quote": q})
+        nums = [x for x in sents if re.search(r"\d", x)]
+        if nums and not any(f["claim"].startswith("数字:") for f in out):
+            x = nums[0]
+            d = re.search(r"\d", x)
+            out.append({"i": int(num), "claim": "数字:" + x[:20],
+                        "quote": x[:d.start()] + str((int(d.group()) + 1) % 10) + x[d.end():]})
+    return out
 
 
 COMPARE_ITEMS = ["給電方式", "通信距離", "保証期間", "不具合"]

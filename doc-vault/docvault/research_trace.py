@@ -489,12 +489,18 @@ def check(rid: str, fid: str, action: str, by: str = "") -> dict:
                 raise ValueError("元の文書が範囲から無くなった事実は使えません")
             if f.get("checked_at"):
                 return {"fact": f["id"], "changed": False}
+            near = (f.get("data") or {}).get("near")
+            if near and near.get("span"):      # 近い引用: 載せる引用は本文の言葉にする（LLM の言葉は near.llm に残る）
+                set_marks(fid, quote=near["span"])
             set_marks(fid, verified=1, checked_by=name, checked_at=t)
             ref = R.ensure_source(rid, f)          # 次の書き直しで引用できるように、出典の一覧に入れる
             text = f"{name} が、確かめで落ちた事実「{f['claim'][:40]}」を資料と見比べて使うことにしました（{ref}）"
         elif action == "unadopt":
             if not f.get("checked_at"):
                 raise ValueError("人が確かめて使った事実ではありません")
+            near = (f.get("data") or {}).get("near")
+            if near and near.get("llm") and not near.get("used"):
+                set_marks(fid, quote=near["llm"])
             set_marks(fid, verified=0, checked_by="", checked_at=0)
             text = f"{name} が、事実「{f['claim'][:40]}」を使うのを取り消しました"
         elif action == "wrong":            # 観点の間で重なった同じ事実にも付ける（どれかが残ると材料に戻るため）

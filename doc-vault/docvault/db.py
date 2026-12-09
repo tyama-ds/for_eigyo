@@ -360,6 +360,34 @@ CREATE TABLE IF NOT EXISTS research_auto_usage (
   day TEXT PRIMARY KEY,
   calls INTEGER NOT NULL DEFAULT 0
 );
+-- 調査が LLM を呼んだ記録（v0.19.0）: 何の仕事か・かかった秒数（枠の待ちを除く）・読み直し（待てば通るエラーの
+-- やり直し）・送った字数と返った字数・形（'' 崩れなし / salvaged 途中まで取り出した / cut 上限で切れた /
+-- unreadable JSON が読めない / error 呼べなかった）
+CREATE TABLE IF NOT EXISTS research_calls (
+  research_id TEXT NOT NULL,
+  at REAL NOT NULL,
+  task TEXT NOT NULL DEFAULT '',
+  seconds REAL NOT NULL DEFAULT 0,
+  retries INTEGER NOT NULL DEFAULT 0,
+  sent INTEGER NOT NULL DEFAULT 0,
+  got INTEGER NOT NULL DEFAULT 0,
+  shape TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_rc_research ON research_calls(research_id, at);
+-- 実際の LLM の点検（v0.19.0・research_check.py）: フォルダとひな形で浅い調査を流し、数字とおすすめを残す
+CREATE TABLE IF NOT EXISTS research_selftests (
+  id TEXT PRIMARY KEY,
+  folder TEXT NOT NULL DEFAULT '',
+  templates TEXT NOT NULL DEFAULT '[]',
+  research_ids TEXT NOT NULL DEFAULT '[]',
+  llm TEXT NOT NULL DEFAULT '{}',
+  result TEXT NOT NULL DEFAULT '{}',
+  applied TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'running',
+  created_at REAL NOT NULL,
+  finished_at REAL NOT NULL DEFAULT 0
+);
 """
 
 _local = threading.local()

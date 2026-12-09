@@ -449,6 +449,14 @@
         <label class="field-label" for="rc-auto_daily_limit">自動の更新: 1 日に使う LLM の回数の上限（すべての報告書の合計）</label>
         <input type="number" id="rc-auto_daily_limit" min="0" max="1000" class="rc-num">
         <p class="hint">超える分は翌日に回します。1 回の自動の更新は、深さの上限の半分まで使います（観点ごとに 1 回読む分と執筆の分は下回りません。新しい文書が無ければ 0 回）。</p>
+        <div class="two">
+          <div><label class="field-label" for="rc-batch">事実の抜き出し 1 回で LLM に渡す段落の数</label>
+            <select id="rc-batch"><option value="6">6（既定）</option><option value="5">5</option><option value="4">4</option><option value="3">3（答えが崩れやすい LLM）</option></select></div>
+          <div><label class="field-label" for="rc-auto_time">自動の更新を付けるときの時刻</label>
+            <input type="text" id="rc-auto_time" class="rc-num" placeholder="8:00" inputmode="numeric" maxlength="5"></div>
+        </div>
+        <label class="check"><input type="checkbox" id="rc-fact_nums"> 節を書くとき、文の末尾に使った事実の番号を LLM に頼む（頼まないときは、文の出典の番号から根拠の事実を推定します）</label>
+        <p class="hint">この 3 つは、下の「実際の LLM で点検する」のおすすめを押しても変わります。</p>
         <div class="field-label" id="rc-tpl-label">ひな形</div>
         <p class="hint">依頼の画面の「ひな形から始める」に、最近使った順に 6 つまで並びます。書き出したファイルには、範囲のフォルダ名と観点だけが入ります
           （文書の中身・集めた事実は入りません）。人に渡して読み込んでもらえます。</p>
@@ -459,6 +467,21 @@
           <button class="btn small" id="rc-tpl-restore" type="button" title="最初から入れてある 3 つ（顧客の概要・製品の比較・不具合の経緯）のうち、消したものを入れ直します">最初のひな形を入れ直す</button>
           <span class="hint" id="rc-tpl-msg" role="status"></span>
         </div>
+      </div>
+      <div class="card" id="ck-card">
+        <h2>実際の LLM で点検する</h2>
+        <p class="hint">保存してある LLM の設定で、調査を深さ「浅い」で流し、<b>LLM 1 回の時間・答えの形の崩れ・引用の落ち方</b>を数字で見ます。
+          ひな形 1 つで LLM を 10〜12 回使います（ローカル LLM で数分）。終わると数字から設定の見直し（おすすめ）を出します。押したときだけ設定が変わります。
+          作った報告書は、調査の一覧に「点検:」の題名で残ります。</p>
+        <label class="field-label" for="ck-folder">調べるフォルダ（実際に使う資料のフォルダを選んでください）</label>
+        <select id="ck-folder"></select>
+        <div class="field-label" id="ck-tpl-label">ひな形（いくつか続けて流すと、数字が 1 つのテーマに偏りません）</div>
+        <div class="ck-tpls" id="ck-tpls" role="group" aria-labelledby="ck-tpl-label"></div>
+        <div class="row gap-s wrap ck-run-row">
+          <button class="btn primary" id="ck-run" type="button">点検する</button>
+          <span class="hint" id="ck-msg" role="status"></span>
+        </div>
+        <div id="ck-result" aria-live="polite"></div>
       </div>
       <div class="card" id="web-card">
         <h2>外部の事実（Web）</h2>
