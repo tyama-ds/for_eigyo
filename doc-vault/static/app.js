@@ -2391,7 +2391,7 @@ function renderResearchHead() {
   $("#rs-head").innerHTML = `
     <div class="row wrap gap-s"><h2 class="rs-title">${esc(r.title || r.theme)}</h2>
       <span class="rs-st st-${esc(r.status)}">${esc(r.status_label)}${r.queue_position ? `（${r.queue_position} 番目）` : ""}</span>
-      ${r.sensitivity === "public" ? sensBadge("public") : '<span class="badge internal" title="社外秘の資料を含みます。書き出した Word・Markdown にも印が入ります">社外秘</span>'}
+      ${r.sensitivity === "public" ? sensBadge("public") : '<span class="badge internal" title="社外秘の資料を含みます。書き出したファイル（Word・Excel・PowerPoint・共有用の HTML・Markdown）にも印が入ります">社外秘</span>'}
       ${o.kind === "chat" ? `<button class="link-btn" type="button" data-open-chat="${esc(o.chat_id)}" title="元の相談を開く">💬 相談「${esc(clip(o.title || "", 20))}」から</button>` : ""}
       ${o.kind === "template" ? `<span class="muted" title="ひな形から始めた調査">🧩 ひな形「${esc(clip(o.title || "", 20))}」から</span>` : ""}
       ${(r.versions || []).length >= 2 && r.report ? `<span class="rs-ver"><select id="rs-ver-sel" aria-label="報告書の版（前の版は読むだけ）">${rsVerOptions(r, rs.ver && rs.ver.mode === "old" ? rs.ver.n : r.version)}</select>
@@ -3418,6 +3418,8 @@ function renderVersionView() {            // 前の版（読むだけ）と、�
         <span class="spacer"></span>
         <a class="btn small" href="/api/research/${id}/export?format=docx${q}" download>Word</a>
         ${rsForm(r) === "compare" ? `<a class="btn small" href="/api/research/${id}/export?format=xlsx${q}" download>Excel</a>` : ""}
+        <a class="btn small" href="/api/research/${id}/export?format=html${q}" download data-share="html" data-secret="${r.sensitivity === "public" ? 0 : 1}" title="ブラウザで開くだけで、文から根拠をたどれる 1 つのファイル">共有用の HTML</a>
+        ${((d.body || {}).sections || []).length ? `<a class="btn small" href="/api/research/${id}/export?format=pptx${q}" download>PowerPoint</a>` : ""}
         <a class="btn small" href="/api/research/${id}/export?format=md${q}" download>Markdown</a>
         <button class="btn small" type="button" data-diff="${d.n}:${r.version}">いまの版と比べる</button>
         <button class="btn primary small" type="button" id="rs-ver-back">いまの版に戻る</button></div>
@@ -3477,7 +3479,7 @@ function renderResearchReport() {
       <a class="btn primary" href="/api/research/${id}/export?format=docx" download title="見出し・目次・出典の表つきの Word（.docx）">Word で書き出す</a>
       ${form === "compare" ? `<a class="btn" href="/api/research/${id}/export?format=xlsx" download title="シート「比較表」（値と出典・食い違いと空のマスに色）と「出典」の Excel（.xlsx）">Excel で書き出す</a>` : ""}
       <span class="rs-dd"><button class="btn" type="button" id="rs-fmt" aria-haspopup="menu" aria-expanded="false">ほかの形式 ▾</button>
-        <span class="rs-dd-menu hidden" id="rs-fmt-menu" role="menu"><a role="menuitem" href="/api/research/${id}/export?format=md" download>Markdown（.md）</a></span></span>
+        <span class="rs-dd-menu hidden" id="rs-fmt-menu" role="menu">${rsShareLinks(r, "")}<a role="menuitem" href="/api/research/${id}/export?format=md" download>Markdown（.md）<small>見出しと出典つきの文字だけ</small></a></span></span>
       <button class="btn" type="button" id="rs-to-chat" title="報告書で引用した資料を範囲にして、相談で続けて質問します">💬 この報告書について相談</button>
       <button class="btn" type="button" id="rs-add-open" aria-expanded="false" aria-controls="rs-addpanel" ${busy ? 'disabled title="調べ直しが終わってから足せます"' : 'title="終わった調査に足して、その分だけ調べます（ほかの節と事実はそのまま）"'}>${addLabel}</button>
       <span class="spacer"></span>
@@ -3489,10 +3491,10 @@ function renderResearchReport() {
     <div class="rs-addpanel hidden" id="rs-addpanel"></div>
     <div class="rs-statline muted" id="rs-statline"></div>
     <div id="rs-lg-band">${rsLedgerBand()}</div>
-    ${rsSentHtml()}${rsCallsHtml()}
+    ${rsSentHtml()}${rsCallsHtml()}<div id="rs-exp-wrap">${rsExportsHtml()}</div>
     ${(r.warnings || []).length ? `<div class="rs-warn">${r.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join("")}</div>` : ""}
     ${r.status === "failed" ? `<p class="warn-text">調査は途中で失敗しました。集めた事実で作った報告書です。${esc(r.error || "")}</p>` : ""}
-    ${r.sensitivity === "public" ? "" : '<div class="rs-secret">【社外秘】この報告書は社外秘の資料を含みます。社外へ出さないでください（書き出した Word・Markdown にも印が入ります）。</div>'}
+    ${r.sensitivity === "public" ? "" : '<div class="rs-secret">【社外秘】この報告書は社外秘の資料を含みます。社外へ出さないでください（書き出した Word・Excel・PowerPoint・共有用の HTML・Markdown にも印が入ります）。</div>'}
     <div id="rs-view-body"></div>`;
   renderJobBand(); renderAddPanel(); renderUpdateBand();
   rsRenderStatline();
@@ -3549,6 +3551,14 @@ function rsSentHtml() {                   // 外へ送ったもの（検索語�
         <td class="nowrap">${esc(clip(title[x.aspect] || (x.aspect ? "" : "依頼の資料"), 14))}</td>
         <td class="rs-sent-v">${x.kind === "fetch" || x.kind === "skipped" ? `<a href="${esc(x.value)}" target="_blank" rel="noopener noreferrer">${esc(clip(x.value, 80))}</a>` : esc(x.value)}${x.engine ? ` <span class="muted">（${esc(x.engine === "searxng" ? "SearXNG" : "DuckDuckGo")}）</span>` : ""}</td>
         <td class="reason">${out ? "送っていない" : x.ok ? "✅" : "❌"} ${esc(x.note || "")}</td></tr>`; }).join("")}</table></div></details>`;
+}
+
+function rsExportsHtml() {                // 書き出した記録（v0.21.0）: 誰が・いつ・どの形式で
+  const list = rs.detail.exports || [];
+  if (!list.length) return "";
+  return `<details class="rs-more rs-exports" id="rs-exports" ${rs.expOpen ? "open" : ""}><summary>📤 書き出した記録: ${list.length} 回（最後 ${esc(fmtDate(list[list.length - 1].at).slice(5, 16))}）</summary>
+    <div class="rd-log"><table class="log-table">${list.slice().reverse().map((x) => `<tr><td class="nowrap">${esc(fmtDate(x.at).slice(0, 16))}</td>
+      <td class="reason">${esc(x.text)}</td></tr>`).join("")}</table></div></details>`;
 }
 
 const RS_SHAPE = { salvaged: "途中まで取り出した", cut: "上限で切れた", unreadable: "JSON が読めない", error: "呼べなかった" };
@@ -4465,6 +4475,7 @@ $("#rs-body").addEventListener("focusout", (ev) => {
 $("#rs-body").addEventListener("toggle", (ev) => {
   const d = ev.target;
   if (d.id === "rs-sent") rs.sentOpen = d.open;
+  if (d.id === "rs-exports") rs.expOpen = d.open;
   if (d.id === "rs-calls") { rs.callsOpen = d.open; if (d.open) rsLoadCalls(); }
   if (d.classList && d.classList.contains("rs-asp")) { if (d.open) rs.openAspects.add(d.dataset.aid); else rs.openAspects.delete(d.dataset.aid); }
 }, true);
@@ -4509,6 +4520,100 @@ function rsFmtMenu(open) {
   $("#rs-fmt").setAttribute("aria-expanded", String(show));
   if (show) m.querySelector("a").focus();
 }
+
+// ---- 根拠つきで渡す（v0.21.0）: 共有用の HTML・PowerPoint。書き出したことは誰が・いつを調査の記録に残す
+function rsShareLinks(r, q) {             // 「ほかの形式」の共有用の HTML と PowerPoint
+  const id = esc(r.id), secret = r.sensitivity === "public" ? 0 : 1;
+  const secs = ((r.body || {}).sections || []).length;
+  return `<a role="menuitem" href="/api/research/${id}/export?format=html${q}" download data-share="html" data-secret="${secret}">共有用の HTML（根拠つき）<small>Doc Vault の無い人も、ブラウザで文から根拠をたどれる</small></a>
+    ${secs ? `<a role="menuitem" href="/api/research/${id}/export?format=pptx${q}" download>PowerPoint（.pptx）<small>節ごとに 1 枚・文ごとの出典はノートに</small></a>` : ""}`;
+}
+
+function rsExportHref(href) {             // 書き出しのリンクに「誰が」を足す（根拠の欄で入れた確かめた人の名前）
+  const who = rsChecker();
+  const h = href.replace(/[?&]by=[^&]*/, "");
+  return who ? `${h}${h.includes("?") ? "&" : "?"}by=${encodeURIComponent(who)}` : h;
+}
+
+function rsDownload(href) {
+  const a = document.createElement("a");
+  a.href = href; a.download = ""; a.hidden = true;
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+const share = { href: "", back: null };
+async function rsShareOpen(href, back) {   // 社外秘の報告書を共有用の HTML で書き出す前の確かめ
+  const m = $("#share-modal");
+  const id = (/\/api\/research\/([^/]+)\/export/.exec(href) || [])[1] || "";
+  const ver = (/[?&]version=(\d+)/.exec(href) || [])[1] || "";
+  share.href = href; share.back = back || null;
+  $("#sh-body").innerHTML = '<p class="hint">確かめています…</p>';
+  $("#sh-msg").textContent = "";
+  $$("#sh-with, #sh-without").forEach((b) => { b.disabled = true; });
+  m.classList.remove("hidden");
+  $("#sh-cancel").focus();
+  const c = await api(`/api/research/${encodeURIComponent(id)}/export/check${ver ? `?version=${ver}` : ""}`);
+  if (c.error) { $("#sh-msg").textContent = c.error; return; }
+  const who = rsChecker();
+  $("#sh-body").innerHTML = `
+    <div class="sh-count" role="status">${c.secret_quotes
+      ? `社外秘の文書の引用が <b>${c.secret_quotes}</b> 件入ります`
+      : "社外秘の報告書です（社外秘の文書の引用は入りません）"}</div>
+    <ul class="sh-notes">
+      <li>文 ${c.sentences} 件${c.cells ? `・表のマス ${c.cells} 件` : ""}から、事実 ${c.facts} 件の根拠（引用・文書の名前と場所）をたどれます。</li>
+      <li>引用には、その前後 200 文字までの本文が付きます。文書そのものは入りません。</li>
+      <li>ファイル名・先頭・各節の上に【社外秘】が入ります。社外へ出さないでください。</li>
+      <li>「引用を入れない」にすると、社内の文書の引用と前後の本文を入れず、文書の名前と場所だけにします（外部のページの引用は残ります）。</li>
+      <li>書き出したことは調査の記録に残ります（${who ? `名前「${esc(who)}」` : "名前は根拠の欄の「確かめた人」で変えられます。いまはこの PC のログイン名"}・日時・引用を入れたか）。</li>
+    </ul>${c.versions >= 2 ? `<p class="hint">第 ${c.version} 版を書き出します。</p>` : ""}`;
+  $$("#sh-with, #sh-without").forEach((b) => { b.disabled = false; });
+  $("#sh-with").focus();
+}
+
+function rsShareClose() {
+  $("#share-modal").classList.add("hidden");
+  (share.back && document.contains(share.back) ? share.back : $("#rs-fmt"))?.focus();
+  share.href = ""; share.back = null;
+}
+
+function rsShareGo(quotes) {
+  const href = share.href.replace(/[?&]quotes=[^&]*/, "") + (quotes ? "" : "&quotes=0");
+  rsShareClose();
+  rsDownload(rsExportHref(href));
+  toast(quotes ? "共有用の HTML を書き出しました（社外秘の引用を含みます）" : "共有用の HTML を書き出しました（社内の引用は入れていません）");
+  rsAfterExport();
+}
+
+function rsAfterExport() {                 // 書き出しの記録を、開いている調査の記録へ読み直す
+  const id = rs.detail?.research?.id;
+  if (!id) return;
+  setTimeout(async () => {
+    if (rs.detail?.research?.id !== id) return;
+    const d = await api(`/api/research/${encodeURIComponent(id)}`);
+    if (d.error || rs.detail?.research?.id !== id) return;
+    rs.detail.log = d.log; rs.detail.exports = d.exports;
+    const box = $("#rs-exp-wrap");
+    if (box) box.innerHTML = rsExportsHtml();
+  }, 1200);
+}
+
+document.addEventListener("click", (ev) => {
+  const a = ev.target.closest && ev.target.closest('a[href^="/api/research/"][href*="/export?"]');
+  if (!a) return;
+  rsFmtMenu(false);
+  if (a.dataset.share === "html" && a.dataset.secret === "1") {
+    ev.preventDefault();
+    rsShareOpen(a.getAttribute("href"), a.closest("#rs-fmt-menu") ? $("#rs-fmt") : a);
+    return;
+  }
+  a.setAttribute("href", rsExportHref(a.getAttribute("href")));
+  rsAfterExport();
+});
+$("#sh-with").addEventListener("click", () => rsShareGo(true));
+$("#sh-without").addEventListener("click", () => rsShareGo(false));
+$("#sh-cancel").addEventListener("click", rsShareClose);
+$("#share-modal").addEventListener("keydown", (ev) => { if (ev.key === "Escape") rsShareClose(); });
+$("#share-modal").addEventListener("click", (ev) => { if (ev.target.id === "share-modal") rsShareClose(); });
 
 // ---- 相談とのつながり: 相談の回答 →「詳しく調べる」、報告書 →「この報告書について相談」
 async function researchFromChat(messageId) {

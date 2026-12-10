@@ -319,6 +319,12 @@ def logs(rid: str, limit: int = 300) -> list[dict]:
     return [dict(r) for r in rows][-limit:]
 
 
+def exports_of(rid: str) -> list[dict]:
+    """書き出した記録（誰が・いつ・どの形式で。v0.21.0）。調査の記録の「書き出し」の行だけ（古い順）。"""
+    return [dict(r) for r in db.query("SELECT at,stage,text FROM research_log WHERE research_id=? AND stage='書き出し' "
+                                      "ORDER BY at, rowid", (rid,))]
+
+
 def facts_of(rid: str, *, verified: bool | None = True, excluded: bool | None = False,
              wrong: bool | None = None) -> list[dict]:
     """事実。既定は引用を確かめた分（人が確かめて使うと決めた分を含む）で、人が節から外した事実（元の文書が範囲から
@@ -4105,7 +4111,7 @@ def detail(rid: str) -> dict | None:
         trace.attach(r, facts)          # 文ごとの事実・節ごとの確かさ（LLM 0 回）
     aid_of = {a["title"]: a["id"] for a in r["plan"].get("aspects") or []}
     ext = websearch.external_docs({f["doc_id"] for f in facts if f.get("origin") == "web"})
-    return {"research": r, "log": logs(rid), "sent": sent_of(rid),
+    return {"research": r, "log": logs(rid), "sent": sent_of(rid), "exports": exports_of(rid),
             "facts": [{"id": f["id"], "aspect": f["aspect"], "claim": f["claim"], "quote": f["quote"],
                        "verified": f["verified"], "dup": f["verified"] and not f["excluded"] and f["id"] not in used,
                        "version": f["version"], "new": f["version"] == newest, "excluded": f["excluded"],
