@@ -112,6 +112,8 @@
     <div class="chat-layout">
       <aside class="chat-list rs-list">
         <button class="btn primary wide" id="rs-new">＋ 新しい調査</button>
+        <!-- 事実の台帳（v0.20.0）: すべての調査の事実を 1 つにまとめ、人の確かめを調査をまたいで伝える -->
+        <button class="btn wide rs-lg-open" id="rs-lg-open" type="button" title="すべての調査の事実を、言葉・フォルダ・文書・印で探す（LLM 0 回）">📒 事実の台帳</button>
         <input type="search" id="rs-search" class="rs-search" placeholder="調査を探す（題名・テーマ）" aria-label="調査を探す">
         <div class="rs-filter" id="rs-filter" role="group" aria-label="調査の絞り込み">
           <button class="on" data-f="all">すべて</button><button data-f="active">調査中</button><button data-f="done">完了</button><button data-f="internal">社外秘</button>
@@ -161,6 +163,7 @@
                 <div class="hint" id="rs-ext-note"></div>
               </div>
             </div>
+            <div class="rs-lg-hint hidden" id="rs-lg-hint" role="status"></div>
             <div class="rs-note" id="rs-note"></div>
             <div class="rs-actband">
               <button class="btn primary big" id="rs-plan" type="button">計画を作る</button>
@@ -178,6 +181,8 @@
           <!-- 根拠をたどる（v0.18.0）: 文 → 使った事実 → 引用 → 文書の場所 -->
           <aside class="rs-trace hidden" id="rs-trace" aria-label="根拠をたどる"></aside>
         </div>
+        <!-- 事実の台帳（v0.20.0）: 1 行 = 1 つの事実。主張・引用・文書の場所・使っている報告書・印 -->
+        <div class="rs-pane hidden" id="rs-ledger" aria-label="事実の台帳"></div>
       </div>
     </div>
   </section>

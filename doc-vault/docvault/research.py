@@ -57,6 +57,7 @@ from collections import deque
 
 from . import db, folders, rag, websearch
 from . import research_forms as forms
+from . import research_ledger as ledger
 from . import research_trace as trace
 from .config import RESEARCH_DEPTHS, load_config
 from .llm import LLM, LLMError
@@ -1002,6 +1003,8 @@ def delete(rid: str) -> None:
         raise LookupError("調査が見つかりません")
     if r["status"] in ("queued", "running"):
         raise ValueError("調査中・順番待ちの調査は削除できません（先に中止してください）")
+    keys = [x["ledger"] for x in db.query("SELECT DISTINCT ledger FROM research_facts WHERE research_id=? AND "
+                                          "checked_at>0", (rid,))]
     db.write_many([("DELETE FROM research_facts WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_log WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_sent WHERE research_id=?", (rid,)),
@@ -1009,6 +1012,7 @@ def delete(rid: str) -> None:
                    ("DELETE FROM research_versions WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_schedules WHERE research_id=?", (rid,)),
                    ("DELETE FROM research WHERE id=?", (rid,))])
+    ledger.forget(rid, keys)        # 誤りの印は台帳に残る。人が確かめた印は残りの調査から作り直す
 
 
 # ---------------------------------------------------------------- 検索・事実の抜き出し・引用の確認
@@ -1126,6 +1130,14 @@ def near_quote(quote: str, text: str) -> dict | None:
         k = text.rfind("\n", a, b)
         if 0 <= k and b - k <= edge and text[a:k].strip():
             b = k
+    if not re.search(r"[。！？!?]", quote.strip().rstrip("。！？!? ")):   # 引用が 1 文なら、文の終わりをまたいだ切れ端
+        edge = max(8, (b - a) // 4)                    # （LLM の言い回し「…とのこと」の分だけ次の文の頭まで入った等）を落とす
+        ends = [m.end() for m in re.finditer(r"[。！？!?]", text[a:b])]
+        if ends and a + ends[-1] < b and b - (a + ends[-1]) <= edge and text[a:a + ends[-1]].strip():
+            b = a + ends[-1]
+        ends = [m.end() for m in re.finditer(r"[。！？!?]", text[a:b])]
+        if ends and a + ends[0] < b and ends[0] <= edge and text[a + ends[0]:b].strip():
+            a = a + ends[0]
     span = text[a:b].strip()
     if not span or not quote_in(span, text):
         return None
@@ -1303,10 +1315,13 @@ def _save_facts(rid: str, aid: str, got: dict, rank: dict[str, int], why: dict, 
                      round(1.0 / (1 + rank.get(ch["id"], 50)), 4), round_, int(f["verified"]),
                      json.dumps(why.get(ch["id"]) or {}, ensure_ascii=False),
                      "web" if ch["doc_id"] in ext else "vault", json.dumps(f.get("data") or {}, ensure_ascii=False),
-                     ver, t))
+                     ver, ledger.key_of({"doc_id": ch["doc_id"], "quote": f["quote"], "claim": f["claim"],
+                                         "data": f.get("data")}), t))
     if rows:
         db.executemany("INSERT INTO research_facts(id,research_id,aspect,claim,quote,chunk_id,doc_id,score,round,"
-                       "verified,why,origin,data,version,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                       "verified,why,origin,data,version,ledger,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       rows)
+        ledger.apply(rid)       # 事実の台帳（v0.20.0）: ほかの調査で誤りと印を付けた事実は、この調査でも使わない
     return kept, dropped
 
 
@@ -4068,7 +4083,11 @@ def detail(rid: str) -> dict | None:
     r["seconds_per_call"] = seconds_per_call()
     r["progress"] = progress_of(r)
     r["queue_position"] = (RUNNER.status()["queue"].index(rid) + 1) if rid in RUNNER.status()["queue"] else 0
+    ledger.ready()                      # 事実の台帳（v0.20.0）: 鍵・印の移し替え（一度だけ）・元の文書が変わった
+    ledger.refresh_changed()
     facts = facts_of(rid, verified=None, excluded=None)
+    lx = ledger.for_research(rid, facts)
+    r["ledger"] = ledger.summary(lx, facts)
     chunks = load_chunks(list({f["chunk_id"] for f in facts}))
     in_scope = set(_scope_now(r, docs))
     all_ids = {d["id"] for d in docs}
@@ -4102,6 +4121,7 @@ def detail(rid: str) -> dict | None:
                        "doc_id": f["doc_id"], "doc_title": (chunks.get(f["chunk_id"]) or {}).get("doc_title", ""),
                        "locator": (chunks.get(f["chunk_id"]) or {}).get("locator", ""),
                        "page": (chunks.get(f["chunk_id"]) or {}).get("page"), **trace.fact_marks(f),
+                       "ledger": lx.get(f["id"]) or {},
                        # 確かめで落ちた事実: 引用と見比べる段落の本文（引用に最もよく重なるところ）
                        **({"original": trace.excerpt(f["quote"], (chunks.get(f["chunk_id"]) or {}).get("text", ""))}
                           if not f["verified"] or f.get("checked_at") else {})} for f in facts]}

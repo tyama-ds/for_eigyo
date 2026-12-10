@@ -1191,7 +1191,8 @@ const rs = { list: [], depths: [], forms: {}, formHints: {}, defaultDepth: "stan
   limits: { targets: [2, 5], items: [3, 8], events: [1, 8] }, eventSuggest: [], genericItems: [],
   add: null, diffOnly: false, flashKeys: [], upd: null, ver: null, chHide: new Set(store("dv-rs-chhide") || []),
   watch: new Set(store("dv-rs-watch") || []), unseen: new Set(store("dv-rs-unseen") || []),
-  autoSeen: store("dv-rs-auto") || {}, templates: [], auto: { daily_limit: 60, used_today: 0 } };
+  autoSeen: store("dv-rs-auto") || {}, templates: [], auto: { daily_limit: 60, used_today: 0 },
+  ledgerOn: false, pendingTrace: null };
 
 async function loadResearch(keepView) {
   const r = await api("/api/research");
@@ -1211,6 +1212,7 @@ async function loadResearch(keepView) {
   renderResearchList();
   if (!keepView) {
     if (rs.current) await openResearch(rs.current);
+    else if (rs.ledgerOn) showLedger();
     else showResearchRequest();
   }
   clearTimeout(rs.listTimer);
@@ -1855,6 +1857,8 @@ function showResearchRequest() {
   clearTimeout(rs.timer);
   if (rs.prefill) applyResearchPrefill(rs.prefill);
   rs.prefill = null;
+  rsLedgerOff();
+  rs.lgHintKey = "";                     // 依頼の画面を開くたびに台帳の数を読み直す
   renderResearchList();
   $("#rs-request").classList.remove("hidden");
   $("#rs-view").classList.add("hidden");
@@ -2006,6 +2010,214 @@ function renderResearchRequest() {
   $("#rs-note").innerHTML = notes.map((n) => `<div>${n}</div>`).join("");
   $("#rs-note").classList.toggle("hidden", !notes.length);
   renderResearchExt();
+  rsLedgerHint(info, mode);
+}
+
+// ---- 事実の台帳（v0.20.0）: すべての調査の事実を 1 つに。言葉・フォルダ・文書・印で探す。1 行 = 1 つの事実
+const lg = { q: "", folder: "", doc: "", mark: "", research: "", researchLabel: "", scope: null, scopeLabel: "", key: "",
+  limit: 50, data: null, open: new Set(), details: {}, timer: null, seq: 0 };
+const LG_MARKS = [["", "すべて"], ["wrong", "⚠ 誤り"], ["checked", "✔ 人が確かめた"], ["near", "近い引用"], ["dropped", "落ちた"],
+  ["changed", "↺ 元の文書が変わった"]];
+
+function rsLedgerOff() {
+  rs.ledgerOn = false;
+  $("#rs-ledger").classList.add("hidden");
+  $("#rs-lg-open").classList.remove("on");
+  $("#rs-lg-open").removeAttribute("aria-current");
+}
+
+function showLedger(opts) {               // opts を渡すと絞り込みを入れ直す（無ければ前の絞り込みのまま開き直す）
+  if (opts) {
+    Object.assign(lg, { q: "", folder: "", doc: "", mark: "", research: "", researchLabel: "", scope: null, scopeLabel: "",
+      key: "", open: new Set(), details: {} }, opts);
+    if (opts.openKey) { lg.key = opts.openKey; lg.open = new Set([opts.openKey]); }
+  }
+  clearTimeout(rs.timer);
+  rs.current = null; rs.detail = null; rs.trace = null; rs.planEdit = null; rs.editKey = null;
+  rsRenderTrace();
+  rs.ledgerOn = true;
+  $("#rs-request").classList.add("hidden");
+  $("#rs-view").classList.add("hidden");
+  $("#rs-ledger").classList.remove("hidden");
+  $("#rs-lg-open").classList.add("on");
+  $("#rs-lg-open").setAttribute("aria-current", "page");
+  renderResearchList();
+  $("#rs-ledger").innerHTML = `<div class="lg">
+    <div class="lg-head"><h2>📒 事実の台帳</h2><span class="muted">LLM 0 回</span></div>
+    <p class="hint">すべての調査の事実を 1 つにまとめています。同じ文書の同じ引用は、どの調査で見つけても 1 つの事実です。
+      誤り・人が確かめたの印は台帳の事実に付くので、どの報告書から付けても外しても同じになります。</p>
+    <div class="lg-filters">
+      <input type="search" id="lg-q" value="${esc(lg.q)}" placeholder="言葉で探す（主張・引用・文書名）" title="空白で区切ると、すべての言葉を含む事実" aria-label="言葉で探す">
+      <select id="lg-folder" aria-label="フォルダで絞る"><option value="">すべてのフォルダ</option></select>
+      <select id="lg-doc" aria-label="文書で絞る"><option value="">すべての文書</option></select>
+    </div>
+    <div class="lg-marks" id="lg-marks" role="group" aria-label="印で絞る"></div>
+    <div class="lg-chips" id="lg-chips"></div>
+    <div class="lg-count" id="lg-count" role="status" aria-live="polite"></div>
+    <ul class="lg-rows" id="lg-rows"></ul>
+    <div class="lg-more" id="lg-more"></div></div>`;
+  renderLedgerFilters();
+  loadLedger();
+}
+
+async function loadLedger(more) {
+  const seq = ++lg.seq;
+  const off = more && lg.data ? lg.data.facts.length : 0;
+  const qs = new URLSearchParams({ limit: lg.limit, offset: off });
+  for (const k of ["q", "folder", "doc", "mark", "research", "key"]) if (lg[k]) qs.set(k, lg[k]);
+  if (lg.scope) qs.set("scope", JSON.stringify(lg.scope));
+  const out = await api(`/api/facts?${qs}`);
+  if (seq !== lg.seq || !rs.ledgerOn) return;
+  if (out.error) { toast(out.error); return; }
+  lg.data = more && lg.data ? { ...out, facts: lg.data.facts.concat(out.facts) } : out;
+  renderLedgerFilters();
+  renderLedgerRows();
+  for (const k of lg.open) if (!lg.details[k]) loadLedgerDetail(k);
+}
+
+function renderLedgerFilters() {
+  const d = lg.data || { folders: [], docs: [], counts: {}, matched: 0 };
+  const fsel = $("#lg-folder"), dsel = $("#lg-doc");
+  if (!fsel) return;
+  fsel.innerHTML = '<option value="">すべてのフォルダ</option>' + (d.folders || []).map((f) =>
+    `<option value="${esc(f)}" ${lg.folder === f ? "selected" : ""}>📁 ${esc(f)}</option>`).join("");
+  const docs = (d.docs || []).filter((x) => !lg.folder || x.folder === lg.folder || x.folder.startsWith(`${lg.folder}/`));
+  dsel.innerHTML = '<option value="">すべての文書</option>' + docs.map((x) =>
+    `<option value="${esc(x.id)}" ${lg.doc === x.id ? "selected" : ""}>📄 ${esc(clip(x.title, 40))}（${x.facts}）</option>`).join("");
+  $("#lg-marks").innerHTML = LG_MARKS.map(([k, l]) => `<button type="button" class="lg-mk mk-${k || "all"}${lg.mark === k ? " on" : ""}" data-lgmark="${k}"
+    aria-pressed="${lg.mark === k}">${esc(l)} <span class="n">${k ? (d.counts || {})[k] || 0 : d.matched || 0}</span></button>`).join("");
+  const chips = [];
+  if (lg.key) chips.push(["key", "この事実だけ"]);
+  if (lg.research) chips.push(["research", `調査「${clip(lg.researchLabel || "", 24)}」の事実`]);
+  if (lg.scope) chips.push(["scope", `依頼の範囲: ${clip(lg.scopeLabel || "", 30)}`]);
+  $("#lg-chips").innerHTML = chips.map(([k, l]) => `<span class="lg-chip">${esc(l)}<button type="button" data-lgclear="${k}"
+    aria-label="「${esc(l)}」の絞り込みを外す" title="絞り込みを外す">✕</button></span>`).join("");
+}
+
+function lgMarksHtml(m) {
+  return [m.wrong ? `<span class="rs-f-wrong">⚠ 誤り（${esc(m.wrong.by)}）</span>` : "",
+    m.checked ? `<span class="rs-f-chk">✔ 人が確かめた（${esc(m.checked.by)}）</span>` : "",
+    m.changed ? '<span class="rs-f-chg">↺ 元の文書が変わった</span>' : "",
+    m.near ? '<span class="rs-f-near">近い引用</span>' : "",
+    m.dropped ? '<span class="lg-drop">落ちた</span>' : "",
+    m.skipped ? `<span class="rs-f-skip">誤りではないとした調査 ${m.skipped}</span>` : ""].filter(Boolean).join(" ");
+}
+
+function lgRowHtml(x) {
+  const open = lg.open.has(x.key);
+  const p = x.doc;
+  const place = [p.folder, p.locator && p.locator !== p.title ? p.locator : "", p.page ? `${p.page} ページ` : ""].filter(Boolean).join("・");
+  const marks = lgMarksHtml(x.marks);
+  return `<li class="lg-row${x.marks.wrong ? " wrong" : ""}${open ? " open" : ""}">
+    <button class="lg-main" type="button" data-lgrow="${esc(x.key)}" aria-expanded="${open}">
+      <span class="lg-claim">${marks ? `${marks} ` : ""}${esc(x.claim)}</span>
+      <q class="lg-quote">${esc(clip(x.quote, 160))}</q>
+      <span class="lg-meta"><span class="lg-doc">${x.origin === "web" ? "🌐" : "📄"} ${esc(p.title)}</span>${place ? ` <span class="muted">${esc(place)}</span>` : ""}</span>
+      <span class="lg-uses"><span class="muted">使っている報告書 ${x.uses.length}:</span> ${x.uses.slice(0, 4).map((u) => `<span class="lg-use${u.verified ? "" : " off"}${u.wrong ? " wrong" : ""}">「${esc(clip(u.title, 22))}」${u.version ? ` 第 ${u.version} 版` : ""}${u.verified ? "" : u.excluded ? "（外した）" : "（落ちた）"}</span>`).join("")}${x.uses.length > 4 ? ` ほか ${x.uses.length - 4}` : ""}</span>
+    </button>
+    ${open ? `<div class="lg-detail" id="lg-d-${esc(x.key)}">${lg.details[x.key] ? lgDetailHtml(lg.details[x.key]) : '<p class="hint">読み込んでいます…</p>'}</div>` : ""}</li>`;
+}
+
+function renderLedgerRows() {
+  const d = lg.data;
+  if (!d) return;
+  $("#lg-count").textContent = d.all ? `${d.total} 件の事実${d.total !== d.all ? `（台帳の全 ${d.all} 件のうち）` : ""}・${d.researches} 件の調査で使用` : "";
+  $("#lg-rows").innerHTML = d.facts.map(lgRowHtml).join("")
+    || `<li class="hint">${d.all ? "当てはまる事実はありません。" : "台帳はまだ空です。調査を終えると、見つけた事実がここに入ります。"}</li>`;
+  $("#lg-more").innerHTML = d.facts.length < d.total ? `<button class="btn" type="button" id="lg-more-btn">さらに表示（残り ${d.total - d.facts.length} 件）</button>` : "";
+}
+
+function lgDetailHtml(f) {
+  const m = f.marks, a = (f.place || {}).around || {};
+  const lines = [];
+  if (m.wrong) lines.push(`<div class="lg-mline wrong">⚠ <b>誤り</b>: ${esc(m.wrong.by)} が ${esc(rsWhen(m.wrong.at))} に、調査「${esc(m.wrong.title)}」で印を付けました。その調査での主張:「${esc(m.wrong.claim)}」。同じ事実を使うすべての調査で、文に印・節に帯が付き、書き直しの材料から外れます。</div>`);
+  if (m.checked) lines.push(`<div class="lg-mline chk">✔ <b>人が確かめた</b>: ${esc(m.checked.by)} が ${esc(rsWhen(m.checked.at))} に、調査「${esc(m.checked.title)}」で資料と見比べて使いました。ほかの調査では、落ちていれば［使う］の候補の先頭に出します（自動では使いません）。</div>`);
+  if (m.changed) lines.push(`<div class="lg-mline chg">↺ <b>元の文書が変わった</b>: 同じフォルダ・同じ名前の新しい文書「${esc(m.changed.title)}」の本文に、この引用が見つかりません。</div>`);
+  const claims = f.claims.length > 1 ? `<div class="lg-claims"><span class="muted">調査ごとの言い方:</span> ${f.claims.map((c) => `「${esc(clip(c, 60))}」`).join(" ")}</div>` : "";
+  const sent = (s) => esc(s.text || (s.kind === "table" ? "（表）" : s.kind === "timeline" ? "（年表）" : "（節）"));
+  return `${lines.join("")}${claims}
+    <div class="lg-q"><div class="rs-tr-k">引用（文書の本文）</div>
+      <p>${esc(a.before || "")}${a.hit ? `<mark>${esc(a.hit)}</mark>` : ""}${esc(a.after || "")}</p>
+      <button class="btn small" type="button" data-lgdoc="${esc(f.key)}">文書のこの場所を開く</button></div>
+    <div class="rs-tr-k">使っている報告書（文を押すと、報告書のその文へ）</div>
+    <ul class="lg-ulist">${f.uses.map((u) => `<li><div class="lg-uhead"><b>「${esc(u.title)}」</b>${u.version ? ` 第 ${u.version} 版` : ""}
+        ${u.wrong ? '<span class="rs-f-wrong">誤り</span>' : ""}${u.skipped ? `<span class="rs-f-skip">この調査では誤りではない${u.skip ? `（${esc(u.skip.by)}）` : ""}</span>` : ""}${u.adopted ? '<span class="rs-f-chk">人が確かめた</span>' : ""}${!u.verified ? `<span class="lg-drop">${u.excluded ? "外した" : "落ちた"}</span>` : ""}
+        <button class="link-btn" type="button" data-lgopen="${esc(u.research_id)}">報告書を開く</button></div>
+      ${u.claim !== f.claim ? `<div class="muted">この調査での主張:「${esc(clip(u.claim, 80))}」</div>` : ""}
+      ${u.sentences.length ? `<ul class="lg-sents">${u.sentences.map((s) => `<li><button class="lg-sent" type="button" data-lggo="${esc(u.research_id)}" data-sec="${esc(s.key)}"${s.si != null ? ` data-si="${s.si}"` : ""}><span class="lg-sh">${esc(clip(s.heading, 20))}</span>${sent(s)}</button></li>`).join("")}</ul>`
+        : `<div class="muted">${u.verified ? "報告書の文では使っていません（重なった事実をほかの節で使った、など）" : "報告書には使っていません"}</div>`}</li>`).join("")}</ul>`;
+}
+
+async function loadLedgerDetail(k) {
+  const out = await api(`/api/facts/${encodeURIComponent(k)}`);
+  if (out.error) { toast(out.error); return; }
+  lg.details[k] = out.fact;
+  const el = document.getElementById(`lg-d-${k}`);
+  if (el) el.innerHTML = lgDetailHtml(out.fact);
+}
+
+function rsGoSentence(rid, q) {             // 台帳から報告書の文へ: 開いてから根拠の欄でその文をたどる
+  rs.pendingTrace = { rid, q };
+  rs.view = "report";
+  openResearch(rid);
+}
+
+$("#rs-lg-open").addEventListener("click", () => showLedger({}));
+$("#rs-ledger").addEventListener("input", (ev) => {
+  if (ev.target.id !== "lg-q") return;
+  lg.q = ev.target.value;
+  clearTimeout(lg.timer);
+  lg.timer = setTimeout(() => loadLedger(), 250);
+});
+$("#rs-ledger").addEventListener("change", (ev) => {
+  if (ev.target.id === "lg-folder") { lg.folder = ev.target.value; lg.doc = ""; loadLedger(); }
+  else if (ev.target.id === "lg-doc") { lg.doc = ev.target.value; loadLedger(); }
+});
+$("#rs-ledger").addEventListener("click", (ev) => {
+  const mk = ev.target.closest("[data-lgmark]");
+  if (mk) { lg.mark = mk.dataset.lgmark; loadLedger(); return; }
+  const cl = ev.target.closest("[data-lgclear]");
+  if (cl) { lg[cl.dataset.lgclear] = cl.dataset.lgclear === "scope" ? null : ""; loadLedger(); return; }
+  if (ev.target.closest("#lg-more-btn")) { loadLedger(true); return; }
+  const go = ev.target.closest("[data-lggo]");
+  if (go) {
+    const q = { key: go.dataset.sec };
+    if (go.dataset.si != null) q.si = Number(go.dataset.si);
+    rsGoSentence(go.dataset.lggo, q);
+    return;
+  }
+  const op = ev.target.closest("[data-lgopen]");
+  if (op) { rs.view = "report"; openResearch(op.dataset.lgopen); return; }
+  const doc = ev.target.closest("[data-lgdoc]");
+  if (doc) { const f = lg.details[doc.dataset.lgdoc]; if (f) openSource(f.place); return; }
+  const row = ev.target.closest("[data-lgrow]");
+  if (row) {
+    const k = row.dataset.lgrow;
+    if (lg.open.has(k)) lg.open.delete(k);
+    else { lg.open.add(k); if (!lg.details[k]) loadLedgerDetail(k); }
+    renderLedgerRows();
+    $(`[data-lgrow="${k}"]`)?.focus();
+  }
+});
+
+// ---- 事実の台帳（v0.20.0）: 依頼の画面で、範囲の文書にある「ほかの調査で確かめた事実」の数
+
+async function rsLedgerHint(info, mode) {
+  const key = JSON.stringify([rs.scope || {}, mode]);
+  if (key === rs.lgHintKey) return;
+  rs.lgHintKey = key;
+  const out = await api("/api/facts/scope", { scope: rs.scope || {}, mode });
+  if (key !== rs.lgHintKey) return;
+  const el = $("#rs-lg-hint");
+  if (out.error || !out.facts) { el.classList.add("hidden"); el.innerHTML = ""; return; }
+  const extra = [out.wrong ? `<span class="rs-f-wrong">誤りの印 ${out.wrong} 件</span>` : "",
+    out.checked ? `<span class="rs-f-chk">人が確かめた ${out.checked} 件</span>` : "",
+    out.changed ? `<span class="rs-f-chg">元の文書が変わった ${out.changed} 件</span>` : ""].filter(Boolean).join(" ");
+  el.innerHTML = `📒 この範囲の文書には、ほかの調査で確かめた事実が <b>${out.facts} 件</b>あります（${out.researches} 件の調査）。${extra}
+    <button class="btn small" type="button" id="rs-lg-hint-go">台帳で見る</button>
+    <span class="muted">誤りの印の付いた事実は、この調査でも使いません。</span>`;
+  el.classList.remove("hidden");
+  $("#rs-lg-hint-go").onclick = () => showLedger({ scope: rs.scope || {}, scopeLabel: info.label });
 }
 
 async function createResearch(autoStart) {
@@ -2094,6 +2306,7 @@ async function openResearch(id, quiet) {
     && (prev.version || 0) === (d.research.version || 0);       // 版が上がっていたら（別の画面で更新した等）描き直す
   if (rs.current !== id) { rs.view = "report"; rs.editKey = null; rs.planEdit = null; rs.openAspects = new Set(); rs.add = null; rs.diffOnly = false; rs.ver = null; rs.upd = null; rs.trace = null; rs.dropOpen = false; rsRenderTrace(); }
   rs.current = id; rs.detail = d;
+  rsLedgerOff();
   $("#rs-request").classList.add("hidden");
   $("#rs-view").classList.remove("hidden");
   const st = d.research.status;
@@ -2130,6 +2343,11 @@ async function openResearch(id, quiet) {
   const busy = ((d.research.body || {}).sections || []).some((x) => x.busy);
   if ((RS_ACTIVE.includes(st) || busy) && researchVisible()) {
     rs.timer = setTimeout(() => { if (rs.current === id) openResearch(id, true); }, st === "running" ? 2000 : 1500);
+  }
+  if (rs.pendingTrace && rs.pendingTrace.rid === id) {     // 事実の台帳から: 使っている文へ
+    const q = rs.pendingTrace.q;
+    rs.pendingTrace = null;
+    if (d.research.report && !rsJob(d.research)) rsOpenTrace(q);
   }
   if (!same && !RS_ACTIVE.includes(st)) loadResearch(true);
 }
@@ -2749,7 +2967,7 @@ function rsFactItems(list, title, acts) {
       + (f.excluded ? '<span class="rs-f-gone" title="元の文書が範囲から無くなったため、節から外した事実">外した</span> '
         : f.gone ? '<span class="rs-f-gone" title="元の文書が範囲から無くなりました（削除・移動）。報告書の「前回からの変わった点」で節から外せます">元の文書が無い</span> ' : "")
       + (f.superseded ? '<span class="rs-f-sup" title="同じフォルダ・同じ名前の新しい文書が増えました。新しい版の内容も確かめてください">新しい版あり</span> ' : "")
-      + rsNearTag(f);
+      + rsLedgerTag(f) + rsNearTag(f);
     const chk = acts ? rsCheckMarks(f, true) : "";
     return `<li class="${web ? "web" : ""} ${f.excluded ? "excluded" : ""} ${f.wrong ? "wrong" : ""}">${title ? `<span class="rs-f-aspect">${esc(title[f.group || f.aspect] || "")}</span> ` : ""}${web ? '<span class="rs-f-web" title="外部の事実（Web のページ・渡した資料）">🌐 外部</span> ' : ""}${marks}${tag}${esc(f.claim)}
     <div class="muted">「${esc(clip(f.quote, 120))}」— ${esc(web ? `${f.doc_title}${f.site ? `（${f.site}）` : ""}` : factPlace(f))}${ref ? ` <span class="cite${ref[0] === "W" ? " web" : ""}" data-ref="${esc(ref)}" tabindex="0">${esc(ref)}</span>` : ""}</div>${chk ? `<div class="rs-f-chks">${chk}</div>` : ""}</li>`;
@@ -3270,6 +3488,7 @@ function renderResearchReport() {
     <div class="rs-job hidden" id="rs-job" role="status"></div>
     <div class="rs-addpanel hidden" id="rs-addpanel"></div>
     <div class="rs-statline muted" id="rs-statline"></div>
+    <div id="rs-lg-band">${rsLedgerBand()}</div>
     ${rsSentHtml()}${rsCallsHtml()}
     ${(r.warnings || []).length ? `<div class="rs-warn">${r.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join("")}</div>` : ""}
     ${r.status === "failed" ? `<p class="warn-text">調査は途中で失敗しました。集めた事実で作った報告書です。${esc(r.error || "")}</p>` : ""}
@@ -3280,11 +3499,28 @@ function renderResearchReport() {
   renderRsViewBody();
 }
 
+function rsLedgerBand() {                 // 事実の台帳（v0.20.0）から伝わった印: 元の文書が変わった・ほかの調査の誤り・確かめ
+  const l = rs.detail.research.ledger || {};
+  const out = [];
+  const ch = l.changed || [];
+  if (ch.length) out.push(`<div class="rs-lgb chg" role="note"><b>↺ 元の文書が変わった事実を ${ch.length} 件使っています。</b>
+    同じフォルダ・同じ名前の新しい文書の本文に、引用が見つかりません: ${ch.slice(0, 3).map((x) => `「${esc(clip(x.claim, 28))}」（新しい文書「${esc(clip(x.title, 20))}」）`).join("・")}${ch.length > 3 ? ` ほか ${ch.length - 3} 件` : ""}
+    <button class="link-btn" type="button" data-lgshow="changed">台帳で見る</button><span class="muted">報告書を更新すると、新しい文書から事実を集め直します。</span></div>`);
+  if (l.wrong_elsewhere) out.push(`<div class="rs-lgb wrong" role="note"><b>⚠ ほかの調査で誤りと印の付いた事実を ${l.wrong_elsewhere} 件使っています。</b>
+    この報告書の文にも黄色の印と節の帯を付け、書き直しの材料から外します。事実ごとに「この調査では誤りではない」にもできます。
+    <button class="link-btn" type="button" data-lgshow="wrong">台帳で見る</button></div>`);
+  if (l.checked_elsewhere) out.push(`<div class="rs-lgb chk" role="note">✔ 確かめで落ちた事実のうち ${l.checked_elsewhere} 件は、ほかの調査で人が確かめています（自動では使いません）。
+    <button class="link-btn" type="button" data-lgdrop="1">落ちた事実を見る</button></div>`);
+  return out.join("");
+}
+
 function rsRenderStatline() {
   const r = rs.detail.research;
   const st = r.stats || {};
   const el = $("#rs-statline");
   if (!el) return;
+  const lb = $("#rs-lg-band");
+  if (lb) lb.innerHTML = rsLedgerBand();
   const overview = rsForm(r) === "overview";       // 時系列の merged は「同じ出来事にまとめた事実」の数
   el.textContent = [overview ? `事実 ${(st.facts ?? 0) - (st.merged || 0)} 件${st.merged ? `（観点の間で重なった ${st.merged} 件は 1 つの節にまとめた）` : ""}` : `事実 ${st.facts ?? 0} 件`,
     `出典 ${st.sources ?? 0} 件（${st.web_sources ? `社内資料 ${(st.sources || 0) - st.web_sources}・外部 ${st.web_sources}` : `${st.docs ?? "?"} 文書`}）`,
@@ -3562,7 +3798,11 @@ function rsWrongBand(x, locked) {          // 誤りの事実を使った節の�
   const t = x.trust || {};
   if (!t.wrong || x.busy) return "";
   const prog = ["table", "timeline"].includes(x.kind);
-  return `<div class="rs-wrong-band" role="note"><span>⚠ 誤りの事実を使っています（${t.wrong} 件）</span>
+  // ほかの調査で付いた誤りの印（事実の台帳 v0.20.0）: 誰が・どの調査で・いつ
+  const lws = (t.wrong_ids || []).map((i) => (((rs.detail.facts || []).find((f) => f.id === i) || {}).ledger || {}).wrong).filter(Boolean);
+  const lw = lws[0];
+  const other = lw ? `・うち ${lws.length} 件は、ほかの調査「${esc(clip(lw.title, 20))}」で ${esc(lw.by)} が誤りと印（${esc(rsWhen(lw.at))}）` : "";
+  return `<div class="rs-wrong-band" role="note"><span>⚠ 誤りの事実を使っています（${t.wrong} 件${other}）</span>
     ${locked ? "" : `<button class="btn small" type="button" data-fixwrong="${esc(x.key)}">${prog ? `この${x.kind === "table" ? "表" : "年表"}を組み直す` : "この節を書き直す"}</button>`}
     <span class="muted">${prog ? `誤りの事実を除いてプログラムで組み直します（LLM 0 回${x.edited ? "。手直しは消えます" : ""}）` : "誤りの事実を除いて書き直します（LLM 1 回）"}</span></div>`;
 }
@@ -3571,12 +3811,34 @@ function rsChecker() { return String(store("dv-checker") || "").trim(); }
 
 function rsCheckMarks(f, acts) {          // 事実の印: 人が確かめた（誰・いつ）・誤り（誰・いつ）と、その操作
   const out = [];
+  const lg = f.ledger || {};
+  const lw = lg.wrong;                     // ほかの調査で付いた誤りの印（事実の台帳 v0.20.0）
   if (f.adopted) out.push(`<span class="rs-f-chk" title="引用を本文で機械的に確かめられなかった事実を、人が資料と見比べて使うことにしました">✔ 人が確かめた（${esc(f.checked_by)}・${esc(rsWhen(f.checked_at))}）</span>`
     + (acts ? ` <button class="link-btn" type="button" data-fadopt="${esc(f.id)}" data-undo="1">取り消す</button>` : ""));
-  if (f.wrong) out.push(`<span class="rs-f-wrong" title="人が誤りと印を付けた事実です。執筆・書き直しの材料から外します">誤り（${esc(f.wrong_by)}・${esc(rsWhen(f.wrong_at))}）</span>`);
-  if (acts && f.verified && !f.excluded) out.push(`<button class="rs-f-act${f.wrong ? " on" : ""}" type="button" data-fwrong="${esc(f.id)}" data-undo="${f.wrong ? 1 : 0}"
-    title="${f.wrong ? "誤りの印を外します" : "この事実は誤り。使った文に黄色の印を付け、材料から外します"}">${f.wrong ? "誤りを外す" : "誤り"}</button>`);
+  if (lw && lw.skipped) {
+    out.push(`<span class="rs-f-skip" title="ほかの調査「${esc(lw.title)}」で ${esc(lw.by)} が誤りと印を付けた事実ですが、この調査では誤りではないとしました（この調査の材料に使います）">ほかの調査で誤りの印 → この調査では誤りではない（${esc(lw.skip_by || "")}・${esc(rsWhen(lw.skip_at))}）</span>`
+      + (acts ? ` <button class="link-btn" type="button" data-fkeep="${esc(f.id)}" data-undo="1">取り消す</button>` : ""));
+  } else if (f.wrong) {
+    out.push(`<span class="rs-f-wrong" title="人が誤りと印を付けた事実です。執筆・書き直しの材料から外します。印は事実の台帳に付くので、同じ事実を使うほかの調査でも同じ印になります">誤り（${lw ? `ほかの調査「${esc(clip(lw.title, 16))}」で ` : ""}${esc(f.wrong_by)}・${esc(rsWhen(f.wrong_at))}）</span>`);
+  }
+  if (acts && f.verified && !f.excluded) {
+    if (lw && !lw.skipped) {
+      out.push(`<button class="rs-f-act" type="button" data-fkeep="${esc(f.id)}" title="この調査では誤りではない: この調査だけ印を外して材料に使います（ほかの調査の印はそのまま）">この調査では誤りではない</button>`);
+      out.push(`<button class="rs-f-act on" type="button" data-fwrong="${esc(f.id)}" data-undo="1" title="誤りの印を外します（同じ事実を使うすべての調査で外れます）">誤りを外す（すべての調査で）</button>`);
+    } else if (!lw) {
+      const all = lg.uses > 1 ? `（同じ事実を使うほかの調査 ${lg.uses - 1} 件${f.wrong ? "でも外れます" : "にも伝わります"}）` : "";
+      out.push(`<button class="rs-f-act${f.wrong ? " on" : ""}" type="button" data-fwrong="${esc(f.id)}" data-undo="${f.wrong ? 1 : 0}"
+        title="${f.wrong ? `誤りの印を外します${all}` : `この事実は誤り。使った文に黄色の印を付け、材料から外します${all}`}">${f.wrong ? "誤りを外す" : "誤り"}</button>`);
+    }
+  }
+  if (lw) out.push(`<div class="rs-f-orig" title="印を付けた調査での主張と見比べて、この調査でも誤りか確かめてください">「${esc(clip(lw.title, 20))}」での主張: ${esc(clip(lw.claim, 80))}</div>`);
   return out.join(" ");
+}
+
+function rsLedgerTag(f) {                  // 事実の台帳の印: 元の文書が変わった・ほかの調査で人が確かめた（落ちた事実）
+  const lg = f.ledger || {};
+  return (lg.changed ? `<span class="rs-f-chg" title="同じフォルダ・同じ名前の新しい文書「${esc(lg.changed.title)}」の本文に、この引用が見つかりません。報告書を更新すると、新しい文書から事実を集め直します">↺ 元の文書が変わった</span> ` : "")
+    + (lg.checked && !f.verified ? `<span class="rs-f-chk other" title="ほかの調査「${esc(lg.checked.title)}」で ${esc(lg.checked.by)} が資料と見比べて確かめた事実です。この調査で使うかは、見比べて［使う］で決めます（自動では使いません）">✔ ほかの調査で ${esc(lg.checked.by)} が確かめた</span> ` : "");
 }
 
 function rsNear(f) {                       // 近い引用（v0.19.0）: {score, llm, span, why, used}
@@ -3599,15 +3861,18 @@ function rsNearText(o, n) {                // 資料の本文の抜き出しの�
 
 function rsDroppedHtml(list, title) {     // 確かめで落ちた事実: LLM の引用と資料の本文を見比べ、正しければ［使う］
   // 近い引用（本文に近い所がある）を先頭に。数字・打ち消しが違うものは、人が拾うことが少ないのでその後
-  const near = (f) => (rsNear(f) && !f.adopted ? rsNear(f).score - (rsNear(f).why ? 1 : 0) : -9);
+  // ほかの調査で人が確かめた事実（事実の台帳）をいちばん先頭に
+  const near = (f) => (f.adopted ? -9 : ((f.ledger || {}).checked ? 10 : 0) + (rsNear(f) ? rsNear(f).score - (rsNear(f).why ? 1 : 0) : -9));
   list = [...list].sort((a, b) => near(b) - near(a));
   return `<div class="rs-who"><label for="rs-checker">確かめる人</label>
       <input type="text" id="rs-checker" maxlength="40" value="${esc(rsChecker())}" placeholder="名前（空ならこの PC のログイン名）" autocomplete="name"></div>
     <ul class="rs-drops">${list.map((f) => {
       const o = f.original || {};
       const n = rsNear(f);
-      return `<li class="${f.adopted ? "adopted" : ""}${n && !f.adopted ? " near" : ""}">
-        <div class="rs-drop-claim">${rsNearTag(f)}${title ? `<span class="rs-f-aspect">${esc(title[f.group || f.aspect] || "")}</span> ` : ""}${f.origin === "web" ? '<span class="rs-f-web">🌐 外部</span> ' : ""}${esc(f.claim)}</div>
+      const lc = !f.adopted && (f.ledger || {}).checked;
+      return `<li class="${f.adopted ? "adopted" : ""}${n && !f.adopted ? " near" : ""}${lc ? " other-checked" : ""}">
+        ${lc ? `<div class="rs-drop-other">✔ ほかの調査「${esc(clip(lc.title, 24))}」で <b>${esc(lc.by)}</b> が確かめた（${esc(rsWhen(lc.at))}）— 見比べて正しければ［使う］</div>` : ""}
+        <div class="rs-drop-claim">${rsLedgerTag({ ...f, ledger: { ...(f.ledger || {}), checked: null } })}${rsNearTag(f)}${title ? `<span class="rs-f-aspect">${esc(title[f.group || f.aspect] || "")}</span> ` : ""}${f.origin === "web" ? '<span class="rs-f-web">🌐 外部</span> ' : ""}${esc(f.claim)}</div>
         <div class="rs-drop-cmp">
           <div><div class="rs-drop-k">LLM の引用</div><q>${esc(n ? n.llm : f.quote)}</q></div>
           <div><div class="rs-drop-k">資料の本文（${n ? "印は近い所。使うと、引用はこの言葉になります" : "いちばん近いところ"}）— <button class="link-btn" type="button" data-fopen="${esc(f.id)}">${esc(clip(f.origin === "web" ? f.doc_title : factPlace(f), 40))}</button></div>
@@ -3688,8 +3953,9 @@ function rsRenderTrace() {
       const web = f.origin === "web";
       return `<li class="rs-tr-chain${f.wrong ? " wrong" : ""}" style="--c:${color(f)}">
         <div class="rs-tr-node fact"><div class="rs-tr-k">事実${f.ref ? ` <span class="cite${web ? " web" : ""}" data-ref="${esc(f.ref)}">${esc(f.ref)}</span>` : ""}${web ? ' <span class="rs-f-web">🌐 外部</span>' : ""}</div>
-          <div class="rs-tr-claim">${esc(f.claim)}</div>${f.same ? `<div class="rs-tr-same muted">ほかの観点でも同じ事実が ${f.same} 件見つかりました（印はまとめて付きます）</div>` : ""}
-          <div class="rs-tr-marks">${rsCheckMarks(f, !old)}</div></div>
+          <div class="rs-tr-claim">${rsLedgerTag(f)}${esc(f.claim)}</div>${f.same ? `<div class="rs-tr-same muted">ほかの観点でも同じ事実が ${f.same} 件見つかりました（印はまとめて付きます）</div>` : ""}
+          <div class="rs-tr-marks">${rsCheckMarks(f, !old)}</div>
+          ${(f.ledger || {}).key ? `<button class="link-btn rs-tr-lg" type="button" data-lgkey="${esc(f.ledger.key)}" title="事実の台帳で、この事実を使っている報告書と印を見る">📒 台帳で見る${f.ledger.uses > 1 ? `（${f.ledger.uses} 件の調査で使用）` : ""}</button>` : ""}</div>
         <div class="rs-tr-edge" aria-hidden="true"><i></i></div>
         <button class="rs-tr-node quote" type="button" data-tropen="${i}" title="押すと、文書のこの場所を開きます">
           <span class="rs-tr-k">引用${a.found ? "" : '<span class="rs-tr-nf">本文にそのままは無い引用</span>'}${rsNear(f) ? ' <span class="rs-f-near">〔近い引用〕</span>' : ""}</span>
@@ -3708,7 +3974,7 @@ function rsRenderTrace() {
   bindMessageEvents(box);
 }
 
-async function rsCheckFact(fid, kind, undo) {   // 人の確かめ: kind = adopt・wrong
+async function rsCheckFact(fid, kind, undo) {   // 人の確かめ: kind = adopt・wrong・keep（この調査では誤りではない）
   const r = rs.detail.research;
   const out = await api(`/api/research/${r.id}/facts/${encodeURIComponent(fid)}/${kind}`, { undo: !!undo, by: rsChecker() });
   if (out.error) { toast(out.error); return; }
@@ -3723,8 +3989,11 @@ async function rsCheckFact(fid, kind, undo) {   // 人の確かめ: kind = adopt
     if (!q.cell) delete q.cell;
     rsOpenTrace(q, false);
   }
+  const others = Math.max(0, ((f.ledger || {}).uses || 1) - 1);
   toast(kind === "adopt" ? (undo ? "使うのを取り消しました" : `「${clip(f.claim || "", 20)}」を使います（${f.checked_by}・次に節を書き直すときから）`)
-    : undo ? "誤りの印を外しました" : "誤りの印を付けました。使った文に黄色の印が付きます");
+    : kind === "keep" ? (undo ? "取り消しました。ほかの調査の誤りの印を、この調査にも付けました" : "この調査では誤りではないとしました（ほかの調査の印はそのままです）")
+    : undo ? `誤りの印を外しました${others ? `（同じ事実を使うほかの調査 ${others} 件でも外れました）` : ""}`
+    : `誤りの印を付けました。使った文に黄色の印が付きます${others ? `（同じ事実を使うほかの調査 ${others} 件にも伝わりました）` : ""}`);
 }
 
 async function rsFixWrong(key, btn) {       // 誤りの事実を除いて書き直す（表・年表は組み直す）
@@ -3760,6 +4029,10 @@ $("#rs-trace").addEventListener("click", (ev) => {
   }
   const w = ev.target.closest("[data-fwrong]");
   if (w) { rsCheckFact(w.dataset.fwrong, "wrong", w.dataset.undo === "1"); return; }
+  const k = ev.target.closest("[data-fkeep]");
+  if (k) { rsCheckFact(k.dataset.fkeep, "keep", k.dataset.undo === "1"); return; }
+  const lk = ev.target.closest("[data-lgkey]");
+  if (lk) { showLedger({ openKey: lk.dataset.lgkey }); return; }
   const a = ev.target.closest("[data-fadopt]");
   if (a) rsCheckFact(a.dataset.fadopt, "adopt", a.dataset.undo === "1");
 });
@@ -3771,6 +4044,18 @@ function rsBodyTraceClick(ev) {            // 報告書の本文から: 文・�
   if (fw) { rsCheckFact(fw.dataset.fwrong, "wrong", fw.dataset.undo === "1"); return true; }
   const fa = ev.target.closest("[data-fadopt]");
   if (fa) { rsCheckFact(fa.dataset.fadopt, "adopt", fa.dataset.undo === "1"); return true; }
+  const fk = ev.target.closest("[data-fkeep]");
+  if (fk) { rsCheckFact(fk.dataset.fkeep, "keep", fk.dataset.undo === "1"); return true; }
+  const ls = ev.target.closest("[data-lgshow]");          // 報告書の帯から、事実の台帳へ（この調査・その印で絞る）
+  if (ls) { showLedger({ mark: ls.dataset.lgshow, research: r.id, researchLabel: r.title || r.theme }); return true; }
+  const ld = ev.target.closest("[data-lgdrop]");          // 落ちた事実（ほかの調査で人が確かめた分が先頭）
+  if (ld) {
+    rs.view = "facts"; rs.dropOpen = true;
+    $$("#rs-body [data-view]").forEach((b) => { const on = b.dataset.view === "facts"; b.classList.toggle("on", on); b.setAttribute("aria-selected", String(on)); });
+    renderRsViewBody();
+    $(".rs-dropped")?.scrollIntoView({ block: "start", behavior: "smooth" });
+    return true;
+  }
   const fo = ev.target.closest("[data-fopen]");
   if (fo) {
     const f = rs.detail.facts.find((y) => y.id === fo.dataset.fopen);

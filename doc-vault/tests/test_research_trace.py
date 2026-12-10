@@ -388,6 +388,9 @@ class TestTraceFlow(unittest.TestCase):
         self.assertNotIn(fid, table["trust"]["facts"])
 
     def test_03_timeline_periods_link_events(self):
+        # 前のテストで付けた誤りの印を外してから（v0.20.0: 誤りは事実の台帳を通して、ほかの調査の同じ事実にも伝わる）
+        from docvault import research_ledger
+        research_ledger.clear_wrong([m["key"] for m in db.query("SELECT key FROM fact_marks WHERE wrong=1")])
         d = self.run_report("SkyEdge S-2 の不具合の経緯", "timeline")
         periods = [x for x in d["research"]["body"]["sections"] if x["kind"] == "period"]
         self.assertTrue(periods)

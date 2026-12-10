@@ -273,6 +273,33 @@ CREATE TABLE IF NOT EXISTS research_facts (
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rf_research ON research_facts(research_id, aspect);
+-- 事実の台帳（v0.20.0）: 同じ文書の同じ引用を 1 つの事実とみなし（鍵 = research_facts.ledger）、人の確かめの印を
+-- 調査をまたいで持つ。誤り（誰・いつ・どの調査で・その調査の主張）・人が確かめた（誰・いつ・どの調査で）・
+-- 元の文書が変わった（差し替わった文書の本文に引用が無い）
+CREATE TABLE IF NOT EXISTS fact_marks (
+  key TEXT PRIMARY KEY,
+  doc_id TEXT NOT NULL DEFAULT '',
+  wrong INTEGER NOT NULL DEFAULT 0,
+  wrong_by TEXT NOT NULL DEFAULT '',
+  wrong_at REAL NOT NULL DEFAULT 0,
+  wrong_from TEXT NOT NULL DEFAULT '',
+  wrong_claim TEXT NOT NULL DEFAULT '',
+  checked_by TEXT NOT NULL DEFAULT '',
+  checked_at REAL NOT NULL DEFAULT 0,
+  checked_from TEXT NOT NULL DEFAULT '',
+  changed_at REAL NOT NULL DEFAULT 0,
+  changed_doc TEXT NOT NULL DEFAULT '',
+  changed_title TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL DEFAULT 0
+);
+-- 「この調査では誤りではない」: ほかの調査で付いた誤りの印を、この調査だけ切り離す
+CREATE TABLE IF NOT EXISTS fact_skips (
+  key TEXT NOT NULL,
+  research_id TEXT NOT NULL,
+  skip_by TEXT NOT NULL DEFAULT '',
+  skip_at REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (key, research_id)
+);
 -- 報告書の版（v0.16.0）: 版ごとに、範囲の文書（id と中身の sha256）・節・出典・統計と、前の版からの変わった点
 CREATE TABLE IF NOT EXISTS research_versions (
   research_id TEXT NOT NULL,
@@ -473,6 +500,9 @@ def _migrate(c: sqlite3.Connection) -> None:
                       ("wrong_at", "REAL NOT NULL DEFAULT 0")):
         if col not in fcols:             # v0.18.0: 人の確かめ（落ちた事実を使う人と日時・誤りの印）
             c.execute(f"ALTER TABLE research_facts ADD COLUMN {col} {decl}")
+    if "ledger" not in fcols:            # v0.20.0: 事実の台帳の鍵（文書と正規化した引用から作る。起動時に埋める）
+        c.execute("ALTER TABLE research_facts ADD COLUMN ledger TEXT NOT NULL DEFAULT ''")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_rf_ledger ON research_facts(ledger)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_em_reading ON entity_mentions(reading_id)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_rm_reading ON relation_mentions(reading_id)")
     if not c.execute("SELECT 1 FROM meta WHERE key='readings_v1'").fetchone():
