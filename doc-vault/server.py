@@ -30,7 +30,8 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 from docvault import (__version__, config, db, decision_api, entitydict, folders, graph, rag,  # noqa: E402
-                      ragopts, readings, research, research_auto, research_check, speech, websearch)
+                      ragopts, readings, research, research_auto, research_check, research_ledger, speech,
+                      websearch)
 from docvault.extract import SUPPORTED  # noqa: E402
 from docvault.indexer import ALL_STAGES, INDEXER, register_upload, resume_pending  # noqa: E402
 from docvault.llm import LLM, LLMError  # noqa: E402
@@ -610,6 +611,21 @@ class Handler(BaseHTTPRequestHandler):
             self._research_versions(parts, qs)
         elif len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "trace":
             self._research_trace(parts[2], qs)
+        elif route == "/api/facts":
+            # 事実の台帳（v0.20.0）: ?q=言葉&folder=&doc=&mark=wrong|checked|near|dropped|changed&research=&scope=JSON&key=
+            arg = lambda k: (qs.get(k) or [""])[0].strip()      # noqa: E731
+            try:
+                scope = json.loads(arg("scope")) if arg("scope") else None
+                scope = folders.clean_scope(scope) if isinstance(scope, dict) else None
+                self._json(research_ledger.search(arg("q"), arg("folder"), arg("doc"), arg("mark"), arg("research"),
+                                                  scope, int(arg("limit") or 50), int(arg("offset") or 0), arg("key")))
+            except ValueError:
+                self._json({"error": "台帳の探し方が正しくありません"}, 400)
+        elif len(parts) == 3 and parts[:2] == ["api", "facts"]:
+            try:
+                self._json(research_ledger.detail(parts[2]))
+            except LookupError as e:
+                self._json({"error": str(e)}, 404)
         else:
             self.send_error(404)
 
@@ -706,8 +722,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._json({"research": research.detail(rid)["research"]})
                 return
-            if action == "facts" and len(parts) == 6 and parts[5] in ("adopt", "wrong"):
-                # 人の確かめ: 落ちた事実を使う（adopt）・誤りの印（wrong）。{"undo": true} で取り消す。誰が・いつを残す
+            if action == "facts" and len(parts) == 6 and parts[5] in ("adopt", "wrong", "keep"):
+                # 人の確かめ: 落ちた事実を使う（adopt）・誤りの印（wrong）・ほかの調査で付いた誤りの印をこの調査だけ
+                # 切り離す（keep）。{"undo": true} で取り消す。誰が・いつを残す。印は事実の台帳に付ける
                 op = parts[5] if not body.get("undo") else "un" + parts[5]
                 res = research.check_fact(rid, parts[4], op, str(body.get("by") or ""))
                 self._json(dict(research.detail(rid), checked=res))
@@ -948,6 +965,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(websearch.try_search(cfg, query))
         elif self._is_auto_route(parts):
             self._research_auto("POST", parts, body)
+        elif route == "/api/facts/scope":
+            # 依頼の画面: 範囲の文書にある、ほかの調査で確かめた事実の数（事実の台帳）
+            scope = folders.clean_scope(body.get("scope") if isinstance(body.get("scope"), dict) else {})
+            self._json(research_ledger.scope_count(scope, str(body.get("mode") or "")))
         elif parts[:3] == ["api", "research", "selftest"] and len(parts) in (3, 5):
             # 実際の LLM の点検: 始める（POST /selftest）・おすすめを使う（POST /selftest/{id}/apply）
             try:
@@ -1098,6 +1119,8 @@ def startup() -> None:
     n = resume_pending()
     if n:
         print(f"  中断していた取り込みを続きから再開します（{n} 文書）")
+    if research_ledger.migrate():
+        print("  事実の台帳を作りました（すべての調査の事実をまとめ、誤り・人が確かめた印を台帳へ移しました）")
     n = research.resume()
     if n:
         print(f"  中断していた調査を続きから進めます（{n} 件）")

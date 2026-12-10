@@ -392,13 +392,16 @@ def fact_views(r: dict, facts: list[dict]) -> list[dict]:
     src = {(s.get("key") or s.get("chunk_id")): s for s in r.get("sources") or []}
     chunks = load_chunks(list({f["chunk_id"] for f in facts}))
     ext = websearch.external_docs({f["doc_id"] for f in facts if f.get("origin") == "web"})
+    from . import research_ledger as ledger
+    lx = ledger.for_research(r["id"], facts) if r.get("id") else {}
     out = []
     for f in facts:
         s = src.get(fact_key(f)) or {}
         out.append({"id": f["id"], "claim": f["claim"], "quote": f["quote"], "aspect": f["aspect"],
                     "origin": f.get("origin") or "vault", "verified": bool(f["verified"]),
                     "excluded": bool(f.get("excluded")), "data": f.get("data") or {}, "ref": s.get("ref", ""),
-                    **fact_marks(f), "place": _place(f, s, chunks.get(f["chunk_id"]), ext)})
+                    **fact_marks(f), "ledger": lx.get(f["id"]) or {},
+                    "place": _place(f, s, chunks.get(f["chunk_id"]), ext)})
     return out
 
 
@@ -468,20 +471,27 @@ def twins(f: dict, facts: list[dict]) -> list[dict]:
 
 def check(rid: str, fid: str, action: str, by: str = "") -> dict:
     """adopt: 確かめで落ちた事実を人が確かめて使う（次に節を書き直すときから材料に入る）・unadopt: 取り消す・
-    wrong: 誤りの印を付ける（文に黄色の印。材料から外す）・unwrong: 取り消す。誰が・いつを残す。"""
+    wrong: 誤りの印を付ける（文に黄色の印。材料から外す）・unwrong: 取り消す・
+    keep: ほかの調査で付いた誤りの印を、この調査だけ切り離す（この調査では誤りではない）・unkeep: 取り消す。
+    誰が・いつを残す。印は事実の台帳（v0.20.0）に付けるので、誤りはほかの調査の同じ事実にも伝わる。"""
     from . import research as R
-    if action not in ("adopt", "unadopt", "wrong", "unwrong"):
+    from . import research_ledger as ledger
+    if action not in ("adopt", "unadopt", "wrong", "unwrong", "keep", "unkeep"):
         raise ValueError("操作が正しくありません")
+    ledger.ready()
     with db._write_lock:
         r = R.get(rid)
         if not r:
             raise LookupError("調査が見つかりません")
         if r["status"] in R.ACTIVE:
             raise ValueError("調査の途中は確かめられません。終わってからお試しください")
-        f = next((f for f in R.facts_of(rid, verified=None, excluded=None) if f["id"] == fid), None)
+        facts = R.facts_of(rid, verified=None, excluded=None)
+        f = next((f for f in facts if f["id"] == fid), None)
         if not f:
             raise LookupError("事実が見つかりません")
         name, t = who(by), now()
+        key = f.get("ledger") or ""
+        m = ledger.mark(key)
         if action == "adopt":
             if f["verified"] and not f.get("checked_at"):
                 raise ValueError("この事実は引用を確かめられた事実です（もう使っています）")
@@ -493,8 +503,11 @@ def check(rid: str, fid: str, action: str, by: str = "") -> dict:
             if near and near.get("span"):      # 近い引用: 載せる引用は本文の言葉にする（LLM の言葉は near.llm に残る）
                 set_marks(fid, quote=near["span"])
             set_marks(fid, verified=1, checked_by=name, checked_at=t)
+            ledger.refresh_checked([key])
             ref = R.ensure_source(rid, f)          # 次の書き直しで引用できるように、出典の一覧に入れる
             text = f"{name} が、確かめで落ちた事実「{f['claim'][:40]}」を資料と見比べて使うことにしました（{ref}）"
+            if m.get("checked_at") and m.get("checked_from") != rid:
+                text += f"（ほかの調査で {m['checked_by']} が確かめた事実）"
         elif action == "unadopt":
             if not f.get("checked_at"):
                 raise ValueError("人が確かめて使った事実ではありません")
@@ -502,22 +515,54 @@ def check(rid: str, fid: str, action: str, by: str = "") -> dict:
             if near and near.get("llm") and not near.get("used"):
                 set_marks(fid, quote=near["llm"])
             set_marks(fid, verified=0, checked_by="", checked_at=0)
+            ledger.refresh_checked([key])
             text = f"{name} が、事実「{f['claim'][:40]}」を使うのを取り消しました"
         elif action == "wrong":            # 観点の間で重なった同じ事実にも付ける（どれかが残ると材料に戻るため）
             if f.get("wrong"):
                 return {"fact": f["id"], "changed": False}
-            for g in twins(f, R.facts_of(rid, verified=None, excluded=None)):
+            gs = twins(f, facts)
+            for g in gs:
                 set_marks(g["id"], wrong=1, wrong_by=name, wrong_at=t)
-            text = f"{name} が、事実「{f['claim'][:40]}」に誤りの印を付けました"
-        else:
-            if not f.get("wrong"):
+            ledger.set_wrong(rid, gs, name, t, f["claim"])
+            n = _others(rid, gs)
+            text = f"{name} が、事実「{f['claim'][:40]}」に誤りの印を付けました" + \
+                (f"（同じ事実を使うほかの調査 {n} 件にも伝わります）" if n else "")
+        elif action == "unwrong":          # どの調査から外しても、すべての調査で外れる
+            if not f.get("wrong") and not m.get("wrong"):
                 return {"fact": f["id"], "changed": False}
-            for g in twins(f, R.facts_of(rid, verified=None, excluded=None)):
+            gs = twins(f, facts)
+            for g in gs:
                 if g.get("wrong"):
                     set_marks(g["id"], wrong=0, wrong_by="", wrong_at=0)
-            text = f"{name} が、事実「{f['claim'][:40]}」の誤りの印を外しました"
+            keys = {g.get("ledger") for g in gs} | {key}
+            n = _others(rid, gs)
+            ledger.clear_wrong(keys)
+            text = f"{name} が、事実「{f['claim'][:40]}」の誤りの印を外しました" + \
+                (f"（同じ事実を使うほかの調査 {n} 件でも外れます）" if n else "")
+        elif action == "keep":             # この調査では誤りではない（ほかの調査で付いた印だけ切り離せる）
+            if not m.get("wrong") or m.get("wrong_from") == rid:
+                raise ValueError("ほかの調査で誤りと印を付けた事実ではありません（この調査の印は「誤りを外す」で外します）")
+            gs = twins(f, facts)
+            ledger.skip(rid, {g.get("ledger") for g in gs if ledger.is_wrong(g.get("ledger") or "")} | {key}, name, t)
+            text = f"{name} が、ほかの調査で誤りと印の付いた事実「{f['claim'][:40]}」を、この調査では誤りではないとしました"
+        else:
+            if key not in ledger.skipped(rid):
+                return {"fact": f["id"], "changed": False}
+            gs = twins(f, facts)
+            ledger.unskip(rid, {g.get("ledger") for g in gs} | {key})
+            text = f"{name} が、事実「{f['claim'][:40]}」を「この調査では誤りではない」とするのを取り消しました"
     R.log(rid, "人の確かめ", text)
     return {"fact": fid, "changed": True, "by": name, "at": t}
+
+
+def _others(rid: str, facts: list[dict]) -> int:
+    """同じ事実（台帳の鍵）を持つ、ほかの調査の数。"""
+    keys = sorted({f.get("ledger") for f in facts if f.get("ledger")})
+    if not keys:
+        return 0
+    row = db.one(f"SELECT COUNT(DISTINCT research_id) AS n FROM research_facts WHERE research_id!=? AND ledger IN "
+                 f"({','.join('?' * len(keys))})", (rid, *keys))
+    return int(row["n"]) if row else 0
 
 
 # ---------------------------------------------------------------- 書き出しの脚注・注

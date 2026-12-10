@@ -76,6 +76,10 @@ class TestNearQuote(unittest.TestCase):
         text = "概要\n技術と体制\nセンサー事業の立ち上げを主導したのは CTO の柏木周平。次の話。"
         ok, quote, _ = research.check_quote("センサー事業の立ち上げを主導したのは CTO の柏木周平とのこと。", text)
         self.assertEqual((ok, quote), (True, "センサー事業の立ち上げを主導したのは CTO の柏木周平。"))   # 前の行の見出しは入れない
+        # 文の終わりをまたいだ切れ端（次の文の頭）は入れない（v0.20.0）
+        text = "主要取引先 制御盤大手の北浜電機、食品機械のむつみ食品機械。北浜電機とは 2021 年に資本業務提携を結んだ。"
+        near = research.near_quote("制御盤大手の北浜電機、食品機械のむつみ食品機械とのこと。", text)
+        self.assertEqual(near["span"], "制御盤大手の北浜電機、食品機械のむつみ食品機械。")
 
     def test_drop_fact_rules(self):
         p = "[TASK:research_section]\n# 書き方\n- 出典番号に続けて、事実の番号を {F3} のように付ける\n- 簡潔に書く"
