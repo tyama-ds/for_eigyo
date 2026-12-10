@@ -204,7 +204,7 @@ def budget_for(cfg: dict, depth: str) -> int:
 
 def web_calls(depth: str) -> int:
     """外部の事実を調べる観点 1 つで増える呼び出しの回数（ページの段落からの抜き出し）。"""
-    return math.ceil(DEPTHS[depth]["web_chunks"] / BATCH)
+    return math.ceil(DEPTHS[depth]["web_chunks"] / batch_size())
 
 
 def writing_calls(form: str, n_aspects: int) -> int:
@@ -215,7 +215,7 @@ def writing_calls(form: str, n_aspects: int) -> int:
 def aspect_calls(depth: str) -> int:
     """観点 1 つの事実集め（抜き出し＋追加の検索）の回数。"""
     d = DEPTHS[depth]
-    return math.ceil(d["chunks"] / BATCH) + d["followups"]
+    return math.ceil(d["chunks"] / batch_size()) + d["followups"]
 
 
 def calls_needed(depth: str, n_aspects: int, n_external: int = 0, form: str = "overview") -> int:
@@ -239,7 +239,15 @@ def total_budget(cfg: dict, depth: str, aspects: list[dict], external: dict) -> 
     return budget_for(cfg, depth) + sum(1 for a in aspects if needs_external(a, external, web_on)) * web_calls(depth)
 
 
+def seconds_per_call() -> dict[str, float]:
+    """1 回あたりの時間の目安。点検（v0.19.0）で測った LLM は、その中央値を使う。"""
+    from . import research_check
+    measured = research_check.measured_seconds()
+    return {p: measured.get(p, s) for p, s in SECONDS_PER_CALL.items()}
+
+
 def depth_catalog(cfg: dict) -> list[dict]:
+    spc = seconds_per_call()
     out = []
     for key in RESEARCH_DEPTHS:
         d = DEPTHS[key]
@@ -248,9 +256,9 @@ def depth_catalog(cfg: dict) -> list[dict]:
         out.append({"id": key, "label": d["label"], "aspects": d["aspects"], "chunks": d["chunks"],
                     "followups": d["followups"], "calls": calls, "web_calls": extra, "web_per": web_calls(key),
                     "web_pages": d["web_pages"],
-                    "minutes": {p: max(1, round(calls * s / 60)) for p, s in SECONDS_PER_CALL.items()},
+                    "minutes": {p: max(1, round(calls * s / 60)) for p, s in spc.items()},
                     "web_minutes": {p: max(1, round((extra * s + d["aspects"] * WEB_SECONDS) / 60))
-                                    for p, s in SECONDS_PER_CALL.items()}})
+                                    for p, s in spc.items()}})
     return out
 
 
@@ -408,10 +416,23 @@ class Caller:
         self.llm = LLM(cfg)
         base = float(cfg["profiles"][prof].get("timeout") or 180)
         self.patient = Patient(self.llm, base, check=check, slots=llm_slots(cfg, prof), priority=1)
+        self.fact_nums = bool(cfg["research"].get("fact_nums", True))
 
     @property
     def left(self) -> int:
         return self.budget - self.used
+
+    def _record(self, prompt: str, started: float, got: int, shape: str, note: str = "") -> None:
+        """LLM を呼んだ記録（v0.19.0）: 仕事・秒数（枠が空くのを待った分を除く）・読み直し・字数・形。"""
+        m = _TASK.search(prompt)
+        try:
+            db.write("INSERT INTO research_calls(research_id,at,task,seconds,retries,sent,got,shape,note) "
+                     "VALUES(?,?,?,?,?,?,?,?,?)",
+                     (self.rid, db.now(), m.group(1) if m else "",
+                      round(max(0.0, time.time() - started - self.patient.wait_seconds), 2),
+                      max(0, int(self.patient.attempts) - 1), len(prompt), int(got or 0), shape, str(note or "")[:200]))
+        except Exception:  # noqa: BLE001 - 記録に失敗しても調査は続ける
+            traceback.print_exc()
 
     def _before(self) -> None:
         self.check()
@@ -424,13 +445,48 @@ class Caller:
 
     def json(self, prompt: str, *, sensitivity: str, max_tokens: int = 2048):
         self._before()
-        return self.patient.chat_json(self.prof, prompt, sensitivity=sensitivity, system=SYSTEM_JSON,
-                                      max_tokens=max_tokens, purpose="grade")
+        started = time.time()
+        try:
+            data, info = self.patient.chat_json(self.prof, prompt, sensitivity=sensitivity, system=SYSTEM_JSON,
+                                                max_tokens=max_tokens, purpose="grade")
+        except LLMError as e:
+            self._record(prompt, started, 0, "error", str(e))
+            raise
+        info = info if isinstance(info, dict) else {}
+        shape = ("unreadable" if data is None else "salvaged" if info.get("salvaged")
+                 else "cut" if info.get("finish") == "length" else "")
+        self._record(prompt, started, info.get("content_chars") or 0, shape, info.get("reason") or "")
+        return data, info
 
     def text(self, prompt: str, *, sensitivity: str, max_tokens: int | None = None) -> str:
         self._before()
-        return self.patient.chat(self.prof, prompt, sensitivity=sensitivity, system=SYSTEM_WRITE,
-                                 max_tokens=max_tokens, purpose="answer")
+        if not self.fact_nums:          # 点検のおすすめ「事実の番号を頼まない」: 番号を付ける指示の行を外す
+            prompt = drop_fact_rules(prompt)
+        started = time.time()
+        try:
+            out = self.patient.chat(self.prof, prompt, sensitivity=sensitivity, system=SYSTEM_WRITE,
+                                    max_tokens=max_tokens, purpose="answer")
+        except LLMError as e:
+            self._record(prompt, started, 0, "error", str(e))
+            raise
+        self._record(prompt, started, len(out or ""), "")
+        return out
+
+
+_TASK = re.compile(r"\[TASK:([a-z0-9_]+)\]")
+
+
+def drop_fact_rules(prompt: str) -> str:
+    """文の末尾に事実の番号 {F3} を付ける・残す指示の行を外す（番号は出典の番号から推定する）。"""
+    return "\n".join(line for line in prompt.split("\n") if "{F3}" not in line)
+
+
+def batch_size(cfg: dict | None = None) -> int:
+    """事実の抜き出し 1 回で渡す段落の数（設定 › 調査。点検のおすすめで減らせる。3〜6）。"""
+    try:
+        return max(3, min(BATCH, int((cfg or load_config())["research"].get("batch") or BATCH)))
+    except (TypeError, ValueError):
+        return BATCH
 
 
 # ---------------------------------------------------------------- 依頼・計画
@@ -949,6 +1005,7 @@ def delete(rid: str) -> None:
     db.write_many([("DELETE FROM research_facts WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_log WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_sent WHERE research_id=?", (rid,)),
+                   ("DELETE FROM research_calls WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_versions WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_schedules WHERE research_id=?", (rid,)),
                    ("DELETE FROM research WHERE id=?", (rid,))])
@@ -977,6 +1034,120 @@ def quote_in(quote: str, text: str) -> bool:
             return False
         pos = i + len(p)
     return True
+
+
+NEAR_USE = 0.9           # 近い引用（v0.19.0）: これ以上なら、引用を本文の言葉に差し替えて使う
+NEAR_SHOW = 0.7          # これ以上なら、落とした事実に「近い」の印を付けて人へ回す（3-3 の［使う］）
+_NEAR_NUM = re.compile(r"\d+")
+_NEAR_NEG = re.compile(r"な(?:い|く|かっ|し)|ませ|ず|未|不|無|非")     # 打ち消しの言葉（「した」と「しなかった」を分ける）
+
+
+def _norm_map(text: str) -> tuple[str, list[int]]:
+    """_norm と同じ正規化をした文字列と、その各文字が元の文字列の何文字目から来たか。"""
+    out, pos = [], []
+    for i, ch in enumerate(text or ""):
+        for c in unicodedata.normalize("NFKC", ch).lower():
+            if not _QUOTE_STRIP.match(c):
+                out.append(c)
+                pos.append(i)
+    return "".join(out), pos
+
+
+def _bigrams(s: str) -> set[str]:
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def _near_parts(s: str) -> tuple[list[str], int]:
+    t = unicodedata.normalize("NFKC", s or "").replace(",", "")
+    return sorted(_NEAR_NUM.findall(t)), len(_NEAR_NEG.findall(t))
+
+
+def near_quote(quote: str, text: str) -> dict | None:
+    """引用が本文にそのまま無いとき、本文のいちばん近い区間（LLM 0 回）。
+    近さ = 引用と、本文の同じくらいの長さの区間との、2 文字ずつの重なり（ダイス係数 0〜1）のうち最大のもの。
+    戻り値: {score, span（本文の言葉そのまま）, why（"num" 数字が違う・"neg" 打ち消しが違う・"" 同じ）} / 近い所が無ければ None。
+    「…」で省いた引用は扱わない（順に探す確認だけ）。"""
+    if not quote or re.search(r"…|\.\.\.|（中略）", quote):
+        return None
+    q = _norm(quote)
+    if len(q) < 6:
+        return None
+    body, pos = _norm_map(text)
+    if not body:
+        return None
+    qg = _bigrams(q)
+    n = len(q)
+    grams = [body[i:i + 2] for i in range(len(body) - 1)]
+    best, at, size = 0.0, 0, n
+
+    def dice(i: int, L: int) -> float:
+        w = set(grams[i:i + L - 1])
+        return 2 * len(qg & w) / max(1, len(qg) + len(w))
+
+    for i in range(0, max(1, len(body) - n + 1)):          # まず同じ長さで探し、
+        s = dice(i, n)
+        if s > best:
+            best, at = s, i
+    if best < NEAR_SHOW - 0.15:
+        return None
+    d = max(1, n // 8)                                     # 見つかった所の前後で、始まりと長さを少しずつ動かす
+    for i in range(max(0, at - d), min(len(body) - 1, at + d) + 1):
+        for L in range(max(2, n - d), n + d + 1):
+            if i + L > len(body):
+                break
+            s = dice(i, L)
+            if s > best + 1e-9:
+                best, at, size = s, i, L
+    if best < NEAR_SHOW:
+        return None
+    a, b = pos[at], pos[min(len(pos) - 1, at + size - 1)] + 1
+    stops = "。、，,．！？!?\n"
+    a2 = a        # 語の途中で切れないよう、近くの句読点まで広げる（数字・打ち消しの言葉はまたがない）
+    while a2 > 0 and a - a2 < 4 and text[a2 - 1] not in stops:
+        a2 -= 1
+    if (a2 == 0 or text[a2 - 1] in stops) and _near_parts(text[a2:a]) == ([], 0):
+        a = a2
+    else:                                   # 前に句読点が無ければ、区間の頭の切れ端（「生し、」）を落とす
+        cut = next((k for k in range(a, min(b, a + 4)) if text[k] in stops), -1)
+        if cut >= 0:
+            a = cut + 1
+    b2 = b
+    while b2 < len(text) and b2 - b < 4 and text[b2] not in stops:
+        b2 += 1
+    if (b2 == len(text) or text[b2] in stops) and _near_parts(text[b:b2]) == ([], 0):
+        b = b2
+    if b < len(text) and text[b] in "。！？!?":            # 文の終わりの句点も含める
+        b += 1
+    if "\n" not in quote.strip():          # 引用が 1 行なら、端で改行をまたいだ切れ端（見出し等）を落とす
+        edge = max(8, (b - a) // 4)
+        k = text.find("\n", a, b)
+        if 0 <= k and k - a <= edge and text[k + 1:b].strip():
+            a = k + 1
+        k = text.rfind("\n", a, b)
+        if 0 <= k and b - k <= edge and text[a:k].strip():
+            b = k
+    span = text[a:b].strip()
+    if not span or not quote_in(span, text):
+        return None
+    nq, gq = _near_parts(quote)
+    ns, gs = _near_parts(span)
+    why = "num" if nq != ns else "neg" if gq != gs else ""
+    return {"score": round(best, 3), "span": span[:500], "why": why}
+
+
+def check_quote(quote: str, text: str) -> tuple[bool, str, dict | None]:
+    """引用の確認（v0.19.0）: (使うか, 報告書に載せる引用, 近い引用の情報)。
+    そのまま本文にある → 使う。近さ 0.9 以上で数字・打ち消しが同じ → 本文の言葉に差し替えて使う。
+    0.7 以上 → 落とすが「近い」の印（人が［使う］で拾える）。それより遠い → 落とす。"""
+    if quote_in(quote, text):
+        return True, quote, None
+    near = near_quote(quote, text)
+    if not near:
+        return False, quote, None
+    info = {"score": near["score"], "llm": quote[:500], "span": near["span"], "why": near["why"]}
+    if near["score"] >= NEAR_USE and not near["why"]:
+        return True, near["span"], dict(info, used=True)
+    return False, quote, dict(info, used=False)
 
 
 def _passages(chunks: list[dict], limit: int = 1200) -> str:
@@ -1081,7 +1252,7 @@ def _extract(caller: Caller, r: dict, a: dict, chunks: list[dict], known: list[s
         quote = str(row.get("quote") or "").strip().strip("「」")[:500]
         if not (0 <= i < len(chunks)) or per.get(i, 0) >= per_chunk:
             continue
-        verified = quote_in(quote, chunks[i]["text"])
+        verified, quote, near = check_quote(quote, chunks[i]["text"])
         extra: dict = {}
         if form == "compare":
             t = forms.match_name(str(row.get("target") or ""), targets)
@@ -1105,6 +1276,8 @@ def _extract(caller: Caller, r: dict, a: dict, chunks: list[dict], known: list[s
             claim = str(row.get("claim") or "").strip()[:300]
             if not claim:
                 continue
+        if near:                                # 近い引用: LLM の言葉・近さ・本文の区間を残す（根拠の欄・落ちた事実に出す）
+            extra["near"] = near
         per[i] = per.get(i, 0) + 1
         out["facts"].append({"chunk": chunks[i], "claim": claim, "quote": quote, "verified": verified,
                              "data": extra})
@@ -1184,11 +1357,12 @@ def research_aspect(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
         patch_aspect(rid, a["id"], facts=res["facts"], chunks=len(tested), calls=res["calls"])
         return got
 
-    for i in range(0, len(cands), BATCH):
+    bs = batch_size()
+    for i in range(0, len(cands), bs):
         if res["calls"] >= allowance:
             res["cut"] = True
             break
-        got = run_batch(cands[i:i + BATCH], 0, False)
+        got = run_batch(cands[i:i + bs], 0, False)
         if got["missing"] or got["query"]:
             res["missing"], next_q = got["missing"], got["query"]
         elif not got["error"]:
@@ -1235,7 +1409,7 @@ def research_target(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
     name = a["title"]
     res = {"facts": 0, "dropped": 0, "chunks": 0, "calls": 0, "missing": "", "cut": False, "rounds": 0}
     kw = [k for k in a.get("keywords") or [] if k != name][:3]
-    limit = min(depth["chunks"], BATCH * max(1, len(items))) if keep else depth["chunks"]
+    limit = min(depth["chunks"], batch_size() * max(1, len(items))) if keep else depth["chunks"]
     per_item = max(2, math.ceil(limit / max(1, len(items))))
     rank: dict[str, int] = {}
     why: dict[str, dict] = {}
@@ -1297,11 +1471,12 @@ def research_target(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
         patch_aspect(rid, a["id"], facts=len(_target_facts(rid, name)), chunks=len(tested), calls=res["calls"])
         return got
 
-    for i in range(0, len(cands), BATCH):
+    bs = batch_size()
+    for i in range(0, len(cands), bs):
         if res["calls"] >= allowance:
             res["cut"] = True
             break
-        run_batch(cands[i:i + BATCH], 0, False)
+        run_batch(cands[i:i + bs], 0, False)
 
     def empty_items() -> list[str]:
         return [it for it in items if not _target_facts(rid, name, it)]
@@ -1554,11 +1729,12 @@ def research_external(rid: str, r: dict, a: dict, cfg: dict, materials: list[str
         chunks = [c for c in chunks if c["id"] not in skip]
     known = [f["claim"] for f in facts_of(rid) if f["aspect"] == a["id"]][-12:]
     rank = {c["id"]: 10 + c["rank"] for c in chunks}
-    for i in range(0, len(chunks), BATCH):
+    bs = batch_size()
+    for i in range(0, len(chunks), bs):
         if res["calls"] >= allowance:
             notes.append("LLM の回数の上限のため、外部の資料の段落を減らしました")
             break
-        batch = chunks[i:i + BATCH]
+        batch = chunks[i:i + bs]
         got = _extract(caller, r, a, batch, known, False, items=items)
         res["calls"] += 1
         kept, dropped = _save_facts(rid, a["id"], got, rank, {}, 0)
@@ -2114,7 +2290,11 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
                      **({"job": job.get("label") or ""} if job else {}),
                      **({"renewed": renewed, "version": int(job.get("to") or 0)} if kind == "update" else {})}}
     out = sent_of(rid)
-    stats = {"facts": len(facts), "dropped": len(facts_of(rid, verified=False)), "merged": 0,
+    dropped_fs = facts_of(rid, verified=False)
+    stats = {"facts": len(facts), "dropped": len(dropped_fs), "merged": 0,
+             "near_used": len({f["quote"] for f in facts                  # 観点の間で重なった事実は 1 つに数える
+                               if ((f.get("data") or {}).get("near") or {}).get("used")}),
+             "near_shown": sum(1 for f in dropped_fs if (f.get("data") or {}).get("near")),
              "sources": len(sources), "docs": len({s["doc_id"] for s in sources}),
              "chunks": sum(int(a.get("chunks") or 0) for a in aspects),
              "rewrites": int((r.get("stats") or {}).get("rewrites") or 0) if job else 0,
@@ -3049,7 +3229,8 @@ def news(r: dict, docs: list[dict] | None = None, *, brief: bool = False) -> dic
 def _update_per_aspect(r: dict, n_new: int) -> int:
     """更新で観点 1 つの事実の抜き出しに使う回数: 増えた文書 6 件ごとに 1 回（深さの段落の数まで）。"""
     depth = DEPTHS.get(r["depth"]) or DEPTHS["standard"]
-    return min(math.ceil(depth["chunks"] / BATCH), max(1, math.ceil(n_new / BATCH))) if n_new else 0
+    bs = batch_size()
+    return min(math.ceil(depth["chunks"] / bs), max(1, math.ceil(n_new / bs))) if n_new else 0
 
 
 def update_allot(r: dict, n_new: int, web: bool) -> int:
@@ -3086,7 +3267,7 @@ def auto_allot(r: dict, n_new: int, web: bool, cap: int, left: int) -> dict:
         notes.append("上限のため、今回は Web を検索し直しません")
     per = max(1, min(per_full, (limit - writing - ext) // n)) if n else per_full
     if n and per < per_full:
-        notes.append(f"上限のため、観点ごとに新しい段落を {per * BATCH} 件まで読みます")
+        notes.append(f"上限のため、観点ごとに新しい段落を {per * batch_size()} 件まで読みます")
     return {"allot": per * n + ext + writing, "per": per, "web": web, "notes": notes}
 
 
@@ -3175,7 +3356,8 @@ def update_aspect(rid: str, r: dict, a: dict, ctx, new_docs: set[str], doc_sens,
     anchors = _anchors(r, a)
     cands = [p for p in ev["passages"] if p["doc_id"] in new_docs and p["id"] not in read and p["id"] not in sent
              and _anchored(p, anchors)]
-    cands = cands[:min(depth["chunks"], BATCH * allowance)]
+    bs = batch_size()
+    cands = cands[:min(depth["chunks"], bs * allowance)]
     if not cands:
         log(rid, "更新", f"「{a['title']}」: 新しい文書に関係する段落はありません（LLM は使いません）")
         return res
@@ -3185,11 +3367,11 @@ def update_aspect(rid: str, r: dict, a: dict, ctx, new_docs: set[str], doc_sens,
              or (form == "compare" and (f.get("data") or {}).get("target") == a["title"])][-12:]
     have = {(f["chunk_id"], f["data"].get("target"), f["data"].get("item"), forms.value_key(f["data"].get("value") or ""))
             for f in facts_of(rid, verified=None) if (f.get("data") or {}).get("target")} if form == "compare" else set()
-    for i in range(0, len(cands), BATCH):
+    for i in range(0, len(cands), bs):
         if res["calls"] >= allowance:
             res["cut"] = True
             break
-        batch = cands[i:i + BATCH]
+        batch = cands[i:i + bs]
         sent.update(c["id"] for c in batch)
         got = _extract(caller, r, a, batch, known, False, items=items)
         res["calls"] += 1
@@ -3883,7 +4065,7 @@ def detail(rid: str) -> dict | None:
     ext = websearch.external_docs(mats)
     r["materials"] = [dict(ext[d], status=(db.get_doc(d) or {}).get("status", "deleted")) for d in mats if d in ext]
     r["depth_label"] = DEPTHS[r["depth"]]["label"]
-    r["seconds_per_call"] = SECONDS_PER_CALL
+    r["seconds_per_call"] = seconds_per_call()
     r["progress"] = progress_of(r)
     r["queue_position"] = (RUNNER.status()["queue"].index(rid) + 1) if rid in RUNNER.status()["queue"] else 0
     facts = facts_of(rid, verified=None, excluded=None)

@@ -1724,7 +1724,8 @@ async function openSchedule(rid) {
   $("#sc-weekday").value = String(s.weekday ?? 0);
   $("#sc-day").innerHTML = Array.from({ length: 31 }, (_, i) => `<option value="${i + 1}">${i + 1} 日${i + 1 >= 29 ? "（無い月は月末）" : ""}</option>`).join("");
   $("#sc-day").value = String(s.day || 1);
-  $("#sc-time").value = s.time || "08:00";
+  const at = ((state.config || {}).research || {}).auto_time;     // 点検のおすすめ「自動の更新は夜に」で 21:00
+  $("#sc-time").value = s.time || (at && at.length === 5 ? at : "08:00");
   $("#sc-web").checked = !!s.web;
   $("#sc-export-on").checked = !!(s.export && s.export.dir);
   $("#sc-dir").value = (s.export && s.export.dir) || "";
@@ -2747,7 +2748,8 @@ function rsFactItems(list, title, acts) {
     const marks = (f.new ? `<span class="rs-f-new" title="第 ${f.version} 版の更新で見つけた事実">🆕 第 ${f.version} 版</span> ` : "")
       + (f.excluded ? '<span class="rs-f-gone" title="元の文書が範囲から無くなったため、節から外した事実">外した</span> '
         : f.gone ? '<span class="rs-f-gone" title="元の文書が範囲から無くなりました（削除・移動）。報告書の「前回からの変わった点」で節から外せます">元の文書が無い</span> ' : "")
-      + (f.superseded ? '<span class="rs-f-sup" title="同じフォルダ・同じ名前の新しい文書が増えました。新しい版の内容も確かめてください">新しい版あり</span> ' : "");
+      + (f.superseded ? '<span class="rs-f-sup" title="同じフォルダ・同じ名前の新しい文書が増えました。新しい版の内容も確かめてください">新しい版あり</span> ' : "")
+      + rsNearTag(f);
     const chk = acts ? rsCheckMarks(f, true) : "";
     return `<li class="${web ? "web" : ""} ${f.excluded ? "excluded" : ""} ${f.wrong ? "wrong" : ""}">${title ? `<span class="rs-f-aspect">${esc(title[f.group || f.aspect] || "")}</span> ` : ""}${web ? '<span class="rs-f-web" title="外部の事実（Web のページ・渡した資料）">🌐 外部</span> ' : ""}${marks}${tag}${esc(f.claim)}
     <div class="muted">「${esc(clip(f.quote, 120))}」— ${esc(web ? `${f.doc_title}${f.site ? `（${f.site}）` : ""}` : factPlace(f))}${ref ? ` <span class="cite${ref[0] === "W" ? " web" : ""}" data-ref="${esc(ref)}" tabindex="0">${esc(ref)}</span>` : ""}</div>${chk ? `<div class="rs-f-chks">${chk}</div>` : ""}</li>`;
@@ -3268,7 +3270,7 @@ function renderResearchReport() {
     <div class="rs-job hidden" id="rs-job" role="status"></div>
     <div class="rs-addpanel hidden" id="rs-addpanel"></div>
     <div class="rs-statline muted" id="rs-statline"></div>
-    ${rsSentHtml()}
+    ${rsSentHtml()}${rsCallsHtml()}
     ${(r.warnings || []).length ? `<div class="rs-warn">${r.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join("")}</div>` : ""}
     ${r.status === "failed" ? `<p class="warn-text">調査は途中で失敗しました。集めた事実で作った報告書です。${esc(r.error || "")}</p>` : ""}
     ${r.sensitivity === "public" ? "" : '<div class="rs-secret">【社外秘】この報告書は社外秘の資料を含みます。社外へ出さないでください（書き出した Word・Markdown にも印が入ります）。</div>'}
@@ -3286,7 +3288,8 @@ function rsRenderStatline() {
   const overview = rsForm(r) === "overview";       // 時系列の merged は「同じ出来事にまとめた事実」の数
   el.textContent = [overview ? `事実 ${(st.facts ?? 0) - (st.merged || 0)} 件${st.merged ? `（観点の間で重なった ${st.merged} 件は 1 つの節にまとめた）` : ""}` : `事実 ${st.facts ?? 0} 件`,
     `出典 ${st.sources ?? 0} 件（${st.web_sources ? `社内資料 ${(st.sources || 0) - st.web_sources}・外部 ${st.web_sources}` : `${st.docs ?? "?"} 文書`}）`,
-    st.dropped ? `引用を確かめられず捨てた事実 ${st.dropped} 件` : "",
+    st.dropped ? `引用を確かめられず捨てた事実 ${st.dropped} 件${st.near_shown ? `（うち本文に近い所がある ${st.near_shown} 件）` : ""}` : "",
+    st.near_used ? `近い引用で使った事実 ${st.near_used} 件（引用は本文の言葉に差し替え）` : "",
     st.cells ? `表のマス ${st.cells}（空 ${st.empty_cells || 0}${st.conflict_cells ? `・値の食い違い ${st.conflict_cells}` : ""}）` : "",
     st.events !== undefined ? `出来事 ${st.events} 件（時期 ${st.periods || 0}${st.merged ? `・同じ出来事にまとめた事実 ${st.merged}` : ""}${st.date_conflicts ? `・日付の食い違い ${st.date_conflicts}` : ""}${st.inferred ? `・年を補った日付 ${st.inferred}` : ""}${st.undated ? `・日付の無い事実 ${st.undated}` : ""}）` : "",
     st.conflicts && overview ? `社内と外部の食い違い ${st.conflicts} か所` : "",
@@ -3310,6 +3313,38 @@ function rsSentHtml() {                   // 外へ送ったもの（検索語�
         <td class="nowrap">${esc(clip(title[x.aspect] || (x.aspect ? "" : "依頼の資料"), 14))}</td>
         <td class="rs-sent-v">${x.kind === "fetch" || x.kind === "skipped" ? `<a href="${esc(x.value)}" target="_blank" rel="noopener noreferrer">${esc(clip(x.value, 80))}</a>` : esc(x.value)}${x.engine ? ` <span class="muted">（${esc(x.engine === "searxng" ? "SearXNG" : "DuckDuckGo")}）</span>` : ""}</td>
         <td class="reason">${out ? "送っていない" : x.ok ? "✅" : "❌"} ${esc(x.note || "")}</td></tr>`; }).join("")}</table></div></details>`;
+}
+
+const RS_SHAPE = { salvaged: "途中まで取り出した", cut: "上限で切れた", unreadable: "JSON が読めない", error: "呼べなかった" };
+
+function rsCallsHtml() {                  // LLM を呼んだ記録（v0.19.0）: 開いたときに読む
+  const r = rs.detail.research;
+  if (!r.calls) return "";
+  return `<details class="rs-more rs-calls" id="rs-calls" ${rs.callsOpen ? "open" : ""}><summary>🤖 LLM を呼んだ記録: ${r.calls} 回</summary>
+    <div id="rs-calls-body">${rs.calls && rs.calls.id === r.id ? rsCallsBody(rs.calls.data) : '<p class="hint">読み込んでいます…</p>'}</div></details>`;
+}
+
+function rsCallsBody(d) {
+  const list = d.calls || [], sm = d.summary || {};
+  if (!list.length) return '<p class="hint">この調査の記録はありません（v0.19.0 より前の調査、または記録の前に終わった調査です）。</p>';
+  const min = (sec) => (sec >= 90 ? `${Math.round(sec / 60)} 分` : `${Math.round(sec)} 秒`);
+  return `<p class="hint">仕事ごとの時間と、答えの形が崩れた回数です。秒数は、ほかの仕事が LLM を使い終わるのを待った分を除いています。
+      設定 › 調査 の「実際の LLM で点検する」で、深さごとの時間の見込みとおすすめの設定が分かります。</p>
+    <div class="rs-calls-sum">合計 ${min(sm.seconds || 0)}・1 回の中央値 ${sm.median} 秒・最長 ${sm.max} 秒${sm.retries ? `・やり直し ${sm.retries} 回` : ""}${sm.shaped ? `・形の崩れ ${sm.broken_shaped}/${sm.shaped} 回（計画・事実の抜き出し）` : ""}${sm.errors ? `・呼べなかった ${sm.errors} 回` : ""}
+      <span class="muted">（${(sm.tasks || []).map((t) => `${esc(t.label)} ${t.n} 回 ${min(t.seconds)}`).join("・")}）</span></div>
+    <div class="rd-log"><table class="log-table rs-calls-table"><tr><th>時刻</th><th>仕事</th><th class="num">秒</th><th class="num">送った字数</th><th class="num">返った字数</th><th>形</th></tr>
+    ${list.map((c) => `<tr class="${c.shape ? "bad" : ""}"><td class="nowrap">${esc(fmtDate(c.at).slice(11, 19))}</td><td class="nowrap">${esc(c.label)}</td>
+      <td class="num">${Number(c.seconds).toFixed(1)}</td><td class="num">${Number(c.sent).toLocaleString()}</td><td class="num">${Number(c.got).toLocaleString()}</td>
+      <td class="reason">${c.shape ? `⚠ ${esc(c.shape_label || RS_SHAPE[c.shape] || c.shape)}` : "✅"}${c.retries ? `・やり直し ${c.retries}` : ""}${c.note ? ` <span class="muted">${esc(clip(c.note, 60))}</span>` : ""}</td></tr>`).join("")}</table></div>`;
+}
+
+async function rsLoadCalls() {
+  const r = rs.detail.research;
+  const out = await api(`/api/research/${r.id}/calls`);
+  if (out.error || !rs.detail || rs.detail.research.id !== r.id) return;
+  rs.calls = { id: r.id, data: out };
+  const box = $("#rs-calls-body");
+  if (box) box.innerHTML = rsCallsBody(out);
 }
 
 function renderRsViewBody() {
@@ -3544,17 +3579,39 @@ function rsCheckMarks(f, acts) {          // 事実の印: 人が確かめた（
   return out.join(" ");
 }
 
+function rsNear(f) {                       // 近い引用（v0.19.0）: {score, llm, span, why, used}
+  const n = (f.data || {}).near;
+  return n && n.span ? n : null;
+}
+const RS_NEAR_WHY = { num: "数字が違う", neg: "打ち消しが違う" };
+function rsNearTag(f) {                    // 事実の一覧の印: 近い引用で使った・近いが落とした
+  const n = rsNear(f);
+  if (!n) return "";
+  if (n.used || f.adopted) return `<span class="rs-f-near" title="LLM の引用が本文と少し違ったため、本文の言葉に差し替えて使いました。LLM の言葉:「${esc(clip(n.llm, 80))}」">近い引用</span> `;
+  return `<span class="rs-f-near near-drop" title="本文に近い所があります（近さ ${n.score.toFixed(2)}${n.why ? `・${RS_NEAR_WHY[n.why] || ""}` : ""}）">近い${n.why ? `・${RS_NEAR_WHY[n.why] || ""}` : ""}</span> `;
+}
+function rsNearText(o, n) {                // 資料の本文の抜き出しの中で、近い区間に印
+  const text = o.text || "";
+  const i = n && n.span ? text.indexOf(n.span) : -1;
+  if (i < 0) return esc(text || "（本文を読めませんでした）");
+  return `${esc(text.slice(0, i))}<mark>${esc(n.span)}</mark>${esc(text.slice(i + n.span.length))}`;
+}
+
 function rsDroppedHtml(list, title) {     // 確かめで落ちた事実: LLM の引用と資料の本文を見比べ、正しければ［使う］
+  // 近い引用（本文に近い所がある）を先頭に。数字・打ち消しが違うものは、人が拾うことが少ないのでその後
+  const near = (f) => (rsNear(f) && !f.adopted ? rsNear(f).score - (rsNear(f).why ? 1 : 0) : -9);
+  list = [...list].sort((a, b) => near(b) - near(a));
   return `<div class="rs-who"><label for="rs-checker">確かめる人</label>
       <input type="text" id="rs-checker" maxlength="40" value="${esc(rsChecker())}" placeholder="名前（空ならこの PC のログイン名）" autocomplete="name"></div>
     <ul class="rs-drops">${list.map((f) => {
       const o = f.original || {};
-      return `<li class="${f.adopted ? "adopted" : ""}">
-        <div class="rs-drop-claim">${title ? `<span class="rs-f-aspect">${esc(title[f.group || f.aspect] || "")}</span> ` : ""}${f.origin === "web" ? '<span class="rs-f-web">🌐 外部</span> ' : ""}${esc(f.claim)}</div>
+      const n = rsNear(f);
+      return `<li class="${f.adopted ? "adopted" : ""}${n && !f.adopted ? " near" : ""}">
+        <div class="rs-drop-claim">${rsNearTag(f)}${title ? `<span class="rs-f-aspect">${esc(title[f.group || f.aspect] || "")}</span> ` : ""}${f.origin === "web" ? '<span class="rs-f-web">🌐 外部</span> ' : ""}${esc(f.claim)}</div>
         <div class="rs-drop-cmp">
-          <div><div class="rs-drop-k">LLM の引用</div><q>${esc(f.quote)}</q></div>
-          <div><div class="rs-drop-k">資料の本文（いちばん近いところ）— <button class="link-btn" type="button" data-fopen="${esc(f.id)}">${esc(clip(f.origin === "web" ? f.doc_title : factPlace(f), 40))}</button></div>
-            <p>${o.head ? "…" : ""}${esc(o.text || "（本文を読めませんでした）")}${o.tail ? "…" : ""}</p></div>
+          <div><div class="rs-drop-k">LLM の引用</div><q>${esc(n ? n.llm : f.quote)}</q></div>
+          <div><div class="rs-drop-k">資料の本文（${n ? "印は近い所。使うと、引用はこの言葉になります" : "いちばん近いところ"}）— <button class="link-btn" type="button" data-fopen="${esc(f.id)}">${esc(clip(f.origin === "web" ? f.doc_title : factPlace(f), 40))}</button></div>
+            <p>${o.head ? "…" : ""}${rsNearText(o, n)}${o.tail ? "…" : ""}</p></div>
         </div>
         <div class="rs-drop-acts">${f.adopted ? rsCheckMarks(f, true)
           : `<button class="btn small" type="button" data-fadopt="${esc(f.id)}">使う</button><span class="muted">資料と見比べて正しければ。次に節を書き直すときから使います</span>`}</div></li>`;
@@ -3635,9 +3692,10 @@ function rsRenderTrace() {
           <div class="rs-tr-marks">${rsCheckMarks(f, !old)}</div></div>
         <div class="rs-tr-edge" aria-hidden="true"><i></i></div>
         <button class="rs-tr-node quote" type="button" data-tropen="${i}" title="押すと、文書のこの場所を開きます">
-          <span class="rs-tr-k">引用${a.found ? "" : '<span class="rs-tr-nf">本文にそのままは無い引用</span>'}</span>
+          <span class="rs-tr-k">引用${a.found ? "" : '<span class="rs-tr-nf">本文にそのままは無い引用</span>'}${rsNear(f) ? ' <span class="rs-f-near">〔近い引用〕</span>' : ""}</span>
           <span class="rs-tr-q">${esc(a.before || "")}${a.hit ? `<mark>${esc(a.hit)}</mark>` : ""}${esc(a.after || "")}</span>
-          ${a.found ? "" : `<span class="rs-tr-lq">LLM の引用:「${esc(clip(f.quote, 120))}」</span>`}</button>
+          ${a.found ? "" : `<span class="rs-tr-lq">LLM の引用:「${esc(clip(f.quote, 120))}」</span>`}
+          ${rsNear(f) ? `<span class="rs-tr-lq">LLM の言葉:「${esc(clip(rsNear(f).llm, 120))}」— 本文と少し違ったため、本文の言葉に差し替えました（近さ ${rsNear(f).score.toFixed(2)}）</span>` : ""}</button>
         <div class="rs-tr-edge" aria-hidden="true"><i></i></div>
         <button class="rs-tr-node place" type="button" data-tropen="${i}" title="押すと、文書を開きます">
           <span class="rs-tr-k">文書の場所</span>
@@ -4122,6 +4180,7 @@ $("#rs-body").addEventListener("focusout", (ev) => {
 $("#rs-body").addEventListener("toggle", (ev) => {
   const d = ev.target;
   if (d.id === "rs-sent") rs.sentOpen = d.open;
+  if (d.id === "rs-calls") { rs.callsOpen = d.open; if (d.open) rsLoadCalls(); }
   if (d.classList && d.classList.contains("rs-asp")) { if (d.open) rs.openAspects.add(d.dataset.aid); else rs.openAspects.delete(d.dataset.aid); }
 }, true);
 $("#rs-body").addEventListener("dragstart", (ev) => {
@@ -5644,11 +5703,9 @@ async function loadSettings() {
   $("#sp-browser-note").textContent = browserSpeechNote();
   $("#up-sens").value = cfg.policy.default_sensitivity;
   const rc = cfg.research || {};
-  $("#rc-depth").value = rc.depth || "standard";
-  for (const d of ["shallow", "standard", "deep"]) $(`#rc-calls_${d}`).value = rc[`calls_${d}`] ?? "";
-  $("#rc-auto_daily_limit").value = rc.auto_daily_limit ?? 60;
-  syncResearchNote();
+  fillResearchCfg(rc);
   loadTplSettings();
+  loadSelftest();
   const wc = rc.web || {};
   $("#rw-enabled").checked = !!wc.enabled;
   $("#rw-engine").value = wc.engine || "duckduckgo";
@@ -5694,6 +5751,136 @@ async function testWebSearch() {
 }
 $("#rw-test").addEventListener("click", testWebSearch);
 $("#rw-test-q").addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); testWebSearch(); } });
+
+function fillResearchCfg(rc) {             // 設定 › 調査 の欄（点検のおすすめを押した後にも使う）
+  $("#rc-depth").value = rc.depth || "standard";
+  for (const d of ["shallow", "standard", "deep"]) $(`#rc-calls_${d}`).value = rc[`calls_${d}`] ?? "";
+  $("#rc-auto_daily_limit").value = rc.auto_daily_limit ?? 60;
+  $("#rc-batch").value = String(rc.batch || 6);
+  $("#rc-auto_time").value = rc.auto_time || "";
+  $("#rc-fact_nums").checked = rc.fact_nums !== false;
+  syncResearchNote();
+}
+
+// 設定 › 調査 › 実際の LLM で点検する（v0.19.0）: フォルダとひな形を選んで浅い調査を流し、数字とおすすめを見る
+const ck = { data: null, timer: null, formFor: "" };
+const CK_TPL_ICON = { overview: "📝", compare: "📊", timeline: "🗓" };
+async function loadSelftest() {
+  clearTimeout(ck.timer);
+  const r = await api("/api/research/selftest");
+  if (r.error) return;
+  ck.data = r;
+  renderSelftestForm();
+  renderSelftest();
+  if ((r.selftests || []).some((x) => x.status === "running") && !$("#tab-settings").classList.contains("hidden")) {
+    ck.timer = setTimeout(loadSelftest, 2000);
+  }
+}
+function renderSelftestForm() {
+  const d = ck.data;
+  const sel = $("#ck-folder"), cur = sel.options.length ? sel.value : null;
+  const sig = JSON.stringify([(d.folders || []).map((f) => [f.path, f.count]), (d.templates || []).map((t) => t.key)]);
+  if (ck.formFor === sig) return;               // 入れかけの言葉を消さない
+  ck.formFor = sig;
+  sel.innerHTML = (d.folders || []).map((f) => `<option value="${esc(f.path)}">${"　".repeat(Math.max(0, f.depth - 1))}${esc(f.path ? f.name : "すべての文書")}（${f.count}）</option>`).join("");
+  const paths = (d.folders || []).map((f) => f.path);
+  if (paths.includes(cur)) sel.value = cur;
+  else if (paths.length > 1) sel.value = paths[1];        // 既定はいちばん上のフォルダ（すべての文書より実際に近い）
+  const old = {};
+  $$("#ck-tpls [data-ck-blank]").forEach((el) => { old[el.dataset.ckBlank] = el.value; });
+  const on = new Set($$("#ck-tpls [data-ck-tpl]:checked").map((el) => el.dataset.ckTpl));
+  if (!on.size) on.add("customer");
+  $("#ck-tpls").innerHTML = (d.templates || []).map((t) => `<div class="ck-tpl${on.has(t.key) ? " on" : ""}">
+      <label class="check"><input type="checkbox" data-ck-tpl="${esc(t.key)}" ${on.has(t.key) ? "checked" : ""}> ${CK_TPL_ICON[t.form] || "📝"} ${esc(t.name)}</label>
+      <div class="ck-blanks">${(t.blanks || []).map((b) => { const k = `${t.key}|${b.label}`;
+        return `<input type="text" data-ck-blank="${esc(k)}" maxlength="40" value="${esc(old[k] || "")}" placeholder="${esc(b.label)}（${esc(b.hint || "")}）" aria-label="${esc(t.name)}: ${esc(b.label)}">`; }).join("")}</div></div>`).join("");
+}
+$("#ck-tpls").addEventListener("change", (ev) => {
+  const c = ev.target.closest("[data-ck-tpl]");
+  if (c) c.closest(".ck-tpl").classList.toggle("on", c.checked);
+});
+$("#ck-run").addEventListener("click", async () => {
+  const keys = $$("#ck-tpls [data-ck-tpl]:checked").map((el) => el.dataset.ckTpl);
+  const msg = $("#ck-msg");
+  if (!keys.length) { msg.innerHTML = '<span class="warn-text">ひな形を 1 つ以上選んでください</span>'; return; }
+  const values = {};
+  for (const el of $$("#ck-tpls [data-ck-blank]")) {
+    const [key, label] = el.dataset.ckBlank.split("|");
+    if (!keys.includes(key)) continue;
+    if (!el.value.trim()) { msg.innerHTML = `<span class="warn-text">「${esc(label)}」を入れてください</span>`; el.focus(); return; }
+    (values[key] = values[key] || {})[label] = el.value.trim();
+  }
+  $("#ck-run").disabled = true;
+  msg.textContent = "点検を始めています…";
+  const out = await api("/api/research/selftest", { folder: $("#ck-folder").value, templates: keys, values });
+  $("#ck-run").disabled = false;
+  if (out.error) { msg.innerHTML = `<span class="warn-text">${esc(out.error)}</span>`; return; }
+  msg.textContent = `点検を始めました（${keys.length} テーマ・浅い）。この画面で進み具合が分かります`;
+  loadSelftest();
+});
+
+function ckPct(x) { return x == null ? "—" : `${Math.round(x * 100)}%`; }
+function ckWhen(t) { return t ? fmtDate(t).slice(0, 16) : ""; }
+function ckMin(sec) { return sec >= 90 ? `${Math.round(sec / 60)} 分` : `${Math.round(sec)} 秒`; }
+function renderSelftest() {
+  const list = (ck.data || {}).selftests || [];
+  const box = $("#ck-result");
+  const run = list.find((x) => x.status === "running");
+  $("#ck-run").disabled = !!run;
+  if (!list.length) { box.innerHTML = '<p class="hint">まだ点検していません。</p>'; return; }
+  const cur = list[0];
+  const older = list.slice(1).filter((x) => x.status === "done");
+  box.innerHTML = (cur.status === "running" ? ckProgressHtml(cur) : ckCardHtml(cur))
+    + (older.length ? `<details class="rs-more ck-older"><summary>これまでの点検 ${older.length} 件</summary><ul class="ck-older-list">${older.map((x) => { const r = x.result || {};
+      return `<li>${esc(ckWhen(x.finished_at))}・${esc((x.llm || {}).label || "")} ${esc((x.llm || {}).model || "")}・1 回 ${r.calls ? r.calls.median : "—"} 秒・崩れ ${ckPct(r.broken_ratio)}・落ちた引用 ${ckPct(r.dropped_ratio)}・番号 ${ckPct(r.nums_ratio)}</li>`; }).join("")}</ul></details>` : "");
+}
+function ckProgressHtml(st) {
+  return `<div class="ck-card running"><div class="ck-head"><b>点検中</b><span class="muted">${esc(ckWhen(st.created_at))}・${esc(st.llm.label || "")} LLM ${esc(st.llm.model || "")}・浅い</span></div>
+    <ul class="ck-prog">${(st.progress || []).map((p) => `<li><span class="ck-prog-t">${esc(p.title)}</span>
+      <span class="muted">${esc(p.status_label)}・LLM ${p.calls}/${p.budget} 回</span>
+      <div class="rs-bar" title="${Math.round((p.progress || 0) * 100)}%"><span style="width:${Math.round((p.progress || 0) * 100)}%"></span></div></li>`).join("")}</ul>
+    <p class="hint">終わると、ここに点検の結果が出ます。ほかの画面に移っても点検は続きます。</p></div>`;
+}
+function ckCardHtml(st) {
+  const r = st.result || {}, c = r.calls || {}, th = (ck.data || {}).thresholds || {};
+  const est = (r.estimates || []).map((e) => `${esc(e.label)}で約 ${e.minutes} 分（${e.calls} 回）`).join("・");
+  const miss = (r.dropped || 0) + (r.near_used || 0);
+  const row = (k, v, bad, note) => `<div class="ck-stat${bad ? " bad" : ""}"><div class="ck-k">${k}</div><div class="ck-v">${v}</div>${note ? `<div class="ck-n muted">${note}</div>` : ""}</div>`;
+  const recs = r.recommend || [];
+  return `<div class="ck-card"><div class="ck-head"><b>点検の結果</b><span class="muted">${esc(ckWhen(st.finished_at))}・${esc(st.llm.label || "")} LLM ${esc(st.llm.model || "")}・${(r.themes || []).length} テーマ・浅い</span></div>
+    <div class="ck-stats">
+      ${row("LLM 1 回の時間", `中央値 ${c.median} 秒・最長 ${c.max} 秒`, c.median > (th.slow || 60), `全 ${c.n} 回・合計 ${ckMin(c.seconds || 0)}。見込み: ${est}`)}
+      ${row("答えの形の崩れ", `${c.broken_shaped || 0}/${c.shaped || 0} 回（${ckPct(r.broken_ratio)}）`, r.broken_ratio > (th.broken_max || 0.2), "計画・事実の抜き出しで、JSON が読めない・途中で切れた・やり直した回数")}
+      ${row("引用の確認で落ちた事実", `${r.dropped}/${r.facts} 件（${ckPct(r.dropped_ratio)}）`, false, miss ? `本文にそのまま無かった ${miss} 件のうち、近い引用 ${(r.near_used || 0) + (r.near_shown || 0)} 件（${ckPct(r.near_ratio)}。使った ${r.near_used || 0}・人へ回した ${r.near_shown || 0}）` : "本文にそのまま無かった引用はありません")}
+      ${row("文の末尾に事実の番号", r.nums_ratio == null ? "—" : `${r.nums}/${r.sentences} 文（${ckPct(r.nums_ratio)}）`, r.nums_ratio != null && r.nums_ratio < (th.nums_min || 0.5), st.llm.fact_nums === false ? "番号を頼まない設定で流しました" : "付けなかった文は、文の出典の番号から根拠を推定します")}
+      ${row("〔出典なし〕の文", `${r.no_source} 文`, false, "")}
+    </div>
+    <div class="ck-recs"><div class="ck-k">おすすめ</div>${recs.length ? recs.map((x) => `<div class="ck-rec${x.applied || x.done ? " done" : ""}">
+        <div class="ck-rec-t"><b>${esc(x.title)}</b><span class="muted">${esc(x.why)}</span></div>
+        <div class="ck-rec-e">${esc(x.effect)}</div>
+        <div class="ck-rec-a">${x.applied || x.done ? `<span class="ck-ok">✓ ${x.applied ? "変えました" : "いまの設定はこのとおりです"}（設定 › 調査 で戻せます）</span>`
+          : `<button class="btn small" type="button" data-ck-apply="${esc(x.key)}">この設定にする</button>`}</div></div>`).join("")
+      : '<p class="hint">いまの設定のままで使えます。</p>'}</div>
+    <details class="rs-more"><summary>テーマごと</summary><table class="log-table ck-themes"><tr><th>報告書</th><th>状態</th><th class="num">LLM</th><th class="num">時間</th><th class="num">事実</th><th class="num">落ちた</th></tr>
+      ${(r.themes || []).map((t) => `<tr><td><button class="link-btn" type="button" data-ck-open="${esc(t.id)}">${esc(t.title)}</button></td><td class="nowrap">${esc(t.status_label)}</td>
+        <td class="num">${t.calls}</td><td class="num">${ckMin(t.seconds)}</td><td class="num">${t.facts}</td><td class="num">${t.dropped}</td></tr>`).join("")}</table></details></div>`;
+}
+$("#ck-result").addEventListener("click", async (ev) => {
+  const a = ev.target.closest("[data-ck-apply]");
+  if (a) {
+    const st = ck.data.selftests[0];
+    a.disabled = true;
+    const out = await api(`/api/research/selftest/${st.id}/apply`, { key: a.dataset.ckApply });
+    if (out.error) { toast(out.error); a.disabled = false; return; }
+    toast(out.selftest.note || "設定を変えました");
+    const cfg = await api("/api/config");
+    if (!cfg.error) { state.config = cfg; fillResearchCfg(cfg.research || {}); rs.depth = null; }
+    loadSelftest();
+    return;
+  }
+  const o = ev.target.closest("[data-ck-open]");
+  if (o) rsOpenFromAnywhere(o.dataset.ckOpen);
+});
 
 function syncResearchNote() {
   const n = (d) => Number($(`#rc-calls_${d}`).value) || 0;
@@ -5848,6 +6035,9 @@ async function saveSettings(quiet) {
   const research = { depth: $("#rc-depth").value, web: webForm() };
   for (const d of ["shallow", "standard", "deep"]) research[`calls_${d}`] = Number($(`#rc-calls_${d}`).value) || undefined;
   if ($("#rc-auto_daily_limit").value !== "") research.auto_daily_limit = Number($("#rc-auto_daily_limit").value);
+  research.batch = Number($("#rc-batch").value) || 6;
+  research.fact_nums = $("#rc-fact_nums").checked;
+  research.auto_time = $("#rc-auto_time").value.trim();
   const cfg = await api("/api/config", { profiles, policy, rag, decision_api, speech: speechCfg, research });
   rs.depth = null;           // 調査の依頼画面の深さを、新しい既定に合わせる
   state.config = cfg;

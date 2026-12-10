@@ -30,7 +30,7 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 from docvault import (__version__, config, db, decision_api, entitydict, folders, graph, rag,  # noqa: E402
-                      ragopts, readings, research, research_auto, speech, websearch)
+                      ragopts, readings, research, research_auto, research_check, speech, websearch)
 from docvault.extract import SUPPORTED  # noqa: E402
 from docvault.indexer import ALL_STAGES, INDEXER, register_upload, resume_pending  # noqa: E402
 from docvault.llm import LLM, LLMError  # noqa: E402
@@ -581,6 +581,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"chat": chat, "messages": db.chat_messages(parts[2])})
         elif route == "/api/research":
             self._json(research.list_all())
+        elif route == "/api/research/selftest":
+            self._json(research_check.list_all())
+        elif len(parts) == 4 and parts[:3] == ["api", "research", "selftest"]:
+            try:
+                self._json({"selftest": research_check.get(parts[3])})
+            except LookupError as e:
+                self._json({"error": str(e)}, 404)
+        elif len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "calls":
+            try:
+                self._json(research_check.calls_of(parts[2]))
+            except LookupError as e:
+                self._json({"error": str(e)}, 404)
         elif self._is_auto_route(parts):
             self._research_auto("GET", parts, {})
         elif route == "/api/research/prefill":
@@ -936,6 +948,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(websearch.try_search(cfg, query))
         elif self._is_auto_route(parts):
             self._research_auto("POST", parts, body)
+        elif parts[:3] == ["api", "research", "selftest"] and len(parts) in (3, 5):
+            # 実際の LLM の点検: 始める（POST /selftest）・おすすめを使う（POST /selftest/{id}/apply）
+            try:
+                if len(parts) == 3:
+                    self._json({"selftest": research_check.start(body)})
+                elif parts[4] == "apply":
+                    self._json({"selftest": research_check.apply(parts[3], str(body.get("key") or ""))})
+                else:
+                    self._json({"error": "不明な操作です"}, 400)
+            except LookupError as e:
+                self._json({"error": str(e)}, 404)
+            except ValueError as e:
+                self._json({"error": str(e)}, 400)
         elif route == "/api/research" or (len(parts) in (4, 5, 6) and parts[:2] == ["api", "research"]):
             self._research_post(parts, body)
         elif route == "/api/chats":
