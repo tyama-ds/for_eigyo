@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import os
 import threading
 from pathlib import Path
@@ -111,6 +112,14 @@ DEFAULT_CONFIG: dict = {
         "calls_shallow": 10,
         "calls_standard": 26,
         "calls_deep": 42,
+        # 自動の更新（v0.17.0）: 1 日に使う LLM の回数の合計の上限（超える分は翌日に回す）
+        "auto_daily_limit": 60,
+        # 点検のおすすめで変わる設定（v0.19.0）: batch=事実の抜き出し 1 回で渡す段落の数（3〜6）/
+        # fact_nums=節を書くとき文の末尾に事実の番号 {F3} を頼むか（頼まなければ出典の番号から推定）/
+        # auto_time=自動の更新を付けるときの既定の時刻（空なら 8:00。「夜に」で 21:00）
+        "batch": 6,
+        "fact_nums": True,
+        "auto_time": "",
         # 外部の事実（v0.14.0）: 社内の資料に無い事実を Web と依頼で渡した URL から補う。外へ出るのは検索語と URL だけ。
         # engine: duckduckgo（ddgs が入っていればそれ。Deep Research Tool と同じ）/ searxng（社内の SearXNG）。
         # use_proxy・proxy_url: 空なら環境変数、無ければ Windows のシステムのプロキシ。
@@ -319,6 +328,21 @@ def save_config(update: dict) -> dict:
                 val = _clamp(research[key], 4, 200, int)
                 if val is not None:
                     cfg["research"][key] = val
+        if "auto_daily_limit" in research:
+            val = _clamp(research["auto_daily_limit"], 0, 1000, int)
+            if val is not None:
+                cfg["research"]["auto_daily_limit"] = val
+        if "batch" in research:
+            val = _clamp(research["batch"], 3, 6, int)
+            if val is not None:
+                cfg["research"]["batch"] = val
+        if "fact_nums" in research:
+            cfg["research"]["fact_nums"] = bool(research["fact_nums"])
+        if isinstance(research.get("auto_time"), str):
+            t = research["auto_time"].strip()
+            m = re.fullmatch(r"(\d{1,2}):(\d{2})", t)
+            if not t or (m and int(m.group(1)) < 24 and int(m.group(2)) < 60):
+                cfg["research"]["auto_time"] = f"{int(m.group(1)):02d}:{m.group(2)}" if m else ""
         web = research.get("web")
         if isinstance(web, dict):
             dst = cfg["research"]["web"]

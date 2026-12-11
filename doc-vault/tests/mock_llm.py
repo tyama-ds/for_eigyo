@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KNOWN_ENTITIES = [
@@ -19,6 +20,11 @@ KNOWN_ENTITIES = [
 WEB_TITLES = ("概要", "品質")     # 計画で「社内＋Web」にする観点（Web 検索を入れたとき）
 EMBED_DIM = 48
 REQUESTS: list[dict] = []          # テストから送信内容を検査するための記録
+FACT_NUMS = [True]                 # 調査の執筆で、文の終わりに事実の番号 {F3} を付けるか（False: 付けない LLM）
+NEAR = [False]                     # 事実の抜き出しで、一字だけ言い換えた引用・数字を変えた引用を混ぜる（近い引用）
+DELAY = [0.0]                      # 調査の呼び出しごとに待つ秒数（点検: 遅い LLM）
+BROKEN_EVERY = [0]                 # 事実の抜き出しの N 回に 1 回、JSON の無い答えを返す（点検: 形の崩れ）
+_EXTRACTS = [0]
 
 
 def embed_vector(text: str) -> list[float]:
@@ -33,6 +39,12 @@ def embed_vector(text: str) -> list[float]:
 def respond(prompt: str) -> str:
     m = re.search(r"\[TASK:([a-z0-9_]+)\]", prompt)
     task = m.group(1) if m else ""
+    if task.startswith("research_") and DELAY[0]:
+        time.sleep(DELAY[0])
+    if task.startswith("research_extract") and BROKEN_EVERY[0]:
+        _EXTRACTS[0] += 1
+        if _EXTRACTS[0] % BROKEN_EVERY[0] == 0:
+            return "すみません、うまくまとめられませんでした。もう一度お願いします。"
     if task == "graph_extract":
         body = prompt.split("# テキスト", 1)[-1]
         found = [(n, t) for n, t in KNOWN_ENTITIES if n in body]
@@ -174,9 +186,32 @@ def research_extract(prompt: str) -> str:
             facts.append({"i": int(num), "claim": best, "quote": best})
     if parts:
         facts.append({"i": 1, "claim": "作り話の事実", "quote": FAKE_QUOTE})
+    if NEAR[0]:
+        facts += near_facts(parts)
     follow = "（追加の検索の結果です）" in prompt
     return json.dumps({"facts": facts, "missing": "" if follow else "詳しい経緯",
                        "query": "" if follow else q.strip().splitlines()[0][:30] + " 経緯"}, ensure_ascii=False)
+
+
+def near_facts(parts) -> list[dict]:
+    """近い引用: 段落の長い文の語尾を言い換えた引用（「た。」→「ました。」。使う）と、文の数字を 1 つ変えた引用（落とす）。"""
+    out = []
+    for num, text in parts:
+        sents = [x.strip() for x in re.split(r"(?<=[。！？])|\n", text)
+                 if len(x.strip()) >= 24 and x.strip().endswith("。") and not re.match(r"[）)(（#\-・|]", x.strip())]
+        plain = [x for x in sents if not re.search(r"\d|な[いくかし]|ませ|ず|未|不|無|非", x)]
+        plain.sort(key=lambda x: not x.endswith("た。"))
+        if plain and not any(f["claim"].startswith("近い:") for f in out):
+            x = plain[0]
+            q = x[:-2] + "ました。" if x.endswith("た。") else x[:-1] + "とのこと。"     # 語尾だけの言い換え
+            out.append({"i": int(num), "claim": "近い:" + x[:20], "quote": q})
+        nums = [x for x in sents if re.search(r"\d", x)]
+        if nums and not any(f["claim"].startswith("数字:") for f in out):
+            x = nums[0]
+            d = re.search(r"\d", x)
+            out.append({"i": int(num), "claim": "数字:" + x[:20],
+                        "quote": x[:d.start()] + str((int(d.group()) + 1) % 10) + x[d.end():]})
+    return out
 
 
 COMPARE_ITEMS = ["給電方式", "通信距離", "保証期間", "不具合"]
@@ -258,31 +293,40 @@ def research_extract_timeline(prompt: str) -> str:
     return json.dumps({"facts": facts, "missing": "", "query": ""}, ensure_ascii=False)
 
 
+def _fnum(num: str) -> str:
+    """文の終わりに付ける事実の番号（FACT_NUMS が偽なら付けない）。"""
+    return f"{{F{num}}}" if num and FACT_NUMS[0] else ""
+
+
 def research_period(prompt: str) -> str:
-    """時期の流れ: 出来事の先頭 2 件を、出典番号つきの文にする。"""
+    """時期の流れ: 出来事の先頭 2 件を、出典番号（と出来事の番号）つきの文にする。"""
     RESEARCH_CALLS.append("section")
-    rows = re.findall(r"^- (.+?): (.*?)。((?:\[[SW]\d+\])+)", prompt, re.M)
-    return "\n".join(f"{d}、{t}。{refs}" for d, t, refs in rows[:2]) or "この時期の出来事は資料からは分かりませんでした。"
+    events = prompt.split("# この時期の出来事", 1)[-1].split("# 書き方", 1)[0]
+    rows = re.findall(r"^- (?:F(\d+) )?(.+?): (.*?)。((?:\[[SW]\d+\])+)", events, re.M)
+    return "\n".join(f"{d}、{t}。{refs}{_fnum(n)}" for n, d, t, refs in rows[:2]) \
+        or "この時期の出来事は資料からは分かりませんでした。"
 
 
 def research_section(prompt: str) -> str:
-    """節の執筆: 事実の先頭 3 件を、出典番号つきの文にする。"""
+    """節の執筆: 事実の先頭 3 件を、出典番号（と事実の番号）つきの文にする。"""
     RESEARCH_CALLS.append("section")
-    rows = re.findall(r"^- \[([SW]\d+)\] (.*?)（引用:", prompt, re.M)
-    pick = [x for x in rows if x[0][0] == "S"][:2] + [x for x in rows if x[0][0] == "W"][:2]
+    rows = re.findall(r"^- (?:F(\d+) )?\[([SW]\d+)\] (.*?)（引用:", prompt, re.M)
+    pick = [x for x in rows if x[1][0] == "S"][:2] + [x for x in rows if x[1][0] == "W"][:2]
     out = []
     conflict = "〔食い違い〕" in prompt and "節「品質」" in prompt      # 「品質」の節: 最初の外部の文に食い違いの印
-    for ref, claim in (pick or rows)[:4]:
+    for num, ref, claim in (pick or rows)[:4]:
         mark = "〔食い違い〕" if conflict and ref[0] == "W" else ""
         conflict = conflict and not mark
-        out.append(f"{mark}{claim.rstrip('。')}。[{ref}]")
+        out.append(f"{mark}{claim.rstrip('。')}。[{ref}]{_fnum(num)}")
     return "\n".join(out) or "資料からは分かりませんでした。"
 
 
 def research_summary(prompt: str) -> str:
-    """要旨: 各節の最初の文（出典つき）を並べる。"""
+    """要旨: 各節の最初の文（出典つき。事実の番号もそのまま）を並べる。"""
     RESEARCH_CALLS.append("summary")
-    firsts = re.findall(r"^## .*\n(.*?\[[SW]\d+\])", prompt, re.M)
+    firsts = re.findall(r"^## .*\n(.*?(?:\[[SW]\d+\])+(?:\{F\d+\})*)", prompt, re.M)
+    if not FACT_NUMS[0]:
+        firsts = [re.sub(r"\{F\d+\}", "", x) for x in firsts]
     return "\n".join(firsts[:3]) or "要旨です。"
 
 
@@ -291,10 +335,14 @@ def research_rewrite(prompt: str) -> str:
     RESEARCH_CALLS.append("rewrite")
     instruction = prompt.split("# 指示", 1)[-1].split("# いまの本文", 1)[0]
     material = prompt.split("# 使える材料", 1)[-1].split("# 書き方", 1)[0]
-    rows = re.findall(r"^- \[([SW]\d+)\] (.*?)（引用:", material, re.M) \
-        or [(m.group(2), m.group(1)) for m in re.finditer(r"^(.*?)\[([SW]\d+)\]", material, re.M)]
+    rows = [(f"{{F{n}}}" if n else "", ref, claim)
+            for n, ref, claim in re.findall(r"^- (?:F(\d+) )?\[([SW]\d+)\] (.*?)（引用:", material, re.M)] \
+        or [(f"{{F{m.group(1)}}}" if m.group(1) else m.group(4), m.group(3), m.group(2))
+            for m in re.finditer(r"^(?:- )?(?:F(\d+) )?(.*?)\[([SW]\d+)\](?:\[[SW]\d+\])*((?:\{F\d+\})*)",
+                                 material, re.M)]
     n = 1 if "短く" in instruction else 2
-    return "\n".join(f"書き直し: {claim.strip().rstrip('。')}。[{ref}]" for ref, claim in rows[:n]) or "書き直せません。"
+    return "\n".join(f"書き直し: {claim.strip().rstrip('。')}。[{ref}]{f if FACT_NUMS[0] else ''}"
+                     for f, ref, claim in rows[:n]) or "書き直せません。"
 
 
 def decide(prompt: str) -> str:

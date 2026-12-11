@@ -265,9 +265,41 @@ CREATE TABLE IF NOT EXISTS research_facts (
   data TEXT NOT NULL DEFAULT '{}',
   version INTEGER NOT NULL DEFAULT 1,
   excluded INTEGER NOT NULL DEFAULT 0,
+  checked_by TEXT NOT NULL DEFAULT '',
+  checked_at REAL NOT NULL DEFAULT 0,
+  wrong INTEGER NOT NULL DEFAULT 0,
+  wrong_by TEXT NOT NULL DEFAULT '',
+  wrong_at REAL NOT NULL DEFAULT 0,
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rf_research ON research_facts(research_id, aspect);
+-- 事実の台帳（v0.20.0）: 同じ文書の同じ引用を 1 つの事実とみなし（鍵 = research_facts.ledger）、人の確かめの印を
+-- 調査をまたいで持つ。誤り（誰・いつ・どの調査で・その調査の主張）・人が確かめた（誰・いつ・どの調査で）・
+-- 元の文書が変わった（差し替わった文書の本文に引用が無い）
+CREATE TABLE IF NOT EXISTS fact_marks (
+  key TEXT PRIMARY KEY,
+  doc_id TEXT NOT NULL DEFAULT '',
+  wrong INTEGER NOT NULL DEFAULT 0,
+  wrong_by TEXT NOT NULL DEFAULT '',
+  wrong_at REAL NOT NULL DEFAULT 0,
+  wrong_from TEXT NOT NULL DEFAULT '',
+  wrong_claim TEXT NOT NULL DEFAULT '',
+  checked_by TEXT NOT NULL DEFAULT '',
+  checked_at REAL NOT NULL DEFAULT 0,
+  checked_from TEXT NOT NULL DEFAULT '',
+  changed_at REAL NOT NULL DEFAULT 0,
+  changed_doc TEXT NOT NULL DEFAULT '',
+  changed_title TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL DEFAULT 0
+);
+-- 「この調査では誤りではない」: ほかの調査で付いた誤りの印を、この調査だけ切り離す
+CREATE TABLE IF NOT EXISTS fact_skips (
+  key TEXT NOT NULL,
+  research_id TEXT NOT NULL,
+  skip_by TEXT NOT NULL DEFAULT '',
+  skip_at REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (key, research_id)
+);
 -- 報告書の版（v0.16.0）: 版ごとに、範囲の文書（id と中身の sha256）・節・出典・統計と、前の版からの変わった点
 CREATE TABLE IF NOT EXISTS research_versions (
   research_id TEXT NOT NULL,
@@ -314,6 +346,75 @@ CREATE TABLE IF NOT EXISTS research_sent (
   note TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_rs_research ON research_sent(research_id, at);
+-- 調査のひな形（v0.17.0・research_auto.py）: 形・計画（観点・比較の項目・年表の出来事の種類）・範囲（フォルダ名だけ）・
+-- 深さ・Web の設定と、空欄（［顧客］のように、使うときに入れる言葉）。builtin は最初から入れておくもの
+CREATE TABLE IF NOT EXISTS research_templates (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  form TEXT NOT NULL DEFAULT 'overview',
+  theme TEXT NOT NULL DEFAULT '',
+  purpose TEXT NOT NULL DEFAULT '',
+  plan TEXT NOT NULL DEFAULT '{}',
+  scope TEXT NOT NULL DEFAULT '{}',
+  depth TEXT NOT NULL DEFAULT 'standard',
+  mode TEXT NOT NULL DEFAULT 'auto',
+  web INTEGER NOT NULL DEFAULT 0,
+  blanks TEXT NOT NULL DEFAULT '[]',
+  builtin TEXT NOT NULL DEFAULT '',
+  used_at REAL NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+-- 報告書の自動の更新（v0.17.0）: 間隔（毎日・毎週の曜日・毎月の日）と時刻、次の予定、前回の結果と記録、
+-- Web を検索し直すか、更新のたびに Word（比較表は Excel も）を置くフォルダ
+CREATE TABLE IF NOT EXISTS research_schedules (
+  research_id TEXT PRIMARY KEY,
+  every TEXT NOT NULL DEFAULT 'weekly',
+  weekday INTEGER NOT NULL DEFAULT 0,
+  day INTEGER NOT NULL DEFAULT 1,
+  time TEXT NOT NULL DEFAULT '08:00',
+  web INTEGER NOT NULL DEFAULT 0,
+  export TEXT NOT NULL DEFAULT '{}',
+  next_at REAL NOT NULL,
+  last TEXT NOT NULL DEFAULT '{}',
+  history TEXT NOT NULL DEFAULT '[]',
+  waiting_since REAL NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+-- 自動の更新が使った LLM の回数（日ごと。その日の上限を超える分は翌日に回す）
+CREATE TABLE IF NOT EXISTS research_auto_usage (
+  day TEXT PRIMARY KEY,
+  calls INTEGER NOT NULL DEFAULT 0
+);
+-- 調査が LLM を呼んだ記録（v0.19.0）: 何の仕事か・かかった秒数（枠の待ちを除く）・読み直し（待てば通るエラーの
+-- やり直し）・送った字数と返った字数・形（'' 崩れなし / salvaged 途中まで取り出した / cut 上限で切れた /
+-- unreadable JSON が読めない / error 呼べなかった）
+CREATE TABLE IF NOT EXISTS research_calls (
+  research_id TEXT NOT NULL,
+  at REAL NOT NULL,
+  task TEXT NOT NULL DEFAULT '',
+  seconds REAL NOT NULL DEFAULT 0,
+  retries INTEGER NOT NULL DEFAULT 0,
+  sent INTEGER NOT NULL DEFAULT 0,
+  got INTEGER NOT NULL DEFAULT 0,
+  shape TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_rc_research ON research_calls(research_id, at);
+-- 実際の LLM の点検（v0.19.0・research_check.py）: フォルダとひな形で浅い調査を流し、数字とおすすめを残す
+CREATE TABLE IF NOT EXISTS research_selftests (
+  id TEXT PRIMARY KEY,
+  folder TEXT NOT NULL DEFAULT '',
+  templates TEXT NOT NULL DEFAULT '[]',
+  research_ids TEXT NOT NULL DEFAULT '[]',
+  llm TEXT NOT NULL DEFAULT '{}',
+  result TEXT NOT NULL DEFAULT '{}',
+  applied TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'running',
+  created_at REAL NOT NULL,
+  finished_at REAL NOT NULL DEFAULT 0
+);
 """
 
 _local = threading.local()
@@ -394,6 +495,14 @@ def _migrate(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE research_facts ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
     if "excluded" not in fcols:          # v0.16.0: 元の文書が範囲から無くなり、人が節から外した事実
         c.execute("ALTER TABLE research_facts ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0")
+    for col, decl in (("checked_by", "TEXT NOT NULL DEFAULT ''"), ("checked_at", "REAL NOT NULL DEFAULT 0"),
+                      ("wrong", "INTEGER NOT NULL DEFAULT 0"), ("wrong_by", "TEXT NOT NULL DEFAULT ''"),
+                      ("wrong_at", "REAL NOT NULL DEFAULT 0")):
+        if col not in fcols:             # v0.18.0: 人の確かめ（落ちた事実を使う人と日時・誤りの印）
+            c.execute(f"ALTER TABLE research_facts ADD COLUMN {col} {decl}")
+    if "ledger" not in fcols:            # v0.20.0: 事実の台帳の鍵（文書と正規化した引用から作る。起動時に埋める）
+        c.execute("ALTER TABLE research_facts ADD COLUMN ledger TEXT NOT NULL DEFAULT ''")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_rf_ledger ON research_facts(ledger)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_em_reading ON entity_mentions(reading_id)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_rm_reading ON relation_mentions(reading_id)")
     if not c.execute("SELECT 1 FROM meta WHERE key='readings_v1'").fetchone():

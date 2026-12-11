@@ -112,6 +112,8 @@
     <div class="chat-layout">
       <aside class="chat-list rs-list">
         <button class="btn primary wide" id="rs-new">＋ 新しい調査</button>
+        <!-- 事実の台帳（v0.20.0）: すべての調査の事実を 1 つにまとめ、人の確かめを調査をまたいで伝える -->
+        <button class="btn wide rs-lg-open" id="rs-lg-open" type="button" title="すべての調査の事実を、言葉・フォルダ・文書・印で探す（LLM 0 回）">📒 事実の台帳</button>
         <input type="search" id="rs-search" class="rs-search" placeholder="調査を探す（題名・テーマ）" aria-label="調査を探す">
         <div class="rs-filter" id="rs-filter" role="group" aria-label="調査の絞り込み">
           <button class="on" data-f="all">すべて</button><button data-f="active">調査中</button><button data-f="done">完了</button><button data-f="internal">社外秘</button>
@@ -125,6 +127,7 @@
             <div class="rs-steps" aria-label="調査の流れ"><span class="on">① 依頼</span><span>② 計画の確認</span><span>③ 調査</span><span>④ 報告書</span></div>
             <h2 class="rs-ask">何を調べますか</h2>
             <div class="rs-origin hidden" id="rs-origin"></div>
+            <div class="rs-tpls hidden" id="rs-tpls" role="group" aria-label="ひな形から始める"></div>
             <textarea id="rs-theme" rows="2" placeholder="例: SkyEdge S-2 の品質問題の経緯と対策" aria-label="調べるテーマ"></textarea>
             <div class="rs-examples" id="rs-examples"></div>
             <div class="field-label">報告書の形</div>
@@ -160,6 +163,7 @@
                 <div class="hint" id="rs-ext-note"></div>
               </div>
             </div>
+            <div class="rs-lg-hint hidden" id="rs-lg-hint" role="status"></div>
             <div class="rs-note" id="rs-note"></div>
             <div class="rs-actband">
               <button class="btn primary big" id="rs-plan" type="button">計画を作る</button>
@@ -174,7 +178,11 @@
           <div class="rs-steps" id="rs-steps" aria-label="調査の流れ"></div>
           <div class="rs-head" id="rs-head"></div>
           <div class="rs-body" id="rs-body"></div>
+          <!-- 根拠をたどる（v0.18.0）: 文 → 使った事実 → 引用 → 文書の場所 -->
+          <aside class="rs-trace hidden" id="rs-trace" aria-label="根拠をたどる"></aside>
         </div>
+        <!-- 事実の台帳（v0.20.0）: 1 行 = 1 つの事実。主張・引用・文書の場所・使っている報告書・印 -->
+        <div class="rs-pane hidden" id="rs-ledger" aria-label="事実の台帳"></div>
       </div>
     </div>
   </section>
@@ -443,6 +451,42 @@
           <div><label class="field-label" for="rc-calls_deep">深い: 上限（回）</label><input type="number" id="rc-calls_deep" min="4" max="200"></div>
         </div>
         <p class="hint" id="rc-note"></p>
+        <label class="field-label" for="rc-auto_daily_limit">自動の更新: 1 日に使う LLM の回数の上限（すべての報告書の合計）</label>
+        <input type="number" id="rc-auto_daily_limit" min="0" max="1000" class="rc-num">
+        <p class="hint">超える分は翌日に回します。1 回の自動の更新は、深さの上限の半分まで使います（観点ごとに 1 回読む分と執筆の分は下回りません。新しい文書が無ければ 0 回）。</p>
+        <div class="two">
+          <div><label class="field-label" for="rc-batch">事実の抜き出し 1 回で LLM に渡す段落の数</label>
+            <select id="rc-batch"><option value="6">6（既定）</option><option value="5">5</option><option value="4">4</option><option value="3">3（答えが崩れやすい LLM）</option></select></div>
+          <div><label class="field-label" for="rc-auto_time">自動の更新を付けるときの時刻</label>
+            <input type="text" id="rc-auto_time" class="rc-num" placeholder="8:00" inputmode="numeric" maxlength="5"></div>
+        </div>
+        <label class="check"><input type="checkbox" id="rc-fact_nums"> 節を書くとき、文の末尾に使った事実の番号を LLM に頼む（頼まないときは、文の出典の番号から根拠の事実を推定します）</label>
+        <p class="hint">この 3 つは、下の「実際の LLM で点検する」のおすすめを押しても変わります。</p>
+        <div class="field-label" id="rc-tpl-label">ひな形</div>
+        <p class="hint">依頼の画面の「ひな形から始める」に、最近使った順に 6 つまで並びます。書き出したファイルには、範囲のフォルダ名と観点だけが入ります
+          （文書の中身・集めた事実は入りません）。人に渡して読み込んでもらえます。</p>
+        <ul class="rc-tpls" id="rc-tpls" aria-labelledby="rc-tpl-label"></ul>
+        <div class="row gap-s wrap">
+          <button class="btn small" id="rc-tpl-import" type="button">ファイルから読み込む…</button>
+          <input type="file" id="rc-tpl-file" accept=".json,application/json" hidden>
+          <button class="btn small" id="rc-tpl-restore" type="button" title="最初から入れてある 3 つ（顧客の概要・製品の比較・不具合の経緯）のうち、消したものを入れ直します">最初のひな形を入れ直す</button>
+          <span class="hint" id="rc-tpl-msg" role="status"></span>
+        </div>
+      </div>
+      <div class="card" id="ck-card">
+        <h2>実際の LLM で点検する</h2>
+        <p class="hint">保存してある LLM の設定で、調査を深さ「浅い」で流し、<b>LLM 1 回の時間・答えの形の崩れ・引用の落ち方</b>を数字で見ます。
+          ひな形 1 つで LLM を 10〜12 回使います（ローカル LLM で数分）。終わると数字から設定の見直し（おすすめ）を出します。押したときだけ設定が変わります。
+          作った報告書は、調査の一覧に「点検:」の題名で残ります。</p>
+        <label class="field-label" for="ck-folder">調べるフォルダ（実際に使う資料のフォルダを選んでください）</label>
+        <select id="ck-folder"></select>
+        <div class="field-label" id="ck-tpl-label">ひな形（いくつか続けて流すと、数字が 1 つのテーマに偏りません）</div>
+        <div class="ck-tpls" id="ck-tpls" role="group" aria-labelledby="ck-tpl-label"></div>
+        <div class="row gap-s wrap ck-run-row">
+          <button class="btn primary" id="ck-run" type="button">点検する</button>
+          <span class="hint" id="ck-msg" role="status"></span>
+        </div>
+        <div id="ck-result" aria-live="polite"></div>
       </div>
       <div class="card" id="web-card">
         <h2>外部の事実（Web）</h2>
@@ -560,6 +604,57 @@
       <span class="spacer"></span>
       <button class="btn" id="sp-close">キャンセル</button>
     </div>
+  </div>
+</div>
+
+<!-- 調査のひな形: 使う（空欄だけを入れる）・報告書から作る -->
+<div class="modal hidden" id="tpl-modal" role="dialog" aria-modal="true" aria-labelledby="tpl-title">
+  <div class="modal-box tpl-box">
+    <h2 id="tpl-title">ひな形で始める</h2>
+    <div id="tpl-body"></div>
+    <div class="warn-text" id="tpl-msg" role="status"></div>
+    <div class="row gap wrap top-space">
+      <button class="btn primary" id="tpl-ok" type="button">計画の確認へ</button>
+      <span class="spacer"></span>
+      <button class="btn" id="tpl-cancel" type="button">やめる</button>
+    </div>
+  </div>
+</div>
+
+<!-- 報告書の自動の更新: 間隔・時刻・Web・置き場 -->
+<div class="modal hidden" id="sched-modal" role="dialog" aria-modal="true" aria-labelledby="sc-title">
+  <div class="modal-box tpl-box">
+    <h2 id="sc-title">自動で更新する</h2>
+    <p class="hint" id="sc-lead"></p>
+    <div class="field-label" id="sc-every-label">間隔</div>
+    <div class="rs-seg" id="sc-every" role="radiogroup" aria-labelledby="sc-every-label">
+      <button type="button" role="radio" data-every="daily">毎日</button><button type="button" role="radio" data-every="weekly">毎週</button><button type="button" role="radio" data-every="monthly">毎月</button>
+    </div>
+    <div class="row gap-s wrap sc-when">
+      <select id="sc-weekday" aria-label="曜日"><option value="0">月曜</option><option value="1">火曜</option><option value="2">水曜</option><option value="3">木曜</option><option value="4">金曜</option><option value="5">土曜</option><option value="6">日曜</option></select>
+      <select id="sc-day" aria-label="日"></select>
+      <input type="time" id="sc-time" aria-label="時刻" value="08:00" step="300">
+      <span class="sc-next" id="sc-next" role="status"></span>
+    </div>
+    <label class="check" id="sc-web-row"><input type="checkbox" id="sc-web"> <span id="sc-web-text"></span></label>
+    <label class="check"><input type="checkbox" id="sc-export-on"> 更新のたびに、決めたフォルダへ <span id="sc-export-what">Word</span> を置く</label>
+    <div class="sc-export hidden" id="sc-export">
+      <input type="text" id="sc-dir" placeholder="例: C:\Users\yamada\Documents\報告書" aria-label="置き場のフォルダ" aria-describedby="sc-dir-note">
+      <div class="hint" id="sc-dir-note">この PC のフォルダ（共有フォルダも可）。ファイル名に版と日付を入れ、同じ名前があっても上書きしません。</div>
+    </div>
+    <div class="sc-confirm hidden" id="sc-confirm">
+      <div class="warn-text" id="sc-confirm-text"></div>
+      <label class="check"><input type="checkbox" id="sc-confirm-ok"> 社外秘の扱いに合うフォルダです</label>
+    </div>
+    <ul class="sc-notes" id="sc-notes"></ul>
+    <div class="warn-text" id="sc-msg" role="status"></div>
+    <div class="row gap wrap top-space">
+      <button class="btn primary" id="sc-ok" type="button">この予定で自動にする</button>
+      <button class="btn danger hidden" id="sc-off" type="button">自動の更新をやめる</button>
+      <span class="spacer"></span>
+      <button class="btn" id="sc-cancel" type="button">閉じる</button>
+    </div>
+    <div id="sc-hist"></div>
   </div>
 </div>
 
