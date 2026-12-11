@@ -69,17 +69,47 @@ def no_think_model(model: str) -> bool:
 def json_failure_reason(info: dict, text: str) -> str:
     """JSON を取り出せなかった理由（画面・警告に出す）。"""
     limit = info.get("max_tokens")
+    limit = f"{limit:,}" if isinstance(limit, int) else limit
     if info["finish"] == "repetition":
         where = "思考" if info["think_chars"] > info["content_chars"] else "出力"
         return f"{where}が同じ内容の繰り返しに入ったため打ち切りました"
     if info["finish"] == "length":
         if info["think_chars"] and info["content_chars"] < 20:
             return (f"思考だけで出力の上限（{limit} トークン）に達し、JSON が出る前に切れました"
-                    "（推論モデル。Max Tokens を増やすか、思考の短いモデルにしてください）")
+                    "（推論モデル。設定 › LLM の Max Tokens を増やすか、思考の短いモデルにしてください）")
         return f"出力の上限（{limit} トークン）で切れ、JSON を復元できませんでした"
     if not text.strip():
         return "応答が空でした"
     return f"JSON ではない文章が返りました（冒頭: {text.strip()[:40]}）"
+
+
+# 推論モデルが思考だけで出力の上限に達したら、上限を広げて 1 回だけやり直す（v0.21.1）。
+# 広げた上限は接続先・モデルごとに覚え、次の呼び出しから最初に使う（同じ空振りを繰り返さない）。
+GROW_MAX = 16384
+_GROWN: dict[tuple, int] = {}
+_GROWN_LOCK = threading.Lock()
+
+
+def _grow_key(p: dict, model: str) -> tuple:
+    return (p.get("provider") or "", (p.get("base_url") or "").rstrip("/"), model or "")
+
+
+def grown_limit(p: dict, model: str) -> int:
+    """この接続先・モデルで広げて覚えている上限（無ければ 0）。"""
+    with _GROWN_LOCK:
+        return _GROWN.get(_grow_key(p, model), 0)
+
+
+def _remember_grown(p: dict, model: str, limit: int) -> None:
+    with _GROWN_LOCK:
+        key = _grow_key(p, model)
+        _GROWN[key] = max(_GROWN.get(key, 0), int(limit))
+
+
+def grow_cap(p: dict, prompt_chars: int) -> int:
+    """広げてよい上限: GROW_MAX と、Context Window から送る文の分（1 字 ≒ 1 トークンと多めに見る）を引いた残り。"""
+    room = int(p.get("context_window") or 32768) - int(prompt_chars) - 512
+    return max(0, min(GROW_MAX, room))
 
 
 def strip_think(text: str) -> str:
@@ -249,9 +279,12 @@ class LLM:
         Claude（公式 SDK）は JSON を閉じて止まるので、通常の呼び出しのまま。
         受信の途中で切れた・止まったとき（タイムアウト）は、書けた分から JSON を取り出せればそれを使い、
         取り出せなければ「やり直せる」LLMError（kind=transient）にする。timeout は1回の待ち時間の上書き。
-        """
-        from .textutil import extract_json, salvage_json
 
+        出力の上限は、呼び出し側の max_tokens と設定の Max Tokens の大きい方（v0.21.1。以前は呼び出し側の
+        2048 などが設定より優先され、設定を増やしても効かなかった）。推論モデルが思考だけで上限に達して
+        JSON が出なかったときは、上限を 2 倍（GROW_MAX と Context Window の残りまで）に広げて 1 回だけ
+        やり直し、広げた上限を接続先・モデルごとに覚えて次から使う。広げたときは info["grown"] = [前, 後]。
+        """
         self.guard(profile, sensitivity)
         if not self.ready(profile):
             raise LLMError(f"{_label(profile)} LLM が未設定です（設定タブで接続先とモデルを登録してください）",
@@ -262,21 +295,48 @@ class LLM:
             model = p["ingest_model"]
         if no_think_model(model) and "/no_think" not in prompt:
             prompt = prompt + "\n\n/no_think"
+        # 上限は「呼び出し側の指定・設定の Max Tokens・広げて覚えた上限」の大きい方。
+        # JSON が閉じた所・繰り返しに入った所で打ち切るので、上限を大きくしても普段の時間は変わらない
+        cap = grow_cap(p, len(prompt) + len(system))
+        limit = max(int(max_tokens or 0), int(p.get("max_tokens") or 4096), min(grown_limit(p, model), cap))
+        args = (profile, p, prompt, system, sensitivity, purpose, temperature, on_progress, timeout)
+        data, info = self._chat_json_once(*args, limit)
+        if data is None and info["finish"] == "length" and info["think_chars"] > info["content_chars"]:
+            wider = min(cap, limit * 2)
+            if wider >= limit + 512:
+                first = info
+                _remember_grown(p, model, wider)       # 広げても足りなくても、次からはこの上限で始める
+                try:
+                    data, info = self._chat_json_once(*args, wider)
+                except LLMError as e:
+                    if e.kind == "transient":         # 待てば通る → 呼び出し側（Patient）がやり直す。次は広げた上限で始まる
+                        raise
+                    data, info = None, first          # 広げた呼び出しを受け付けない（文脈の長さ超過など）→ 最初の結果
+                else:
+                    info["seconds"] = round(info["seconds"] + first["seconds"], 1)
+                    if data is None:
+                        info["reason"] = (f"思考だけで出力の上限に達したため {limit:,} → {wider:,} トークンに"
+                                          f"広げてやり直しましたが、{info['reason']}")
+                info["grown"] = [limit, wider]
+        return data, info
+
+    def _chat_json_once(self, profile, p, prompt, system, sensitivity, purpose, temperature, on_progress,
+                        timeout, limit: int):
+        """chat_json の 1 回分（上限 limit トークン）。"""
+        from .textutil import extract_json, salvage_json
+
         started = time.time()
-        limit = int(max_tokens or p.get("max_tokens") or 4096)
-        finish, reasoning = "stop", ""
+        finish, reasoning, content, interrupted = "stop", "", "", ""
         if p["provider"] == "anthropic":
             text = self.chat(profile, prompt, sensitivity=sensitivity, system=system,
-                             max_tokens=max_tokens, purpose=purpose)
+                             max_tokens=limit, purpose=purpose)
             think_chars = 0
         else:
             messages = _as_messages(prompt)
-            url, headers, payload = self._payload(p, messages, system, max_tokens, purpose)
+            url, headers, payload = self._payload(p, messages, system, limit, purpose)
             if temperature is not None:
                 payload["temperature"] = temperature
             payload["stream"] = True
-            content = ""
-            interrupted = ""
             try:
                 res = self._request(p, url, payload, headers, timeout=timeout)
             except urllib.error.HTTPError as e:
