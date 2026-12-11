@@ -5977,6 +5977,7 @@ function profileForm(name, p) {
         <div><label class="field-label">Timeout（秒）</label><input type="number" id="${key("timeout")}"></div>
       </div>
       <p class="hint">取り込みでは、タイムアウト・接続断・HTTP 5xx のときに待ち時間を延ばして同じチャンクを最大 3 回やり直します。</p>
+      <p class="hint" data-hint="max-tokens">Max Tokens は JSON を書かせる呼び出し（取り込みの抽出・要約、調査の計画・事実の抜き出し）の上限にも使います。推論モデルが思考だけで上限に達したときは、上限を 2 倍（16,384 と Context Window の残りまで）に広げて 1 回やり直し、そのモデルでは次から広げた上限で始めます。それでも切れるときは Max Tokens と Context Window を増やしてください。</p>
       <div class="two">
         <div><label class="field-label">取り込みで同時に送る数</label><input type="number" id="${key("ingest_parallel")}" min="1" max="8"></div>
       </div>

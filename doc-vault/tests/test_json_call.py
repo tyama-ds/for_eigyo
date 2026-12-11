@@ -18,6 +18,7 @@ APP_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(APP_DIR))
 
 from docvault import config, graph  # noqa: E402
+from docvault import llm as llm_mod  # noqa: E402
 from docvault.llm import LLM  # noqa: E402
 
 GOOD = {"entities": [{"name": "青嶺製作所", "type": "組織", "description": "センサーの会社。"},
@@ -46,6 +47,12 @@ def produce(mode: str, prompt: str):
             yield "\n以上が抽出結果です。補足として、"
     if mode == "prose":
         yield "この文書には青嶺製作所が登場します。"
+    if mode == "longthink":                         # 推論モデル: 繰り返さずに長く（約 5700 トークン）考えてから JSON
+        yield "<think>"
+        for i in range(800):
+            yield f"手順{i}: 段落{i * 7 % 101}の語と関係{i % 13}を確かめる。"
+        yield "</think>"
+        yield good
 
 
 class FakeLLM(BaseHTTPRequestHandler):
@@ -55,7 +62,8 @@ class FakeLLM(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         prompt = "\n".join(m["content"] for m in body["messages"])
-        call = {"no_think": "/no_think" in prompt, "temperature": body.get("temperature"), "prompt": prompt}
+        call = {"no_think": "/no_think" in prompt, "temperature": body.get("temperature"), "prompt": prompt,
+                "max_tokens": body.get("max_tokens")}
         FakeLLM.calls.append(call)
         limit, used = int(body.get("max_tokens") or 1024), 0
         if not body.get("stream"):                         # 通常の呼び出しには一括で返す
@@ -105,10 +113,21 @@ class TestChatJson(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
 
-    def llm(self, model):
+    def setUp(self):
+        with llm_mod._GROWN_LOCK:               # 広げた上限の記憶はテストごとに消す
+            llm_mod._GROWN.clear()
+
+    def llm(self, model, **prof):
         cfg = config._merge(config.DEFAULT_CONFIG, {})
-        cfg["profiles"]["local"].update(provider="openai", base_url=self.base, model=model, use_proxy=False)
+        cfg["profiles"]["local"].update({"provider": "openai", "base_url": self.base, "model": model,
+                                         "use_proxy": False, **prof})
         return LLM(cfg)
+
+    def json_call(self, mode, model="deepseek-r1:14b", max_tokens=2048, **prof):
+        FakeLLM.mode = mode
+        FakeLLM.calls = []
+        return self.llm(model, **prof).chat_json("local", "[TASK:research_plan] 計画を JSON で",
+                                                 sensitivity="internal", max_tokens=max_tokens, purpose="grade")
 
     def extract(self, mode, model="llama3.1:8b"):
         FakeLLM.mode = mode
@@ -155,6 +174,60 @@ class TestChatJson(unittest.TestCase):
         self.assertEqual(len(FakeLLM.calls), 2)
         self.assertIn("【再出力】", FakeLLM.calls[1]["prompt"])
         self.assertIn("やり直しも失敗", info["reason"])
+
+    def test_setting_max_tokens_is_not_overridden_by_the_caller(self):
+        # 呼び出し側が 2048 を指定しても、設定の Max Tokens（8192）の方が大きければそれで送る
+        FakeLLM.mode = "good"
+        FakeLLM.calls = []
+        data, info = self.llm("deepseek-r1:14b", max_tokens=8192).chat_json(
+            "local", "計画", sensitivity="internal", max_tokens=2048, purpose="grade")
+        self.assertTrue(data)
+        self.assertEqual([c["max_tokens"] for c in FakeLLM.calls], [8192])
+        self.assertEqual(info["max_tokens"], 8192)
+
+    def test_long_thinking_gets_a_wider_limit_once_and_it_is_remembered(self):
+        data, info = self.json_call("longthink")
+        self.assertEqual(data["entities"][0]["name"], "青嶺製作所")
+        self.assertEqual([c["max_tokens"] for c in FakeLLM.calls], [4096, 8192])   # 設定 4096 で切れ → 2 倍
+        self.assertEqual(info["grown"], [4096, 8192])
+        self.assertEqual(info["max_tokens"], 8192)
+        # 同じモデルの次の呼び出しは、広げた上限で始める（同じ空振りを繰り返さない）
+        data, info = self.json_call("longthink")
+        self.assertTrue(data)
+        self.assertEqual([c["max_tokens"] for c in FakeLLM.calls], [8192])
+        self.assertNotIn("grown", info)
+        # 別のモデルには引き継がない
+        self.json_call("good", model="llama3.1:8b")
+        self.assertEqual([c["max_tokens"] for c in FakeLLM.calls], [4096])
+
+    def test_wider_limit_is_kept_within_the_context_window(self):
+        # Context Window が小さく 2 倍に広げられない: 残り（送る文の分と余白を引いた分）まで広げ、足りなければ理由を出す
+        data, info = self.json_call("longthink", context_window=6000)
+        self.assertIsNone(data)
+        sent = FakeLLM.calls[1]["max_tokens"]
+        self.assertEqual(FakeLLM.calls[0]["max_tokens"], 4096)
+        self.assertTrue(4096 + 512 <= sent < 6000, sent)
+        self.assertIn(f"4,096 → {sent:,} トークンに広げてやり直しましたが", info["reason"])
+        self.assertIn("Max Tokens", info["reason"])
+        # 広げる余地が無ければやり直さない（覚えた上限も Context Window の残りまでしか使わない）
+        data, info = self.json_call("longthink", context_window=4096)
+        self.assertIsNone(data)
+        self.assertEqual(len(FakeLLM.calls), 1)
+        self.assertIn("思考だけで出力の上限（4,096 トークン）", info["reason"])
+
+    def test_claude_prose_is_reported_not_crashed(self):
+        # Claude（公式 SDK）の経路で JSON が無い答えが返っても落ちずに理由を返す（以前は未定義の変数で例外）
+        llm = self.llm("claude-opus-5-5", provider="anthropic", api_key="dummy")
+        seen = []
+
+        def chat(profile, prompt, **kw):
+            seen.append(kw["max_tokens"])
+            return "すみません、まとめられませんでした。"
+        llm.chat = chat
+        data, info = llm.chat_json("local", "計画", sensitivity="internal", max_tokens=2048, purpose="grade")
+        self.assertIsNone(data)
+        self.assertIn("JSON ではない文章", info["reason"])
+        self.assertEqual(seen, [4096])
 
     def test_ingest_calls_turn_off_qwen3_thinking(self):
         FakeLLM.mode = "good"

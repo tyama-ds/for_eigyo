@@ -408,6 +408,9 @@ def _wait_for_chat(check) -> None:
         time.sleep(0.5)
 
 
+_GROWN_LOGGED: set[tuple] = set()
+
+
 class Caller:
     """調査の LLM 呼び出し: 回数を数えて上限を守り、相談を優先し、取り込みと LLM の枠を分け合い、
     待てば通るエラーはやり直す（取り込みの Patient と同じ）。"""
@@ -450,7 +453,9 @@ class Caller:
         if self.count:
             update(self.rid, calls=self.used)
 
-    def json(self, prompt: str, *, sensitivity: str, max_tokens: int = 2048):
+    def json(self, prompt: str, *, sensitivity: str, max_tokens: int | None = None):
+        """JSON を書かせる。上限は設定の Max Tokens（v0.21.1。以前は 2048 に固定で、推論モデルが思考で使い切った）。
+        推論モデルが思考だけで上限に達したら llm.chat_json が上限を広げてやり直す。広げたら記録に 1 行残す。"""
         self._before()
         started = time.time()
         try:
@@ -462,8 +467,25 @@ class Caller:
         info = info if isinstance(info, dict) else {}
         shape = ("unreadable" if data is None else "salvaged" if info.get("salvaged")
                  else "cut" if info.get("finish") == "length" else "")
-        self._record(prompt, started, info.get("content_chars") or 0, shape, info.get("reason") or "")
+        note = info.get("reason") or ""
+        if info.get("grown"):
+            before, after = info["grown"]
+            note = note or f"思考で上限に達したため {before:,} → {after:,} トークンに広げてやり直した"
+            self._log_grown(before, after)
+        self._record(prompt, started, info.get("content_chars") or 0, shape, note)
         return data, info
+
+    def _log_grown(self, before: int, after: int) -> None:
+        """上限を広げたことを調査の記録に 1 回だけ残す（同じ広げ方は繰り返し書かない）。"""
+        key = (self.rid, int(before), int(after))
+        if key in _GROWN_LOGGED:
+            return
+        _GROWN_LOGGED.add(key)
+        try:
+            log(self.rid, "LLM", f"LLM が思考だけで出力の上限（{before:,} トークン）に達したため、"
+                                 f"上限を {after:,} トークンに広げてやり直しました（このモデルでは次から広げた上限で始めます）")
+        except Exception:  # noqa: BLE001 - 記録に失敗しても調査は続ける
+            traceback.print_exc()
 
     def text(self, prompt: str, *, sensitivity: str, max_tokens: int | None = None) -> str:
         self._before()
