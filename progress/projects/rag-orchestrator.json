@@ -97,11 +97,13 @@
   "log": [
     {
       "date": "2026-12-11",
-      "summary": "GraphRAG-Zlearning（試作）を追加: GraphRAG Zero の段落の関連の判定を、強い LLM（教師）の 0〜3 点の採点から学習したロジスティック回帰の重みに置き換える。並びを変えた 2 回の採点＋割れた組の 3 回目・段落から作る質問・突き合わせ役と割れた組だけの人の確認・質問単位の交差検証での採用の判定・本文を含まない重み JSON の書き出し／読み込みを「学習」タブに実装（質問時の LLM は Zero と同じ回答 1 回）"
+      "summary": "GraphRAG-Zlearning（試作）を追加: GraphRAG Zero の段落の関連の判定を、強い LLM（教師）の 0〜3 点の採点から学習したロジスティック回帰の重みに置き換える。並びを変えた 2 回の採点＋割れた組の 3 回目・段落から作る質問・突き合わせ役と割れた組だけの人の確認・質問単位の交差検証での採用の判定・本文を含まない重み JSON の書き出し／読み込みを「学習」タブに実装（質問時の LLM は Zero と同じ回答 1 回）",
+      "ref": "#131"
     },
     {
       "date": "2026-12-09",
-      "summary": "GraphRAG Zero（試作）を追加: 取り込みと検索で LLM を呼ばず、NPMI で重み付けした語の共起グラフ・規則で推定した関係の種類・抜き出し型のコミュニティ要約を作り、段落の関連を点数で確かめて回答だけ LLM 1 回（未設定なら抜き出し回答で 0 回）。回答カードに検索の流れ、グラフタブに抜き出し要約を表示"
+      "summary": "GraphRAG Zero（試作）を追加: 取り込みと検索で LLM を呼ばず、NPMI で重み付けした語の共起グラフ・規則で推定した関係の種類・抜き出し型のコミュニティ要約を作り、段落の関連を点数で確かめて回答だけ LLM 1 回（未設定なら抜き出し回答で 0 回）。回答カードに検索の流れ、グラフタブに抜き出し要約を表示",
+      "ref": "#131"
     },
     {
       "date": "2026-11-25",
@@ -168,37 +170,43 @@
       "file": "images/rag-orchestrator/2026-12-11-zlearning-tab.jpg",
       "kind": "gui",
       "caption": "学習タブ（GraphRAG-Zlearning）: 教師の採点・学習の結果と採用の判定・意見が割れた組の確認・重みの持ち運び（モック LLM）",
-      "date": "2026-12-11"
+      "date": "2026-12-11",
+      "ref": "#131"
     },
     {
       "file": "images/rag-orchestrator/2026-12-11-zlearning-result.jpg",
       "kind": "change",
       "caption": "学習前（Zero と同じ重み）と学習後の判定を教師の採点に照らして比べ、採用の合否を出す",
-      "date": "2026-12-11"
+      "date": "2026-12-11",
+      "ref": "#131"
     },
     {
       "file": "images/rag-orchestrator/2026-12-11-zlearning-settings.jpg",
       "kind": "change",
       "caption": "設定タブに学習の教師・突き合わせ役の接続先を追加（モック LLM）",
-      "date": "2026-12-11"
+      "date": "2026-12-11",
+      "ref": "#131"
     },
     {
       "file": "images/rag-orchestrator/2026-12-09-graphrag-zero-graph.jpg",
       "kind": "gui",
       "caption": "GraphRAG Zero のナレッジグラフ（語の共起を NPMI で重み付け。取り込みの LLM 0 回）",
-      "date": "2026-12-09"
+      "date": "2026-12-09",
+      "ref": "#131"
     },
     {
       "file": "images/rag-orchestrator/2026-12-09-graphrag-zero-summaries.jpg",
       "kind": "change",
       "caption": "グラフタブで GraphRAG Zero を選ぶと、コミュニティ要約が「本文の抜き出し（LLM なし）」で並ぶ",
-      "date": "2026-12-09"
+      "date": "2026-12-09",
+      "ref": "#131"
     },
     {
       "file": "images/rag-orchestrator/2026-12-09-graphrag-zero-query.jpg",
       "kind": "change",
       "caption": "GraphRAG Zero（試作）の回答: LLM なしで、質問の語→グラフで広げた語→段落の関連を点数で確認した内訳とテーマの抜き出し要約を表示",
-      "date": "2026-12-09"
+      "date": "2026-12-09",
+      "ref": "#131"
     },
     {
       "file": "images/rag-orchestrator/2026-11-09-combo-engine.jpg",
