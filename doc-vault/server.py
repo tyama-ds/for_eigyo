@@ -30,8 +30,8 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 from docvault import (__version__, config, db, decision_api, entitydict, folders, graph, rag,  # noqa: E402
-                      ragopts, readings, research, research_auto, research_check, research_ledger, speech,
-                      websearch)
+                      ragopts, readings, research, research_auto, research_check, research_ledger, research_share,
+                      speech, websearch)
 from docvault.extract import SUPPORTED  # noqa: E402
 from docvault.indexer import ALL_STAGES, INDEXER, register_upload, resume_pending  # noqa: E402
 from docvault.llm import LLM, LLMError  # noqa: E402
@@ -632,7 +632,18 @@ class Handler(BaseHTTPRequestHandler):
             d = research.detail(parts[2])
             self._json(d if d else {"error": "調査が見つかりません"}, 200 if d else 404)
         elif len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "export":
-            self._research_export(parts[2], (qs.get("format") or ["md"])[0], (qs.get("version") or [""])[0])
+            self._research_export(parts[2], (qs.get("format") or ["md"])[0], (qs.get("version") or [""])[0],
+                                  quotes=(qs.get("quotes") or ["1"])[0] not in ("0", "false", "no"),
+                                  by=(qs.get("by") or [""])[0])
+        elif len(parts) == 5 and parts[:2] == ["api", "research"] and parts[3:] == ["export", "check"]:
+            # 書き出す前の確かめ（共有用の HTML）: 社外秘の報告書か・入る社外秘の文書の引用の数
+            try:
+                v = (qs.get("version") or [""])[0].strip()
+                self._json(research_share.check(parts[2], int(v) if v else None))
+            except LookupError as e:
+                self._json({"error": str(e)}, 404)
+            except ValueError as e:
+                self._json({"error": str(e)}, 400)
         elif len(parts) in (4, 5) and parts[:2] == ["api", "research"] and parts[3] in ("changes", "versions", "diff"):
             self._research_versions(parts, qs)
         elif len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "trace":
@@ -691,13 +702,22 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._json({"error": f"版の番号が正しくありません: {e}"}, 400)
 
-    def _research_export(self, rid: str, fmt: str, version: str = "") -> None:
-        if fmt not in ("md", "docx", "xlsx"):
-            self._json({"error": "書き出せる形式は docx（Word）・xlsx（Excel。比較表だけ）・md（Markdown）です"}, 400)
+    def _research_export(self, rid: str, fmt: str, version: str = "", quotes: bool = True, by: str = "") -> None:
+        """報告書の書き出し。html（共有用の HTML・根拠つき。quotes=0 で社内の引用を入れない）・pptx（PowerPoint）・
+        docx（Word）・xlsx（Excel。比較表だけ）・md（Markdown）。書き出したことは誰が・いつを調査の記録に残す。"""
+        if fmt not in ("md", "docx", "xlsx", "html", "pptx"):
+            self._json({"error": "書き出せる形式は docx（Word）・xlsx（Excel。比較表だけ）・pptx（PowerPoint）・"
+                                 "html（共有用の HTML・根拠つき）・md（Markdown）です"}, 400)
             return
         try:
             ver = int(version) if version.strip() else None
-            if fmt == "docx":
+            if fmt == "html":
+                name, body = research_share.export_html(rid, ver, quotes)
+                ctype = "text/html; charset=utf-8"
+            elif fmt == "pptx":
+                name, body = research_share.export_pptx(rid, ver)
+                ctype = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            elif fmt == "docx":
                 name, body = research.export_docx(rid, ver)
                 ctype = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             elif fmt == "xlsx":
@@ -712,6 +732,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._json({"error": str(e)}, 400)
             return
+        research_share.record(rid, fmt, by, ver, quotes)
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))

@@ -635,6 +635,21 @@
   </div>
 </div>
 
+<!-- 根拠つきで渡す（v0.21.0）: 社外秘の報告書を共有用の HTML で書き出す前の確かめ -->
+<div class="modal hidden" id="share-modal" role="dialog" aria-modal="true" aria-labelledby="sh-title">
+  <div class="modal-box tpl-box sh-box">
+    <h2 id="sh-title"><span class="sh-secret">【社外秘】</span>共有用の HTML（根拠つき）で書き出す</h2>
+    <div id="sh-body"></div>
+    <div class="warn-text" id="sh-msg" role="status"></div>
+    <div class="row gap wrap top-space">
+      <button class="btn primary" id="sh-with" type="button">引用を入れて書き出す</button>
+      <button class="btn" id="sh-without" type="button">引用を入れない（文書の名前と場所だけ）</button>
+      <span class="spacer"></span>
+      <button class="btn" id="sh-cancel" type="button">やめる</button>
+    </div>
+  </div>
+</div>
+
 <!-- 報告書の自動の更新: 間隔・時刻・Web・置き場 -->
 <div class="modal hidden" id="sched-modal" role="dialog" aria-modal="true" aria-labelledby="sc-title">
   <div class="modal-box tpl-box">

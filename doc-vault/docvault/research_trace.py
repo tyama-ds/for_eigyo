@@ -444,20 +444,27 @@ def trace_of(rid: str, key: str, n: int | None = None, cell: tuple[int, int] | N
     else:
         ids = a["trust"]["facts"]
         sentence = {"how": "section"}
+    fs = unique_facts(ids, by_id)
+    views = fact_views(r, fs)
+    for v in views:
+        v["same"] = len(twins(by_id[v["id"]], facts)) - 1
+    return {"section": {"key": x["key"], "heading": x["heading"], "kind": x["kind"], "trust": a["trust"]},
+            "sentence": sentence, "facts": views}
+
+
+def unique_facts(ids: list[str], by_id: dict) -> list[dict]:
+    """文の事実（観点の間で重なった同じ事実は 1 つにまとめる）。根拠をたどる欄と共有用の HTML で同じものを見せる。"""
+    from .research import _dedupe_keys
     fs, seen = [], {}
-    for f in (by_id[i] for i in ids if i in by_id):     # 観点の間で重なった同じ事実は 1 つにまとめて見せる
-        keys = R._dedupe_keys(f)
+    for f in (by_id[i] for i in ids if i in by_id):
+        keys = _dedupe_keys(f)
         first = next((seen[k] for k in keys if k in seen), None)
         if first is None:
             fs.append(f)
             first = f["id"]
         for k in keys:
             seen.setdefault(k, first)
-    views = fact_views(r, fs)
-    for v in views:
-        v["same"] = len(twins(by_id[v["id"]], facts)) - 1
-    return {"section": {"key": x["key"], "heading": x["heading"], "kind": x["kind"], "trust": a["trust"]},
-            "sentence": sentence, "facts": views}
+    return fs
 
 
 def twins(f: dict, facts: list[dict]) -> list[dict]:

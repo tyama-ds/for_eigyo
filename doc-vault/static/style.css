@@ -690,10 +690,19 @@ select.inline-select { max-width: 100%; }
 .rs-warn { color: var(--warn); font-size: 12px; margin: 6px 0; }
 .rs-secret { color: var(--internal); border: 1px solid var(--internal); border-radius: 8px; padding: 6px 10px; font-size: 12px; margin: 6px 0; }
 .rs-dd { position: relative; display: inline-flex; }
-.rs-dd-menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 5; display: flex; flex-direction: column; min-width: 170px;
+.rs-dd-menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 5; display: flex; flex-direction: column; min-width: 250px;
   background: #0b101c; border: 1px solid var(--border); border-radius: 10px; padding: 4px; box-shadow: 0 8px 24px rgba(0, 0, 0, .45); }
 .rs-dd-menu a { color: var(--text); text-decoration: none; padding: 7px 10px; border-radius: 6px; font-size: 13px; }
 .rs-dd-menu a:hover, .rs-dd-menu a:focus-visible { background: var(--card); outline: none; }
+.rs-dd-menu a small { display: block; color: var(--muted); font-size: 11px; line-height: 1.4; margin-top: 1px; }
+/* 根拠つきで渡す（v0.21.0）: 社外秘の報告書の書き出し前の確かめ */
+.sh-box h2 { font-size: 17px; margin: 0 0 10px; }
+.sh-secret { color: var(--internal); margin-right: 4px; }
+.sh-count { background: color-mix(in srgb, var(--internal) 12%, transparent); border: 1px solid color-mix(in srgb, var(--internal) 50%, transparent); color: var(--text); border-radius: 8px;
+  padding: 10px 12px; font-size: 15px; }
+.sh-count b { font-size: 18px; color: var(--internal); }
+.sh-notes { margin: 10px 0 0; padding-left: 20px; font-size: 13px; color: var(--muted); line-height: 1.7; }
+.sh-notes li + li { margin-top: 2px; }
 .rs-doc { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 18px; align-items: start; }
 .rs-toc { position: sticky; top: 52px; font-size: 13px; border-left: 2px solid var(--border); padding-left: 2px; }
 .rs-toc summary { display: none; }
