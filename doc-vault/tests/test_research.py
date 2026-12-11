@@ -567,6 +567,42 @@ class TestResearchFlow(unittest.TestCase):
             paras = docx_paragraphs(docx_parts(res.read())["word/document.xml"])
         self.assertIn(("", "本文だけ"), paras)
 
+    def test_13_reasoning_model_gets_a_wider_limit(self):
+        """推論モデルが思考で出力の上限を使い切っても、上限を広げてやり直し、調査が進む（v0.21.1 の不具合）。
+
+        以前は調査の JSON の呼び出しが 2048 トークンに固定で、設定の Max Tokens も効かず、計画も事実の抜き出しも
+        「思考だけで出力の上限に達し…」で全部読み取れずに何も見つからなかった。
+        """
+        from docvault import llm as llm_mod
+        with llm_mod._GROWN_LOCK:
+            llm_mod._GROWN.clear()
+        mock_llm.THINK_TOKENS[0] = 6000            # 設定の Max Tokens（4096）では足りず、2 倍（8192）なら足りる
+        try:
+            before = len(mock_llm.REQUESTS)
+            d = self.new_plan(depth="shallow")
+            r = d["research"]
+            self.assertEqual(r["status"], "plan")
+            self.assertEqual([a["title"] for a in r["plan"]["aspects"]], ["概要", "経緯", "関係者", "品質"])
+            self.assertFalse(any("決まった" in w for w in r["warnings"]), r["warnings"])   # 決まった観点に落ちない
+            self.assertEqual(self.api(f"/api/research/{r['id']}/start", {})["research"]["status"], "queued")
+            d = self.wait_status(r["id"], ("done", "failed", "stopped"))
+            r = d["research"]
+            self.assertEqual(r["status"], "done", r["error"])
+            self.assertTrue([f for f in d["facts"] if f["verified"]])
+            self.assertFalse(any("読み取れなかった" in x["text"] for x in d["log"]), d["log"])
+            grown = [x["text"] for x in d["log"] if x["stage"] == "LLM"]
+            self.assertEqual(len(grown), 1, grown)
+            self.assertIn("4,096", grown[0])
+            self.assertIn("8,192", grown[0])
+            # 最初の 1 回だけ 4096 で切れ、8192 でやり直し、後はすべて 8192 で始める（2048 では送らない）
+            limits = [q["body"]["max_tokens"] for q in self.research_requests(before) if q["body"].get("stream")]
+            self.assertEqual(limits[:2], [4096, 8192])
+            self.assertEqual(set(limits[2:]), {8192})
+        finally:
+            mock_llm.THINK_TOKENS[0] = 0
+            with llm_mod._GROWN_LOCK:
+                llm_mod._GROWN.clear()
+
     def test_99_no_internal_text_reached_cloud(self):
         leaked = []
         for req in mock_llm.REQUESTS:

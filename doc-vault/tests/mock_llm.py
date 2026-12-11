@@ -24,6 +24,8 @@ FACT_NUMS = [True]                 # 調査の執筆で、文の終わりに事�
 NEAR = [False]                     # 事実の抜き出しで、一字だけ言い換えた引用・数字を変えた引用を混ぜる（近い引用）
 DELAY = [0.0]                      # 調査の呼び出しごとに待つ秒数（点検: 遅い LLM）
 BROKEN_EVERY = [0]                 # 事実の抜き出しの N 回に 1 回、JSON の無い答えを返す（点検: 形の崩れ）
+THINK_TOKENS = [0]                 # 推論モデル: 調査の JSON の前にこのトークン数（1 字 = 1 トークン）だけ考える。
+                                   # 思考は reasoning_content で送り、max_tokens を超えたら finish_reason=length で切る
 _EXTRACTS = [0]
 
 
@@ -464,10 +466,25 @@ class MockLLMHandler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                for i in range(0, len(text), 7):
-                    chunk = {"choices": [{"delta": {"content": text[i:i + 7]}}]}
-                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
-                self.wfile.write(b"data: [DONE]\n\n")
+                pieces = [("content", text[i:i + 7]) for i in range(0, len(text), 7)]
+                last_text = str(last[-1].get("content", "")) if last else ""
+                if THINK_TOKENS[0] and "[TASK:research_" in last_text:
+                    thought = "".join(f"手順{i}: 段落{i * 7 % 101}の語と問い{i % 13}の関係を確かめる。\n"
+                                      for i in range(THINK_TOKENS[0] // 20 + 1))[:THINK_TOKENS[0]]
+                    pieces = [("reasoning_content", thought[i:i + 40]) for i in range(0, len(thought), 40)] + pieces
+                limit, used, finish = int(body.get("max_tokens") or 4096), 0, "stop"
+                try:
+                    for key, piece in pieces:
+                        if used + len(piece) > limit:
+                            finish = "length"
+                            break
+                        used += len(piece)
+                        chunk = {"choices": [{"delta": {key: piece}}]}
+                        self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                    end = {"choices": [{"delta": {}, "finish_reason": finish}]}
+                    self.wfile.write(f"data: {json.dumps(end)}\n\n".encode() + b"data: [DONE]\n\n")
+                except ConnectionError:            # JSON が閉じた所で受け手が切った
+                    pass
                 return
             choice = {"message": {"role": "assistant", "content": text}}
             last_text = last[-1].get("content", "") if last else ""
