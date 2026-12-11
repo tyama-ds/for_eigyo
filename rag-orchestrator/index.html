@@ -22,6 +22,7 @@
   <button class="tab" data-tab="corpus">コーパス</button>
   <button class="tab" data-tab="engines">エンジン</button>
   <button class="tab" data-tab="graph">グラフ</button>
+  <button class="tab" data-tab="zlearn">学習</button>
   <button class="tab" data-tab="settings">設定</button>
 </nav>
 
@@ -137,6 +138,81 @@
       <h2 id="g-com-title">コミュニティ要約</h2>
       <p class="hint">クリックするとそのコミュニティを強調表示します（もう一度クリックで解除）。</p>
       <div id="g-communities"></div>
+    </div>
+  </section>
+
+  <!-- ============================ 学習（GraphRAG-Zlearning） ============================ -->
+  <section class="panel hidden" id="tab-zlearn">
+    <div class="card">
+      <div class="row space-between">
+        <h2>GraphRAG-Zlearning の学習</h2>
+        <span class="hint" id="zl-index"></span>
+      </div>
+      <p class="hint">
+        GraphRAG Zero は段落の関連を「質問の語の含有率・グラフで広げた語の重み・字句の近さ」の固定の重みで判定する。
+        ここでは強い LLM（教師）に段落の関連を 0〜3 点で採点させ、その結果から 3 つの重みを学習する。
+        LLM を呼ぶのは学習のときだけで、学習した重みを使う質問時は Zero と同じく LLM を呼ばない（回答の 1 回だけ）。
+        学習した重みは文書の本文を含まない小さな JSON で、別の PC へ持ち運べる。
+      </p>
+      <div class="zl-status" id="zl-status"></div>
+    </div>
+
+    <div class="card">
+      <h2>1. 教師に採点させる</h2>
+      <label class="field-label">質問（1 行に 1 問。実際に聞きたい質問を書く。空でも、作る質問だけで学習できる）</label>
+      <textarea id="zl-questions" rows="5" placeholder="例: 主要顧客と担当者は誰？&#10;例: 昨年度の不具合の原因は？"></textarea>
+      <div class="row gap">
+        <div>
+          <label class="field-label">段落から作る質問の数（教師が段落を読んで質問を作る。元の段落が正解の目安になる）</label>
+          <input type="number" id="zl-synthetic" min="0" max="200" value="20">
+        </div>
+      </div>
+      <p class="hint" id="zl-cost"></p>
+      <div class="row gap">
+        <button class="btn primary" id="zl-start">採点を始める</button>
+        <button class="btn danger" id="zl-stop" disabled>止める</button>
+        <span class="hint" id="zl-msg"></span>
+      </div>
+      <div id="zl-run"></div>
+    </div>
+
+    <div class="card">
+      <div class="row space-between">
+        <h2>2. 学習の結果と採用の判定</h2>
+        <div class="row gap">
+          <button class="btn" id="zl-train">学び直す</button>
+          <button class="btn primary" id="zl-apply" disabled>この重みを適用</button>
+        </div>
+      </div>
+      <p class="hint">
+        質問ごとに分けた交差検証で、今の重み（Zero と同じ判定）と学習した重みを、教師の採点に照らして比べる。
+        合格（教師との一致が下がらない・作った質問の元の段落を落とさない 等）のときだけ適用を勧める。
+      </p>
+      <div id="zl-result"><p class="hint">まだ学習していません。</p></div>
+    </div>
+
+    <div class="card">
+      <div class="row space-between">
+        <h2>3. 意見が割れた組の確認 <span class="muted" id="zl-review-count"></span></h2>
+        <button class="btn small" id="zl-review-load">読み込む</button>
+      </div>
+      <p class="hint">
+        教師と突き合わせ役の LLM で点数が 2 点以上離れた組だけを人が見る（全部を見る必要はない）。
+        人の点数は学習には使わず、教師の採点が信用できるかの物差しにする。
+      </p>
+      <div id="zl-review"></div>
+    </div>
+
+    <div class="card">
+      <h2>4. 重みの持ち運び・やり直し</h2>
+      <div class="row gap">
+        <button class="btn" id="zl-export">重みを書き出す（JSON）</button>
+        <label class="btn" for="zl-import-file">重みを読み込む</label>
+        <input type="file" id="zl-import-file" accept=".json,application/json" hidden>
+        <button class="btn danger" id="zl-reset">学習前の重みに戻す</button>
+        <button class="btn danger" id="zl-clear">採点の記録を消す</button>
+      </div>
+      <div class="hint" id="zl-io-msg"></div>
     </div>
   </section>
 
@@ -279,6 +355,56 @@
           <span class="hint" id="da-test-result"></span>
         </div>
       </details>
+
+      <div id="zl-settings">
+      <h3>GraphRAG-Zlearning の学習（教師・突き合わせ役）</h3>
+      <p class="hint">
+        学習のときだけ使う LLM。段落の本文と質問が送られるので、社外の API を使うときは送ってよい文書かを確認する。
+        教師が空なら上の LLM を教師に使う。突き合わせ役は空でもよい（あると、意見が割れた組だけを人が確認できる）。
+      </p>
+      <details class="adv" id="zt-box">
+        <summary>学習の教師</summary>
+        <p class="hint">段落の関連を 0〜3 点で採点し、段落から質問を作る LLM。強いモデルほど学習の質が上がる。</p>
+        <label class="field-label">Base URL（OpenAI 互換）</label>
+        <input type="text" id="zt-base_url" placeholder="https://api.example.com/v1">
+        <div class="row gap">
+          <div class="grow">
+            <label class="field-label">API Key</label>
+            <input type="password" id="zt-api_key" autocomplete="off">
+          </div>
+          <div class="grow">
+            <label class="field-label">Model</label>
+            <input type="text" id="zt-model" placeholder="例: 強い外部の LLM">
+          </div>
+        </div>
+        <label class="check"><input type="checkbox" id="zt-use_proxy"> プロキシ経由で接続する</label>
+        <label class="field-label">Proxy URL（空なら環境変数 HTTPS_PROXY）</label>
+        <input type="text" id="zt-proxy_url" placeholder="http://proxy.example:8080">
+        <label class="check"><input type="checkbox" id="zt-clear_api_key"> 保存した API Key を消す</label>
+      </details>
+      <details class="adv" id="zc-box">
+        <summary>突き合わせ役（任意）</summary>
+        <p class="hint">教師の採点を 1 回だけ別の LLM で採点し直し、2 点以上離れた組を人の確認に回す。</p>
+        <label class="field-label">Base URL（OpenAI 互換）</label>
+        <input type="text" id="zc-base_url" placeholder="https://api.example.com/v1">
+        <div class="row gap">
+          <div class="grow">
+            <label class="field-label">API Key</label>
+            <input type="password" id="zc-api_key" autocomplete="off">
+          </div>
+          <div class="grow">
+            <label class="field-label">Model</label>
+            <input type="text" id="zc-model" placeholder="例: 強い外部の LLM">
+          </div>
+        </div>
+        <label class="check"><input type="checkbox" id="zc-use_proxy"> プロキシ経由で接続する</label>
+        <label class="field-label">Proxy URL（空なら環境変数 HTTPS_PROXY）</label>
+        <input type="text" id="zc-proxy_url" placeholder="http://proxy.example:8080">
+        <label class="check"><input type="checkbox" id="zc-clear_api_key"> 保存した API Key を消す</label>
+      </details>
+      <label class="field-label">同時に送る数（1〜8。API の利用制限に合わせて下げる）</label>
+      <input type="number" id="s-zlearn_parallel" min="1" max="8" value="2">
+      </div>
 
       <div class="row gap top-space">
         <button class="btn primary" id="s-save">保存</button>
