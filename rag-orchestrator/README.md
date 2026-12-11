@@ -35,6 +35,7 @@ python rag-orchestrator/server.py --port 9500 --open
    ホイールで拡大縮小・背景ドラッグで移動・「全体表示」、エンティティ名で検索、ノードをクリックすると
    説明・関係（強い順）・出典文書を右側に表示し、隣接ノード以外を薄くする。関係の無い孤立ノードは既定で非表示、
    色分けはコミュニティ / 種別を切替。表示ノード数は関係の多い順に上位150 / 300 / 800 から選ぶ
+6. **学習** — GraphRAG-Zlearning の段落の関連の判定を、強い LLM（教師）の採点から学習する（下記）
 
 ## エンジン一覧
 
@@ -42,6 +43,7 @@ python rag-orchestrator/server.py --port 9500 --open
 |---|---|---|---|
 | **GraphRAG** | 組み込み | チャットLLM（埋め込みは任意） | Microsoft GraphRAG 方式の再実装。構築方式を 標準 / 高速 / 超高速（LLM なし）から選べる（下記） |
 | **GraphRAG Zero**（試作） | 組み込み・実験的 | なし（チャットLLMがあれば回答だけに 1 回使う。埋め込みは任意） | 取り込みと検索で LLM を呼ばない GraphRAG。NPMI で重み付けした語の共起グラフ・規則で推定した関係の種類・抜き出し型のコミュニティ要約。段落の関連を点数で確かめる（下記）。グラフタブ表示対応 |
+| **GraphRAG-Zlearning**（試作） | 組み込み・実験的 | 質問時は GraphRAG Zero と同じ（回答に 1 回だけ）。学習のときだけ教師の LLM を使う | GraphRAG Zero の「段落の関連の点数」の重みを、強い LLM の採点から学習したものに置き換える。学習前は Zero と同じ判定。学習タブで採点・学習・適用・重みの持ち運び |
 | **Vector RAG** | 組み込み | 埋め込みAPI | チャンク→埋め込み→コサイン top-k→生成（Naive RAG のベースライン） |
 | **BM25 RAG** | 組み込み | なし | 字句一致（BM25）→top-k→生成。LLM 未設定なら抜粋を返す |
 | **Hybrid RAG** | 組み込み | 埋め込みAPI | ベクトル + BM25 を RRF（Reciprocal Rank Fusion）で融合 |
@@ -263,6 +265,38 @@ query:   global … コミュニティ要約への map-reduce（「全体とし�
 回答カードには「質問の語・グラフで広げた語・段落 N 件の関連を点数で確認 → 採用 / 外した件数・質問時の LLM 回数」が出る。
 点数の重みと基準（0.30）はサンプル文書で決めた仮の値で、実データでの評価（標準・高速・LazyGraphRAG との比較）はこれから。
 
+## GraphRAG-Zlearning（試作。Zero の関連の判定を LLM の採点から学習する）
+
+GraphRAG Zero の段落の関連の判定（上の 3 の固定の重み）を、強い LLM（教師）の採点から学習した重みに置き換えるエンジン。
+**LLM を呼ぶのは学習のときだけ**で、質問のときは Zero と同じく回答の 1 回だけ。学習前（重みを適用していないとき）は Zero と同じ判定になる。
+学習の部品は `ragcore/zlearn.py`、エンジンは `ragcore/engines/graphrag_zlearning.py`、画面は「学習」タブ。
+
+- **モデル**: 3 つの特徴（質問の語の含有率・グラフで広げた語の重み・字句の近さ）のロジスティック回帰（標準ライブラリだけ・数秒）。
+  学習前の重みは Zero の判定と同じ（含有率 4.5・広げた語 3.5・字句 2.0・切片 −3.0・基準 0.5）で、正則化はこの重みへ引き寄せる（少ない採点で暴れない）
+- **教師の採点**: 質問ごとに候補の段落を最大 12 組選び（元の段落・上位 3 件・基準の前後・下位からの無作為 2 件）、1 回 6 段落ずつ 0〜3 点で採点させる。
+  並びを変えて 2 回採点し、2 点以上割れた組だけ 3 回目を採る。平均の点 ÷ 3 を学習の目標（ソフトラベル）にし、割れた組は重みを半分にする
+- **作る質問**: 教師に段落を読ませて質問を作らせる。元の段落は自動の正解になり、「元の段落を残せたか」を人手なしで測れる
+- **突き合わせ役（任意）**: 別の LLM に 1 回だけ採点させ、教師と 2 点以上離れた組だけを人が確認する。人の点数は学習には使わず、教師が信用できるかの物差しにする
+- **採用の判定**: 質問ごとに分けた交差検証で、学習前と学習後の判定を教師の採点に照らして比べる（F2・再現率・適合率・役立つ段落を外した割合）。
+  4 問以上・F2 が下がらない・元の段落を残せた割合が 0.05 より下がらない・（人の確認が 5 組以上あれば）人と教師の一致が 0.6 以上、で合格。
+  不合格でも確認のうえ適用はできる
+- **記録**: 採点は `data/zlearn/labels.json`（質問の文と段落の ID・特徴・点数。段落の本文は持たない）。採点済みの質問は同じ教師・同じ指示文なら飛ばすので、止めても続きから再開できる
+- **重みの持ち運び**: 適用中の重みは `data/zlearn/weights.json`。「重みを書き出す」で JSON を保存し、別の PC で「重みを読み込む」。
+  JSON は特徴の名前・重み・切片・基準・教師のモデル名・学習日・問数・評価の数値だけで、**文書の本文や質問は含まない**
+
+```json
+{"format": "graphrag-zlearning-weights", "version": 1, "feature_version": "zero-v1",
+ "features": ["coverage", "graph", "lexical"],
+ "weights": {"coverage": 3.76, "graph": 2.62, "lexical": 2.18}, "bias": -2.89, "threshold": 0.13,
+ "teacher": {"model": "…", "prompt": "zlearn-grade-v1"}, "trained": {"date": "…", "questions": 7, "pairs": 28}, "metrics": {…}}
+```
+
+教師・突き合わせ役は「設定」タブの「GraphRAG-Zlearning の学習」で登録する（教師が空ならふだんの LLM を使う）。
+**段落の本文と質問が教師の LLM に送られる**ので、社外の API を使うときは送ってよい文書かを確認すること。
+
+API: `GET /api/zlearn`（状態）・`GET /api/zlearn/review`（意見が割れた組）・`GET /api/zlearn/export`（適用中の重み）・
+`POST /api/zlearn/{start,stop,train,review,apply,reset,import,clear}`。
+
 ## 他の RAG 実装の調査（2026年時点）
 
 比較・拡張の候補として調べた主な OSS 実装。アダプタを足す場合は
@@ -357,7 +391,7 @@ python -m unittest discover -s tests -v
 ```
 
 - 実 LLM 不要。`tests/mock_llm.py` の決定論的モック（OpenAI 互換サーバ）を使用
-- ユニット（チャンク分割 / BM25 / コミュニティ検出 / GraphRAG ingest・query・構築方式（標準・高速・超高速、構築時・質問時・なしの要約、古いインデックス）/ GraphRAG Zero（LLM 0 回の取り込み・回答 1 回・LLM なしの抜き出し回答・関連の点数で段落を外す）/ DecisionRAG の階層・確率化・ナビゲーション・判定 API の 3 接続先・doc-vault との一致 /
+- ユニット（チャンク分割 / BM25 / コミュニティ検出 / GraphRAG ingest・query・構築方式（標準・高速・超高速、構築時・質問時・なしの要約、古いインデックス）/ GraphRAG Zero（LLM 0 回の取り込み・回答 1 回・LLM なしの抜き出し回答・関連の点数で段落を外す）/ GraphRAG-Zlearning（学習前は Zero と同じ判定・重みの学習と採用の判定・割れた採点の扱い・再開・重みの書き出しと読み込み・本文を記録しない）/ DecisionRAG の階層・確率化・ナビゲーション・判定 API の 3 接続先・doc-vault との一致 /
   組み合わせ RAG（構築済みインデックスの再利用・未構築や古い方式を飛ばす・出典ごとの方式別の順位・RRF の順位・並べ替え・設定の検証）と各エンジンの retrieve()）+
   API 統合（設定→取込→並列構築→並列質問→統合レポート、部分失敗、グラフAPI、GraphRAG の構築方式の切替と質問時の要約の保存、
   組み合わせ RAG のインデックスの自動作成と古い方式の扱い）
@@ -366,7 +400,7 @@ python -m unittest discover -s tests -v
 
 ```
 server.py               HTTP サーバ（標準ライブラリ）+ API
-index.html / style.css / app.js   1画面 UI（タブ: 質問・比較 / コーパス / エンジン / グラフ / 設定）
+index.html / style.css / app.js   1画面 UI（タブ: 質問・比較 / コーパス / エンジン / グラフ / 学習 / 設定）
 graphview.js            グラフビューア（ズーム・パン・検索・詳細表示。doc-vault と共通）
 ragcore/
   config.py             接続設定（llmlab 互換の項目構成）
@@ -374,12 +408,14 @@ ragcore/
   textutil.py           チャンク分割・トークン化・BM25・RRF・LLM出力のJSON抽出
   terms.py              LLM を使わない語の共起グラフの抽出（GraphRAG の超高速。doc-vault と同じ内容）
   zero.py               GraphRAG Zero の部品（文の分割・関係の種類の推定・NPMI・抜き出し要約・PageRank・関連の点数）
+  zlearn.py             GraphRAG-Zlearning の学習（教師の採点・作る質問・ロジスティック回帰・交差検証・採用の判定・重みの保存）
   store.py              コーパス / インデックスの永続化（data/、corpus_rev で鮮度管理）
   graphio.py            LightRAG / nano-graphrag の GraphML 読み込み（グラフタブ表示用）
   orchestrator.py       並列実行ジョブ・部分失敗許容・統合レポート
   engines/
     graphrag.py         組み込み GraphRAG（本体）
     graphrag_zero.py    GraphRAG Zero（試作。取り込み・検索で LLM 0 回）
+    graphrag_zlearning.py  GraphRAG-Zlearning（Zero の関連の判定を学習した重みで行う）
     vector.py bm25.py hybrid.py   組み込みベースライン群
     decision.py         DecisionRAG（階層の構築・判定・ビームでのナビゲーション）
     combo.py            組み合わせ RAG（各エンジンの retrieve() を構築済みインデックスで呼び、RRF で統合）

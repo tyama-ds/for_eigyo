@@ -266,3 +266,18 @@ select { max-width: 100%; text-overflow: ellipsis; }
 .combo-table td.combo-doc { white-space: normal; min-width: 7.5em; max-width: 18em; overflow-wrap: anywhere; }
 .combo-table th { color: var(--muted); font-weight: 600; }
 .combo-foot { font-size: 11.5px; color: var(--muted); }
+
+/* ---- 学習（GraphRAG-Zlearning） ---- */
+.zl-status .zl-line, #zl-result .zl-line { margin: 4px 0; font-size: 13px; }
+.zl-status .badge, #zl-result .badge { margin-right: 4px; }
+.zl-weights, .zl-metrics { min-width: 0; width: auto; }
+.zl-weights td, .zl-metrics td { text-align: right; font-variant-numeric: tabular-nums; }
+.zl-metrics td.zl-up { color: var(--ok); font-weight: 600; }
+.zl-metrics td.zl-down { color: var(--err); font-weight: 600; }
+.zl-reasons { margin: 6px 0; padding-left: 20px; font-size: 13px; }
+.zl-review-item { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+.zl-review-item .zl-q { font-weight: 600; margin-bottom: 2px; }
+.zl-passage { white-space: pre-wrap; font-size: 12.5px; margin: 6px 0; max-height: 10em; overflow: auto;
+  background: var(--bg2); border-radius: 6px; padding: 6px 8px; }
+#zl-synthetic { width: 8em; }
+label.btn { display: inline-block; }

@@ -4,7 +4,7 @@
   "path": "rag-orchestrator/",
   "summary": "同じコーパス・同じ質問を複数の RAG 実装へ並列実行して比較・統合。ナレッジグラフ可視化つき。",
   "status": "active",
-  "phase": "GraphRAG Zero の試作・比較評価",
+  "phase": "GraphRAG Zero / Zlearning の試作・比較評価",
   "progress": 80,
   "started": "2026-08-04",
   "ports": [
@@ -58,8 +58,17 @@
       "date": "2026-12-09"
     },
     {
+      "title": "GraphRAG-Zlearning（Zero の関連の判定を LLM の採点から学習）の試作",
+      "state": "done",
+      "date": "2026-12-11"
+    },
+    {
       "title": "GraphRAG Zero の比較評価（標準・高速・LazyGraphRAG と実データで。2027-02-01 に Doc Vault への組み込みを判定）",
       "state": "doing"
+    },
+    {
+      "title": "GraphRAG-Zlearning を実コーパス・強い外部 LLM の教師で学習し、Zero・LazyGraphRAG と比べる",
+      "state": "todo"
     },
     {
       "title": "NRAExplorer（エージェント型の多段推論）",
@@ -68,6 +77,8 @@
   ],
   "next": [
     "GraphRAG Zero を実コーパス・実ローカル LLM で 標準 / 高速 / LazyGraphRAG と比べ、取り込み時間・質問時間・回答の質（人が 3 段階で採点）を測る（判定基準: 関係・要約の質問で LazyGraphRAG の 9 割以上）",
+    "GraphRAG-Zlearning を実コーパスで学習する（教師は強い外部 LLM、突き合わせ役は別系統の LLM。社外 API に文書を送ってよいかを先に確認）。学習前後の F2・役立つ段落を外した割合・作った質問の元の段落を残せた割合と、回答の質を Zero と比べる",
+    "Zlearning の特徴を増やす候補（言い換え辞書・形態素解析による語の一致・根拠の文の抜き出し）を、学習の結果を見て決める",
     "GraphRAG Zero の関連の点数の重み（0.45 / 0.35 / 0.20）と基準 0.30、関係の種類の規則を評価結果で見直す",
     "組み合わせ RAG で全文＋埋め込み＋GraphRAG などの組み合わせを実コーパス・実ローカル LLM で単体のエンジンと比べ、Doc Vault の既定の検索方式を決める",
     "GraphRAG の 標準 / 高速 / 超高速 を実コーパス・実ローカル LLM で比べ、構築時間と回答の質を確認",
@@ -77,12 +88,17 @@
   ],
   "risks": [
     "GraphRAG Zero の点数の重み・基準と関係の種類の規則はサンプル文書（4 本）で決めた仮の値で、実データでの回答の質は未評価",
+    "GraphRAG-Zlearning の学習は段落の本文と質問を教師の LLM に送る。社外 API に送ってよい文書かは組織での確認が必要。特徴が 3 つだけなので、学習で直せるのは重みと基準の調整まで（語の言い換えは拾えない）",
     "外部アダプタはライブラリ側 API の変化に弱い（実験的扱い）",
     "JSON 保存のため数万チャンク規模には向かない",
     "GraphRAG の高速モードは偽の LLM でしか確認していない（実際の速さ・質は未測定）",
     "組み合わせ RAG は1回の実行で設定中の1つの組み合わせしか比べられない（別の組み合わせは設定を変えて実行し直す）"
   ],
   "log": [
+    {
+      "date": "2026-12-11",
+      "summary": "GraphRAG-Zlearning（試作）を追加: GraphRAG Zero の段落の関連の判定を、強い LLM（教師）の 0〜3 点の採点から学習したロジスティック回帰の重みに置き換える。並びを変えた 2 回の採点＋割れた組の 3 回目・段落から作る質問・突き合わせ役と割れた組だけの人の確認・質問単位の交差検証での採用の判定・本文を含まない重み JSON の書き出し／読み込みを「学習」タブに実装（質問時の LLM は Zero と同じ回答 1 回）"
+    },
     {
       "date": "2026-12-09",
       "summary": "GraphRAG Zero（試作）を追加: 取り込みと検索で LLM を呼ばず、NPMI で重み付けした語の共起グラフ・規則で推定した関係の種類・抜き出し型のコミュニティ要約を作り、段落の関連を点数で確かめて回答だけ LLM 1 回（未設定なら抜き出し回答で 0 回）。回答カードに検索の流れ、グラフタブに抜き出し要約を表示"
@@ -146,8 +162,26 @@
       "ref": "#43"
     }
   ],
-  "updated": "2026-12-09",
+  "updated": "2026-12-11",
   "images": [
+    {
+      "file": "images/rag-orchestrator/2026-12-11-zlearning-tab.jpg",
+      "kind": "gui",
+      "caption": "学習タブ（GraphRAG-Zlearning）: 教師の採点・学習の結果と採用の判定・意見が割れた組の確認・重みの持ち運び（モック LLM）",
+      "date": "2026-12-11"
+    },
+    {
+      "file": "images/rag-orchestrator/2026-12-11-zlearning-result.jpg",
+      "kind": "change",
+      "caption": "学習前（Zero と同じ重み）と学習後の判定を教師の採点に照らして比べ、採用の合否を出す",
+      "date": "2026-12-11"
+    },
+    {
+      "file": "images/rag-orchestrator/2026-12-11-zlearning-settings.jpg",
+      "kind": "change",
+      "caption": "設定タブに学習の教師・突き合わせ役の接続先を追加（モック LLM）",
+      "date": "2026-12-11"
+    },
     {
       "file": "images/rag-orchestrator/2026-12-09-graphrag-zero-graph.jpg",
       "kind": "gui",

@@ -60,7 +60,15 @@ DEFAULT_CONFIG: dict = {
         "azure": {"endpoint": "", "api_key": "", "model": "", "api_version": "",
                   "use_proxy": True, "proxy_url": ""},
     },
+    # GraphRAG-Zlearning の学習（学習タブ）。OpenAI 互換の接続先
+    #   zlearn_teacher: 段落を 0〜3 点で採点する強い LLM（教師）。base_url か model が空なら上の LLM を使う
+    #   zlearn_checker: 教師と突き合わせる別の LLM（任意）。空なら突き合わせない
+    #   zlearn_parallel: 同時に採点する質問の数（API の利用上限に合わせる）
+    "zlearn_teacher": {"base_url": "", "api_key": "", "model": "", "use_proxy": False, "proxy_url": ""},
+    "zlearn_checker": {"base_url": "", "api_key": "", "model": "", "use_proxy": False, "proxy_url": ""},
+    "zlearn_parallel": 2,
 }
+ZLEARN_CONNECTIONS = ("zlearn_teacher", "zlearn_checker")
 JUDGE_PROVIDERS = ("openrouter", "openai", "azure")
 GRAPHRAG_EXTRACT_MODES = ("standard", "fast", "terms")
 GRAPHRAG_SUMMARY_MODES = ("ingest", "lazy", "none")
@@ -103,6 +111,25 @@ def _merge_api(data) -> dict:
     return out
 
 
+def _merge_conn(data, default: dict) -> dict:
+    """接続先（zlearn_teacher など）を既定値の上に重ねる（未知のキー・型違いは捨てる）。"""
+    out = copy.deepcopy(default)
+    if isinstance(data, dict):
+        for key, value in out.items():
+            if key in data and isinstance(data[key], type(value)):
+                out[key] = data[key]
+    return out
+
+
+def conn_config(cfg: dict, name: str) -> dict | None:
+    """接続先の設定を LLMClient に渡せる形にする（未設定なら None）。"""
+    sub = cfg.get(name) or {}
+    if not (sub.get("base_url") and sub.get("model")):
+        return None
+    return dict(cfg, base_url=sub["base_url"], api_key=sub.get("api_key", ""), model=sub["model"],
+                use_proxy=bool(sub.get("use_proxy")), proxy_url=sub.get("proxy_url", ""))
+
+
 def _migrate(data: dict) -> dict:
     """古い設定ファイルの読み替え: Jev 専用の jev_* → decision_api の openrouter。"""
     if "decision_api" not in data and any(k.startswith("jev_") for k in data):
@@ -125,6 +152,8 @@ def load_config() -> dict:
                     for key in DEFAULT_CONFIG:
                         if key == "decision_api":
                             cfg[key] = _merge_api(data.get(key))
+                        elif key in ZLEARN_CONNECTIONS:
+                            cfg[key] = _merge_conn(data.get(key), DEFAULT_CONFIG[key])
                         elif key == "combo_components":
                             picked = valid_components(data.get(key))
                             if picked is not None:
@@ -182,6 +211,25 @@ def save_config(new_cfg: dict) -> dict:
                 dst["api_key"] = ""
             if "use_proxy" in src:
                 dst["use_proxy"] = bool(src["use_proxy"])
+    for name in ZLEARN_CONNECTIONS:
+        src = new_cfg.get(name)
+        if not isinstance(src, dict):
+            continue
+        dst = cfg[name]
+        for key in ("base_url", "model", "proxy_url"):
+            if isinstance(src.get(key), str):
+                dst[key] = src[key].strip()
+        if isinstance(src.get("api_key"), str) and src["api_key"].strip():
+            dst["api_key"] = src["api_key"].strip()
+        if src.get("clear_api_key"):
+            dst["api_key"] = ""
+        if "use_proxy" in src:
+            dst["use_proxy"] = bool(src["use_proxy"])
+    if "zlearn_parallel" in new_cfg:
+        try:
+            cfg["zlearn_parallel"] = max(1, min(8, int(new_cfg["zlearn_parallel"])))
+        except (TypeError, ValueError):
+            pass
     for key, clear_flag in (("api_key", "clear_api_key"), ("embed_api_key", "clear_embed_api_key")):
         if isinstance(new_cfg.get(key), str) and new_cfg[key].strip():
             cfg[key] = new_cfg[key].strip()
@@ -216,6 +264,9 @@ def public_config(cfg: dict) -> dict:
         sub = out["decision_api"][name]
         sub["has_api_key"] = bool(sub.get("api_key"))
         sub.pop("api_key", None)
+    for name in ZLEARN_CONNECTIONS:
+        out[name]["has_api_key"] = bool(out[name].get("api_key"))
+        out[name].pop("api_key", None)
     return out
 
 

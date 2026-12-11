@@ -3,7 +3,7 @@
 
 const $ = (sel) => document.querySelector(sel);
 const ENGINE_COLORS = {
-  graphrag: "#a78bfa", "graphrag-zero": "#2dd4bf", vector: "#5aa2ff", bm25: "#34d399", hybrid: "#f59e0b",
+  graphrag: "#a78bfa", "graphrag-zero": "#2dd4bf", "graphrag-zlearning": "#fde047", vector: "#5aa2ff", bm25: "#34d399", hybrid: "#f59e0b",
   decision: "#f9a8d4", combo: "#a3e635",
   "nano-graphrag": "#f472b6", lightrag: "#f472b6", minirag: "#fb7185",
   hipporag: "#22d3ee", "rag-anything": "#c084fc",
@@ -125,6 +125,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     if (btn.dataset.tab === "graph") refreshEngines().then(() => { fillGraphEngineSelect(); loadGraph(); });
     if (btn.dataset.tab === "engines" || btn.dataset.tab === "query") refreshEngines();
     if (btn.dataset.tab === "corpus") refreshCorpus();
+    if (btn.dataset.tab === "zlearn") refreshZlearn(true);
   });
 });
 
@@ -142,6 +143,7 @@ async function loadConfig() {
     ? "（設定済み。変更する場合のみ入力）" : "（未設定。不要なサーバでは空のまま）";
   $("#s-embed_api_key").placeholder = cfg.has_embed_key ? "（設定済み）" : "（空なら API Key を流用）";
   fillJudgeApi(cfg);
+  fillZlearnConns(cfg);
   $("#q-beam").placeholder = `設定の値（${cfg.decision_beam ?? 4}）`;
   updateConnBadge(cfg);
 }
@@ -202,14 +204,40 @@ $("#da-test").addEventListener("click", async () => {
   out.textContent = `${r.ok ? "✅" : "❌"} ${r.message || r.error || ""}${r.url ? `（送り先: ${r.url}）` : ""}`;
 });
 
+// GraphRAG-Zlearning の教師・突き合わせ役（API キーは空なら変更しない）
+const ZL_CONNS = { zt: "zlearn_teacher", zc: "zlearn_checker" };
+function fillZlearnConns(cfg) {
+  for (const [p, key] of Object.entries(ZL_CONNS)) {
+    const c = cfg[key] || {};
+    for (const k of ["base_url", "model", "proxy_url"]) $(`#${p}-${k}`).value = c[k] || "";
+    $(`#${p}-use_proxy`).checked = !!c.use_proxy;
+    $(`#${p}-clear_api_key`).checked = false;
+    $(`#${p}-api_key`).value = "";
+    $(`#${p}-api_key`).placeholder = c.has_api_key ? "（設定済み。変更する場合のみ入力）" : "（未設定）";
+    $(`#${p}-box`).open = !!(c.base_url || c.model);
+  }
+  $("#s-zlearn_parallel").value = cfg.zlearn_parallel ?? 2;
+}
+function zlearnConnsBody() {
+  const out = { zlearn_parallel: Number($("#s-zlearn_parallel").value) || 2 };
+  for (const [p, key] of Object.entries(ZL_CONNS)) {
+    const c = { use_proxy: $(`#${p}-use_proxy`).checked, clear_api_key: $(`#${p}-clear_api_key`).checked };
+    for (const k of ["base_url", "model", "proxy_url"]) c[k] = $(`#${p}-${k}`).value.trim();
+    if ($(`#${p}-api_key`).value) c.api_key = $(`#${p}-api_key`).value;
+    out[key] = c;
+  }
+  return out;
+}
+
 async function saveConfig() {
-  const body = { use_proxy: $("#s-use_proxy").checked, decision_api: judgeApiBody() };
+  const body = { use_proxy: $("#s-use_proxy").checked, decision_api: judgeApiBody(), ...zlearnConnsBody() };
   for (const f of CFG_FIELDS) body[f] = $(`#s-${f}`).value;
   if ($("#s-api_key").value) body.api_key = $("#s-api_key").value;
   if ($("#s-embed_api_key").value) body.embed_api_key = $("#s-embed_api_key").value;
   const cfg = await api("/api/config", body);
   $("#s-api_key").value = ""; $("#s-embed_api_key").value = "";
   fillJudgeApi(cfg);
+  fillZlearnConns(cfg);
   updateConnBadge(cfg);
   refreshEngines();
   return cfg;
@@ -679,12 +707,15 @@ function graphragQueryStats(result) {
 }
 
 /* GraphRAG Zero の結果: 質問の語・グラフで広げた語・段落の関連の確認（LLM なし）の内訳 */
+// GraphRAG Zero と、その判定を学習で調整する GraphRAG-Zlearning（質問時の表示は共通）
+const ZERO_FAMILY = ["graphrag-zero", "graphrag-zlearning"];
+
 function zeroQueryStats(result) {
   const st = result.stats || {};
   const how = { name: "語の表記で一致", bm25: "語と説明への BM25", none: "見つからず" }[st.how] || st.how;
   const parts = [`質問の語: ${(st.seeds || []).join("・") || "なし"}（${how}）`];
   if ((st.expanded || []).length) parts.push(`グラフで広げた語: ${st.expanded.slice(0, 5).join("・")}`);
-  parts.push(`段落 ${st.checked} 件の関連を点数で確認（基準 ${st.relevance_min}・LLM 0 回）→ ${st.kept} 件を採用・${st.removed} 件を外した`
+  parts.push(`段落 ${st.checked} 件の関連を点数で確認（${st.scorer ? st.scorer + "・" : ""}基準 ${st.relevance_min}・LLM 0 回）→ ${st.kept} 件を採用・${st.removed} 件を外した`
     + (st.removed_high ? `（うちほかの検索では上位 ${st.removed_high} 件）` : ""));
   if (st.communities) parts.push(`テーマの抜き出し要約 ${st.communities} 件`);
   parts.push(`質問時の LLM ${st.llm_calls ?? "?"} 回`);
@@ -729,7 +760,7 @@ function renderQueryJob(job) {
         ${eid === "decision" && e.result.stats && e.result.stats.route
           ? `<div class="engine-stats">階層の経路（経路スコア）: ${esc(e.result.stats.route)} ・ ビーム幅 ${esc(e.result.stats.beam)} ・ 判定 ${esc(e.result.stats.calls)} 回${e.result.stats.trimmed ? `（上限で ${esc(e.result.stats.trimmed)} 件未判定）` : ""}（${esc(judgeLabel(e.result.stats))}${e.result.stats.soft ? "・確率" : ""}${e.result.stats.choice ? "・選択式で並べ替え" : ""}）${apiUsage(e.result.stats)}${e.result.stats.note ? " ・ " + esc(e.result.stats.note) : ""}</div>` : ""}
         ${eid === "graphrag" && e.result.stats ? graphragQueryStats(e.result) : ""}
-        ${eid === "graphrag-zero" && e.result.stats ? zeroQueryStats(e.result) : ""}
+        ${ZERO_FAMILY.includes(eid) && e.result.stats ? zeroQueryStats(e.result) : ""}
         ${combo ? comboResultHtml(e.result) : ""}
         ${cites ? `<div class="citations">${cites}</div>` : ""}
         ${combo ? comboTableHtml(e.result) : ""}
@@ -752,7 +783,7 @@ function renderQueryJob(job) {
 // ---------------------------------------------------------------- graph
 
 // グラフ表示に対応するエンジン（組み込み GraphRAG と GraphML を出力する外部エンジン）
-const GRAPH_ENGINES = ["graphrag", "graphrag-zero", "lightrag", "minirag", "rag-anything", "nano-graphrag"];
+const GRAPH_ENGINES = ["graphrag", "graphrag-zero", "graphrag-zlearning", "lightrag", "minirag", "rag-anything", "nano-graphrag"];
 let gview = null;
 let gdata = null;
 
@@ -790,7 +821,7 @@ async function loadGraph() {
   const gv = graphView();
   gv.resize();
   // 組み込み GraphRAG は LLM 要約つきコミュニティ、外部は自動グループ
-  $("#g-com-title").textContent = engine === "graphrag" || engine === "graphrag-zero"
+  $("#g-com-title").textContent = engine === "graphrag" || ZERO_FAMILY.includes(engine)
     ? "コミュニティ要約" : "コミュニティ（ラベル伝播による自動グループ）";
   $("#g-hint").textContent = "読み込み中…";
   const limit = $("#g-limit").value;
@@ -901,6 +932,232 @@ $("#g-search").addEventListener("keydown", (ev) => {
   $("#g-hint").textContent = $("#g-search").value
     ? `「${$("#g-search").value}」に一致: ${hits.length} 件` : "";
   if (!$("#g-search").value) updateGraphHint();
+});
+
+// ---------------------------------------------------------------- 学習（GraphRAG-Zlearning）
+
+const ZL_FEATURE_NAMES = { coverage: "質問の語の含有率", graph: "グラフで広げた語", lexical: "字句の近さ" };
+let zlTimer = null;
+let zlState = null;
+
+function pct(v) { return v === null || v === undefined ? "—" : `${Math.round(v * 100)}%`; }
+function num(v) { return v === null || v === undefined ? "—" : String(v); }
+
+function zlWeightsTable(prior, active) {
+  const rows = Object.keys(ZL_FEATURE_NAMES).map((f) => `<tr><th>${ZL_FEATURE_NAMES[f]}</th>
+    <td>${prior.weights[f]}</td><td>${active ? active.weights[f] : "—"}</td></tr>`).join("");
+  return `<table class="combo-table zl-weights"><tr><th></th><th>学習前（Zero と同じ）</th><th>適用中</th></tr>${rows}
+    <tr><th>切片</th><td>${prior.bias}</td><td>${active ? active.bias : "—"}</td></tr>
+    <tr><th>採用の基準</th><td>${prior.threshold}</td><td>${active ? active.threshold : "—"}</td></tr></table>`;
+}
+
+function renderZlStatus(st) {
+  const idx = st.index || {};
+  $("#zl-index").innerHTML = idx.built
+    ? (idx.stale ? '<span class="badge warn">インデックスが古い（エンジンタブで再構築）</span>'
+      : '<span class="badge ok">インデックス構築済み</span>')
+    : '<span class="badge ng">インデックス未構築（エンジンタブで GraphRAG-Zlearning を構築）</span>';
+  const t = st.teacher, c = st.checker, sm = st.summary, a = st.active;
+  const teacher = t.configured
+    ? `<span class="badge ok">教師</span> ${esc(t.model)}${t.uses_main ? "（ふだんの LLM を流用）" : ""}`
+    : '<span class="badge ng">教師</span> 未設定（設定タブ）';
+  const checker = c.configured ? `<span class="badge ok">突き合わせ役</span> ${esc(c.model)}`
+    : '<span class="badge">突き合わせ役</span> なし（任意）';
+  const applied = a
+    ? `<span class="badge ok">学習した重みを適用中</span> ${esc((a.teacher || {}).model || "")}・${esc((a.trained || {}).date || "")}・${(a.trained || {}).questions ?? "?"} 問`
+    : '<span class="badge">学習前の重み</span>（Zero と同じ判定）';
+  $("#zl-status").innerHTML = `
+    <div class="zl-line">${teacher} ・ ${checker} ・ 同時 ${st.parallel}</div>
+    <div class="zl-line">${applied}</div>
+    <div class="zl-line">採点の記録: 質問 ${sm.questions} 問（実際 ${sm.real}・作った質問 ${sm.synthetic}）・組 ${sm.pairs}
+      ・教師の点が割れた ${sm.split}・突き合わせ ${sm.checked}・意見が割れた ${sm.disputed}・人が確認 ${sm.reviewed}</div>
+    ${zlWeightsTable(st.prior, a)}`;
+  $("#zl-review-count").textContent = sm.disputed ? `（${sm.disputed} 組）` : "";
+  const run = st.run || {};
+  const running = run.status === "running";
+  $("#zl-start").disabled = running || !t.configured || !idx.built;
+  $("#zl-stop").disabled = !running;
+  $("#zl-train").disabled = running || !sm.pairs;
+  $("#zl-reset").disabled = !a;
+  $("#zl-export").disabled = !a;
+  zlCost();
+}
+
+function renderZlRun(run) {
+  if (!run || !run.status || run.status === "idle") { $("#zl-run").innerHTML = ""; return; }
+  const label = { running: "実行中", done: "完了", stopped: "止めました", error: "失敗" }[run.status] || run.status;
+  const bar = run.status === "running"
+    ? `<div class="progressbar"><div style="width:${Math.round((run.progress || 0) * 100)}%"></div></div>` : "";
+  const calls = run.calls || {};
+  $("#zl-run").innerHTML = `<div class="result-card zl-run">
+    <div class="result-head"><span class="result-title">${esc(run.phase || "")}</span>
+      <span class="result-meta">${label}・教師 ${calls.teacher ?? 0} 回・突き合わせ ${calls.checker ?? 0} 回</span></div>
+    ${bar}
+    <div class="result-meta">${esc(run.message || "")}</div>
+    ${run.error ? `<div class="error-text">${esc(run.error)}</div>` : ""}
+    ${logsHtml(run.logs)}</div>`;
+}
+
+function metricRow(name, b, l, key, fmt = pct, higherBetter = true) {
+  const bv = b ? b[key] : null, lv = l ? l[key] : null;
+  let cls = "";
+  if (bv !== null && lv !== null && bv !== undefined && lv !== undefined && bv !== lv) {
+    cls = (lv > bv) === higherBetter ? "zl-up" : "zl-down";
+  }
+  return `<tr><th>${name}</th><td>${fmt(bv)}</td><td class="${cls}">${fmt(lv)}</td></tr>`;
+}
+
+function renderZlResult(r) {
+  const box = $("#zl-result");
+  $("#zl-apply").disabled = !(r && r.model);
+  if (!r) { box.innerHTML = '<p class="hint">まだ学習していません。</p>'; return; }
+  const verdict = r.model
+    ? (r.passed ? '<span class="badge ok">合格（適用を勧めます）</span>' : '<span class="badge ng">不合格</span>')
+    : '<span class="badge warn">学習できませんでした</span>';
+  const b = r.baseline, l = r.learned;
+  let table = "";
+  if (b && l) {
+    table = `<table class="combo-table zl-metrics"><tr><th>教師の採点に照らすと</th><th>学習前</th><th>学習後</th></tr>
+      ${metricRow("F2（取りこぼしを重く見た一致）", b, l, "f2", num)}
+      ${metricRow("再現率（役立つ段落を残せた）", b, l, "recall")}
+      ${metricRow("適合率（残した段落が役立つ）", b, l, "precision")}
+      ${metricRow("役立つ段落を外した割合", b, l, "wrongly_removed", pct, false)}
+      ${metricRow("正解率", b, l, "accuracy")}
+      ${r.source ? metricRow(`作った質問の元の段落を残せた（${r.source.questions} 問）`,
+        { v: r.source.baseline_kept }, { v: r.source.learned_kept }, "v") : ""}
+      ${r.human ? metricRow(`人の確認との一致（${r.human.pairs} 組）`,
+        { v: r.human.baseline_agree }, { v: r.human.learned_agree }, "v") : ""}
+    </table>`;
+  }
+  const extra = [];
+  if (r.checker) extra.push(`突き合わせ役との一致: 1 点差以内 ${pct(r.checker.within_1)}・同じ判定 ${pct(r.checker.same_decision)}（${r.checker.pairs} 組）`);
+  if (r.human) extra.push(`人の確認と教師の判定の一致: ${pct(r.human.teacher_agree)}`);
+  if (r.cv) extra.push(`交差検証 ${r.cv.folds} 分割・評価 ${r.cv.evaluated} 組`);
+  const model = r.model ? `<div class="zl-line">学習した重み: ${Object.keys(ZL_FEATURE_NAMES)
+    .map((f) => `${ZL_FEATURE_NAMES[f]} ${r.model.weights[f]}`).join("・")}・切片 ${r.model.bias}・基準 ${r.model.threshold}</div>` : "";
+  box.innerHTML = `<div class="zl-line">${verdict} 質問 ${r.questions} 問・組 ${r.pairs}
+      ${r.teacher_model ? "・教師 " + esc(r.teacher_model) : ""}</div>
+    ${model}${table}
+    <ul class="zl-reasons">${(r.reasons || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+    ${extra.length ? `<div class="hint">${esc(extra.join(" ・ "))}</div>` : ""}`;
+}
+
+async function refreshZlearn(withReview = false) {
+  const st = await api("/api/zlearn");
+  zlState = st;
+  renderZlStatus(st);
+  renderZlRun(st.run);
+  renderZlResult(st.summary.last_train);
+  if (withReview) loadZlReview();
+  clearTimeout(zlTimer);
+  if (st.run && st.run.status === "running") zlTimer = setTimeout(() => refreshZlearn(false), 1500);
+  else if (zlTimer !== null && st.run && st.run.status !== "idle") { zlTimer = null; loadZlReview(); }
+}
+
+function zlQuestions() {
+  return $("#zl-questions").value.split("\n").map((x) => x.trim()).filter(Boolean);
+}
+
+function zlCost() {
+  if (!zlState) return;
+  const n = zlQuestions().length + (Number($("#zl-synthetic").value) || 0);
+  const syn = Number($("#zl-synthetic").value) || 0;
+  // 1 問は最大 12 組・1 回に 6 組 → 2 巡で 4 回 ＋ 割れた組の 3 巡目で最大 2 回。作る質問は 1 問 1 回
+  const teacher = n * 6 + syn;
+  const checker = zlState.checker.configured ? n * 2 : 0;
+  $("#zl-cost").textContent = n
+    ? `目安: 質問 ${n} 問 → 教師 最大 ${teacher} 回${checker ? `・突き合わせ役 最大 ${checker} 回` : ""}（採点済みの質問は飛ばす。段落が少ない文書では減る）`
+    : "質問を書くか、作る質問の数を 1 以上にしてください。";
+}
+$("#zl-questions").addEventListener("input", zlCost);
+$("#zl-synthetic").addEventListener("input", zlCost);
+
+$("#zl-start").addEventListener("click", async () => {
+  const r = await api("/api/zlearn/start", { questions: zlQuestions(), synthetic: Number($("#zl-synthetic").value) || 0 });
+  $("#zl-msg").textContent = r.error ? `❌ ${r.error}` : "";
+  zlTimer = 0;
+  refreshZlearn(false);
+});
+$("#zl-stop").addEventListener("click", async () => {
+  await api("/api/zlearn/stop", {});
+  $("#zl-msg").textContent = "止めています（今の採点が終わりしだい止まります。続きは「採点を始める」で再開）";
+  refreshZlearn(false);
+});
+$("#zl-train").addEventListener("click", async () => {
+  const r = await api("/api/zlearn/train", {});
+  if (r.error) { $("#zl-msg").textContent = `❌ ${r.error}`; return; }
+  refreshZlearn(false);
+});
+$("#zl-apply").addEventListener("click", async () => {
+  const last = zlState && zlState.summary.last_train;
+  let body = {};
+  if (last && !last.passed) {
+    if (!confirm("採用の判定が不合格です。それでもこの重みを適用しますか？")) return;
+    body = { force: true };
+  }
+  const r = await api("/api/zlearn/apply", body);
+  $("#zl-io-msg").textContent = r.error ? `❌ ${r.error}` : "✅ 学習した重みを適用しました（GraphRAG-Zlearning の質問から使われます）";
+  refreshZlearn(false);
+});
+$("#zl-reset").addEventListener("click", async () => {
+  if (!confirm("適用中の重みを外し、学習前（Zero と同じ判定）に戻しますか？ 採点の記録は残ります。")) return;
+  await api("/api/zlearn/reset", {});
+  $("#zl-io-msg").textContent = "学習前の重みに戻しました";
+  refreshZlearn(false);
+});
+$("#zl-clear").addEventListener("click", async () => {
+  if (!confirm("教師の採点・人の確認の記録をすべて消しますか？ 適用中の重みは残ります。")) return;
+  const r = await api("/api/zlearn/clear", {});
+  $("#zl-io-msg").textContent = r.error ? `❌ ${r.error}` : "採点の記録を消しました";
+  refreshZlearn(true);
+});
+$("#zl-export").addEventListener("click", async () => {
+  const doc = await api("/api/zlearn/export");
+  if (doc.error) { $("#zl-io-msg").textContent = `❌ ${doc.error}`; return; }
+  const blob = new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `zlearning-weights-${(doc.trained || {}).date || "export"}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  $("#zl-io-msg").textContent = "✅ 書き出しました（文書の本文・質問は含みません）";
+});
+$("#zl-import-file").addEventListener("change", async (ev) => {
+  const file = ev.target.files[0];
+  ev.target.value = "";
+  if (!file) return;
+  let weights;
+  try { weights = JSON.parse(await file.text()); } catch { $("#zl-io-msg").textContent = "❌ JSON として読めません"; return; }
+  const r = await api("/api/zlearn/import", { weights });
+  $("#zl-io-msg").textContent = r.error ? `❌ ${r.error}` : `✅ 読み込んで適用しました（${file.name}）`;
+  refreshZlearn(false);
+});
+
+async function loadZlReview() {
+  const r = await api("/api/zlearn/review");
+  const items = r.items || [];
+  if (!items.length) { $("#zl-review").innerHTML = '<p class="hint">確認が必要な組はありません。</p>'; return; }
+  $("#zl-review").innerHTML = items.map((it) => {
+    const btns = [0, 1, 2, 3].map((g) => `<button class="btn small${it.human === g ? " primary" : ""}"
+      data-key="${esc(it.key)}" data-grade="${g}">${g}</button>`).join("");
+    return `<div class="zl-review-item">
+      <div class="zl-q">Q. ${esc(it.question)}</div>
+      <div class="hint">${esc(it.doc_title)} ・ 教師 ${esc((it.teacher || []).join(" / "))} ・ 突き合わせ役 ${num(it.checker)}</div>
+      <div class="zl-passage">${esc(it.text)}</div>
+      <div class="row gap"><span class="hint">人の判定（0: 無関係 〜 3: 答えそのもの）</span>${btns}
+        ${it.human !== null && it.human !== undefined ? `<button class="btn small" data-key="${esc(it.key)}" data-grade="">取り消す</button>` : ""}</div>
+    </div>`;
+  }).join("");
+}
+$("#zl-review-load").addEventListener("click", loadZlReview);
+$("#zl-review").addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-key]");
+  if (!b) return;
+  const grade = b.dataset.grade === "" ? null : Number(b.dataset.grade);
+  const r = await api("/api/zlearn/review", { key: b.dataset.key, grade });
+  if (r.error) { $("#zl-io-msg").textContent = `❌ ${r.error}`; return; }
+  await loadZlReview();
+  refreshZlearn(false);
 });
 
 // ---------------------------------------------------------------- init

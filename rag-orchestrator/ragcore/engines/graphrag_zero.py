@@ -105,6 +105,20 @@ class GraphRAGZeroEngine(Engine):
                        "keep_max": KEEP_MAX, "weights": dict(RELEVANCE_WEIGHTS)}
         return out
 
+    # ------------------------------------------------------------ 関連の点数（派生エンジンが差し替える）
+    def scorer(self) -> dict:
+        """段落の関連の点数の付け方: {"score": 手がかり→点数, "threshold": 基準, "label": 画面の説明}。
+
+        手がかり（feats）は coverage（質問の語の含有率）・graph（広げた語の重み）・lexical（字句の近さ）。
+        GraphRAG-Zlearning は、ここを強い LLM の採点から学んだ重みに差し替える。
+        """
+        return {"score": lambda f: relevance_score(f["coverage"], f["graph"], f["lexical"]),
+                "threshold": RELEVANCE_MIN, "label": "固定の重み"}
+
+    def base_scorer(self) -> dict:
+        """Zero の固定の重み（GraphRAG-Zlearning の学習で、教師に回す段落を選ぶときの基準）。"""
+        return GraphRAGZeroEngine.scorer(self)
+
     # ------------------------------------------------------------ ingest
     def ingest(self, corpus: list[dict], ctx: EngineContext) -> dict:
         started = time.time()
@@ -283,8 +297,13 @@ class GraphRAGZeroEngine(Engine):
             return {entities[i]["key"]: 1.0 / r for r, (i, _) in enumerate(hits, 1)}, set(), "bm25"
         return {}, set(), "none"
 
-    def _plan(self, index: dict, question: str, ctx: EngineContext) -> dict:
-        """検索から関連の確認まで（LLM は呼ばない）。"""
+    def _plan(self, index: dict, question: str, ctx: EngineContext, scorer: dict | None = None) -> dict:
+        """検索から関連の確認まで（LLM は呼ばない）。
+
+        戻り値の candidates は候補の段落ごとの手がかりと点数（GraphRAG-Zlearning の学習で使う）。
+        """
+        scorer = scorer or self.scorer()
+        threshold = scorer["threshold"]
         graph = _graph_of(index)
         by_key = graph["by_key"]
         chunks = index["chunks"]
@@ -328,18 +347,21 @@ class GraphRAGZeroEngine(Engine):
             lexical = bm[i] / bmax
             if cos:
                 lexical = (lexical + cos.get(i, 0.0) / cmax) / 2
-            score = relevance_score(min(1.0, coverage), gscore.get(i, 0.0) / gmax, lexical)
-            checked.append({"pos": i, "rank": rank, "score": score})
+            feats = {"coverage": round(min(1.0, coverage), 4), "graph": round(gscore.get(i, 0.0) / gmax, 4),
+                     "lexical": round(lexical, 4)}
+            score = round(scorer["score"](feats), 4)
+            checked.append({"pos": i, "rank": rank, "score": score, "feats": feats})
         checked.sort(key=lambda c: (-c["score"], c["rank"]))
-        kept = [c for c in checked if c["score"] >= RELEVANCE_MIN][:KEEP_MAX]
+        kept = [c for c in checked if c["score"] >= threshold][:KEEP_MAX]
         if len(kept) < KEEP_MIN:
             kept = [c for c in checked if c["score"] > 0][:KEEP_MIN]
         kept_pos = {c["pos"] for c in kept}
-        removed = [c for c in checked if c["pos"] not in kept_pos and c["score"] < RELEVANCE_MIN]
+        removed = [c for c in checked if c["pos"] not in kept_pos and c["score"] < threshold]
         expanded = [by_key[k]["name"] for k in sorted(ppr, key=lambda k: (-ppr[k], k))
                     if k not in seeds and k in by_key][:EXPANDED_SHOWN]
         return {"seeds": seeds, "direct": direct, "how": how, "ppr": ppr, "expanded": expanded,
-                "checked": len(checked), "kept": kept, "removed": len(removed),
+                "checked": len(checked), "candidates": checked, "kept": kept, "removed": len(removed),
+                "threshold": threshold, "scorer": scorer["label"],
                 # ほかの検索では上位（RRF で 6 位以内）だったが、点数が基準未満で外した段落
                 "removed_high": sum(1 for c in removed if c["rank"] <= 6),
                 "embed": bool(cos)}
@@ -361,8 +383,8 @@ class GraphRAGZeroEngine(Engine):
                           if k in by_key][:6],
                 "expanded": plan["expanded"], "checked": plan["checked"],
                 "kept": len(plan["kept"]), "removed": plan["removed"],
-                "removed_high": plan["removed_high"], "relevance_min": RELEVANCE_MIN,
-                "embed": plan["embed"]}
+                "removed_high": plan["removed_high"], "relevance_min": plan["threshold"],
+                "scorer": plan["scorer"], "embed": plan["embed"]}
 
     def _rank_communities(self, index: dict, question: str, plan: dict) -> list[dict]:
         """要約の質問で材料にするコミュニティ（質問から広げた語の重みの和、無ければ BM25 の順）。"""
@@ -389,7 +411,7 @@ class GraphRAGZeroEngine(Engine):
         detail = self._plan_detail(index, plan)
         ctx.log(f"質問の語: {'・'.join(detail['seeds']) or 'なし'}（{plan['how']}）"
                 f" → グラフで広げた語: {'・'.join(plan['expanded'][:5]) or 'なし'}")
-        ctx.log(f"段落 {plan['checked']} 件の関連を点数で確認（基準 {RELEVANCE_MIN}・LLM 0 回）"
+        ctx.log(f"段落 {plan['checked']} 件の関連を点数で確認（{plan['scorer']}・基準 {plan['threshold']}・LLM 0 回）"
                 f" → {len(passages)} 件を採用、{plan['removed']} 件を外した"
                 f"（うちほかの検索では上位 {plan['removed_high']} 件）")
 
