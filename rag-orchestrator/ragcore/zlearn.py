@@ -18,7 +18,6 @@ GraphRAG Zero は段落の関連を「質問の語の含有率・グラフで広
 from __future__ import annotations
 
 import json
-import math
 import random
 import threading
 import time
@@ -26,14 +25,15 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import store
+from . import store, zerocore
 from .llm import LLMError
 from .textutil import extract_json
 
-FORMAT = "graphrag-zlearning-weights"
-FORMAT_VERSION = 1
-FEATURES = ("coverage", "graph", "lexical")
-FEATURE_VERSION = "zero-v1"          # 手がかりの作り方の版（変えたら古い重みは読み込まない）
+# 重みの形式・手がかり・学習前の重み・予測・重みの確かめ方は zerocore（Doc Vault と同じ内容）にある
+FORMAT, FORMAT_VERSION, FEATURES, FEATURE_VERSION = (zerocore.FORMAT, zerocore.FORMAT_VERSION,
+                                                     zerocore.FEATURES, zerocore.FEATURE_VERSION)
+PRIOR = zerocore.PRIOR
+sigmoid, predict, validate_weights = zerocore.sigmoid, zerocore.predict, zerocore.validate_weights
 PROMPT_VERSION = "zlearn-grade-v1"   # 採点の指示文の版（変えたら採点し直す）
 
 BATCH = 6                 # 1 回の採点で見せる段落の数（LazyGraphRAG と同じ）
@@ -45,9 +45,6 @@ RELEVANT = 2.0            # 平均点がこれ以上なら「役立つ」
 SPLIT = 2                 # 採点がこれ以上違えば「割れた」
 PASSAGE_CHARS = 700       # 採点で見せる段落の長さ
 
-# 今の判定（Zero の固定の重み: 0.45・0.35・0.20 の和が 0.30 以上）と同じになるロジスティックの重み。
-# σ(10 × (点数 − 0.30)) ≥ 0.5 ⇔ 点数 ≥ 0.30。学習の出発点で、正則化はここへ引き寄せる
-PRIOR = {"weights": {"coverage": 4.5, "graph": 3.5, "lexical": 2.0}, "bias": -3.0, "threshold": 0.5}
 L2 = 0.05
 EPOCHS = 400
 LEARNING_RATE = 1.0
@@ -139,19 +136,6 @@ def clear_labels() -> None:
 
 
 # ---------------------------------------------------------------- モデル（ロジスティック回帰）
-
-def sigmoid(z: float) -> float:
-    if z >= 0:
-        return 1.0 / (1.0 + math.exp(-z))
-    e = math.exp(z)
-    return e / (1.0 + e)
-
-
-def predict(model: dict, feats: dict) -> float:
-    """手がかり → 役立つ確率（0〜1）。"""
-    w = model["weights"]
-    return sigmoid(model["bias"] + sum(w[f] * float(feats.get(f, 0.0)) for f in FEATURES))
-
 
 def fit(X: list[list[float]], y: list[float], sw: list[float], *, prior: dict = PRIOR,
         l2: float = L2, epochs: int = EPOCHS, lr: float = LEARNING_RATE) -> dict:
@@ -447,32 +431,6 @@ def weights_document(model: dict, result: dict | None, teacher: dict | None) -> 
             "trained": {"date": time.strftime("%Y-%m-%d %H:%M", time.localtime(res.get("trained_at") or time.time())),
                         "questions": res.get("questions", 0), "pairs": res.get("pairs", 0)},
             "metrics": {k: res.get(k) for k in ("baseline", "learned", "source", "checker", "human")}}
-
-
-def validate_weights(doc) -> dict:
-    """読み込んだ JSON を確かめて、正規化した形で返す。おかしければ ValueError（理由は日本語）。"""
-    if not isinstance(doc, dict) or doc.get("format") != FORMAT:
-        raise ValueError("GraphRAG-Zlearning の重みファイルではありません")
-    if doc.get("version") != FORMAT_VERSION:
-        raise ValueError(f"重みファイルの版（{doc.get('version')}）に対応していません")
-    if doc.get("feature_version") != FEATURE_VERSION:
-        raise ValueError(f"手がかりの版が違います（ファイル: {doc.get('feature_version')} / このアプリ: {FEATURE_VERSION}）")
-    w = doc.get("weights")
-    if not isinstance(w, dict) or set(w) != set(FEATURES):
-        raise ValueError(f"重みの項目が違います（必要: {', '.join(FEATURES)}）")
-    try:
-        weights = {f: float(w[f]) for f in FEATURES}
-        bias = float(doc.get("bias"))
-        threshold = float(doc.get("threshold"))
-    except (TypeError, ValueError) as e:
-        raise ValueError("重み・bias・threshold は数値で書いてください") from e
-    if not all(math.isfinite(v) and abs(v) <= 100 for v in [*weights.values(), bias]):
-        raise ValueError("重みの値が大きすぎます（±100 以内）")
-    if not 0.0 < threshold < 1.0:
-        raise ValueError("threshold は 0 と 1 の間で書いてください")
-    out = dict(doc)
-    out.update(weights=weights, bias=bias, threshold=threshold)
-    return out
 
 
 _active_cache: dict = {"mtime": None, "path": None, "doc": None}

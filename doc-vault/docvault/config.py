@@ -146,7 +146,7 @@ GRAPH_METHODS = ("graphrag", "lazy")
 # 相談の検索方式: auto=質問の種類で自動 / fast=速さ優先（全文＋埋め込み＋グラフ・LLM は回答だけ）/
 # custom=選んで使う / decision=DecisionRAG のみ / classic=従来型（DecisionRAG なし）
 STRATEGIES = ("auto", "fast", "custom", "decision", "classic")
-RAG_RETRIEVERS = ("bm25", "vector", "graph", "lazy", "decision", "summary", "community", "multi")
+RAG_RETRIEVERS = ("bm25", "vector", "graph", "lazy", "zero", "decision", "summary", "community", "multi")
 RAG_HELPERS = ("router", "crag", "rerank")
 RAG_METHODS = RAG_RETRIEVERS + RAG_HELPERS
 

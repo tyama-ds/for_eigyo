@@ -425,6 +425,30 @@ def api_graph(qs: dict) -> dict:
 
 # ---------------------------------------------------------------- HTTP
 
+
+# ---------------------------------------------------------------- GraphRAG Zero（試作）
+
+def api_zero() -> dict:
+    """GraphRAG Zero の索引の状態と、点数の重み（固定 / RAG Orchestrator で学習した重み）。"""
+    from docvault import zeroindex
+    return {"index": zeroindex.ZERO.status(), "weights": zeroindex.weights_info()}
+
+
+def api_zero_post(action: str, body: dict) -> dict:
+    from docvault import zeroindex
+    if action == "weights":            # RAG Orchestrator の「重みを書き出す」の JSON を読み込む
+        try:
+            zeroindex.set_weights(body.get("weights"))
+        except ValueError as e:
+            return {"error": str(e)}
+    elif action == "reset":            # 固定の重みに戻す
+        zeroindex.reset_weights()
+    elif action == "rebuild":          # 索引を作り直す（バックグラウンド）
+        zeroindex.ZERO.rebuild_async()
+    else:
+        return {"error": f"知らない操作です: {action}"}
+    return api_zero()
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"DocVault/{__version__}"
 
@@ -535,6 +559,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(api_status())
         elif route == "/api/config":
             self._json(public_config_with_catalog(config.load_config()))
+        elif route == "/api/zero":
+            self._json(api_zero())
         elif route == "/api/docs":
             self._json(api_docs(qs))
         elif len(parts) == 3 and parts[:2] == ["api", "docs"]:
@@ -907,6 +933,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(public_config_with_catalog(config.save_config(body)))
         elif route == "/api/config/test":
             self._json(api_config_test(body))
+        elif route.startswith("/api/zero/"):
+            r = api_zero_post(route.rsplit("/", 1)[-1], body)
+            self._json(r, 400 if r.get("error") else 200)
         elif route == "/api/search":
             self._json(api_search(body))
         elif route == "/api/samples":
