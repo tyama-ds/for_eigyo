@@ -334,7 +334,7 @@ function strategyNote(strategy) {
 const AUTO_WHEN = { decision: "事実・比較の質問", graph: "関係・比較・要約の質問か、固有の対象を含む質問",
   summary: "要約の質問", community: "要約の質問（文書 4 件以上）", multi: "比較の質問", lazy: "関係・要約の質問",
   bm25: "毎回", vector: "毎回（埋め込みモデルがあれば）", router: "毎回", crag: "事実・関係・比較の質問", rerank: "毎回" };
-const METHOD_ICON2 = { bm25: "🔤", vector: "🔎", graph: "🕸", lazy: "🦥", decision: "🌲", summary: "📑", community: "🧩",
+const METHOD_ICON2 = { bm25: "🔤", vector: "🔎", graph: "🕸", lazy: "🦥", zero: "🧮", decision: "🌲", summary: "📑", community: "🧩",
   multi: "🔀", router: "🧭", crag: "↻", rerank: "⇅" };
 
 function ragCatalog() { return (state.config && state.config.rag_methods) || null; }
@@ -692,7 +692,7 @@ function emptyChat() {
   return div;
 }
 
-const METHOD_ICON = { decision: "🌲", hybrid: "🔎", bm25: "🔤", graph: "🕸", lazy: "🦥", multi: "🔀", summary: "📑",
+const METHOD_ICON = { decision: "🌲", hybrid: "🔎", bm25: "🔤", graph: "🕸", lazy: "🦥", zero: "🧮", multi: "🔀", summary: "📑",
   community: "🧩", crag: "↻", rerank: "⇅" };
 
 function methodsHtml(meta) {
@@ -5912,6 +5912,7 @@ function browserSpeechNote() {
 }
 
 async function loadSettings() {
+  loadZero();
   const cfg = await api("/api/config");
   state.config = cfg;
   for (const name of ["local", "cloud"]) {
@@ -6282,6 +6283,55 @@ function syncLazyNote() {
 $$('#graph-mode-cards input[name="graph_mode"], #graph-method-cards input[name="graph_method"]')
   .forEach((el) => el.addEventListener("change", syncModeCards));
 $("#r-lazy_budget").addEventListener("input", syncLazyNote);
+
+// ---- GraphRAG Zero（試作）: 索引の状態と、点数の重み（固定 / RAG Orchestrator で学習した重み）
+const ZERO_FEATS = { coverage: "質問の語の含有率", graph: "グラフで広げた語", lexical: "字句の近さ" };
+let zeroTimer = null;
+function renderZero(z) {
+  if (!z || z.error && !z.index) { $("#zero-msg").textContent = `❌ ${(z && z.error) || "読み込めませんでした"}`; return; }
+  const ix = z.index, st = ix.stats || {};
+  const when = ix.built_at ? new Date(ix.built_at * 1000).toLocaleString() : "";
+  $("#zero-status").textContent = (ix.built
+    ? `索引: 文書 ${st.documents ?? "?"}・段落 ${st.chunks}・語 ${st.entities}・関係 ${st.relations}（${when} に作成・${st.seconds ?? "?"} 秒）`
+    : "索引: まだありません（最初に使う質問のときに作ります）")
+    + (ix.building ? " ・作り直し中…" : "") + (ix.error ? ` ・⚠ ${ix.error}` : "");
+  const w = z.weights;
+  const rows = Object.keys(ZERO_FEATS).map((f) => `${ZERO_FEATS[f]} ${w.weights[f]}`).join("・");
+  let html = `<div class="zero-weights"><b>点数の重み:</b> ${esc(w.label)}<br>${esc(rows)}`
+    + (w.active ? `・切片 ${w.bias}` : "") + `・基準 ${w.threshold}`;
+  const m = w.metrics || {};
+  if (w.active && m.baseline && m.learned) {
+    html += `<br><span class="hint">学習時の評価（教師の採点に照らして）: F2 ${m.baseline.f2} → ${m.learned.f2}・`
+      + `役立つ段落を外した割合 ${m.baseline.wrongly_removed} → ${m.learned.wrongly_removed}`
+      + `（${(w.trained || {}).questions ?? "?"} 問・${(w.trained || {}).pairs ?? "?"} 組）</span>`;
+  }
+  $("#zero-weights").innerHTML = html + "</div>";
+  $("#zero-reset").disabled = !w.active;
+  clearTimeout(zeroTimer);
+  if (ix.building) zeroTimer = setTimeout(loadZero, 1500);
+}
+async function loadZero() { renderZero(await api("/api/zero")); }
+$("#zero-file").addEventListener("change", async (ev) => {
+  const file = ev.target.files[0];
+  ev.target.value = "";
+  if (!file) return;
+  let weights;
+  try { weights = JSON.parse(await file.text()); } catch (e) { $("#zero-msg").textContent = "❌ JSON として読めません"; return; }
+  const r = await api("/api/zero/weights", { weights });
+  $("#zero-msg").textContent = r.error ? `❌ ${r.error}` : `✅ 読み込みました（${file.name}）。GraphRAG Zero の判定に使います`;
+  if (!r.error) renderZero(r);
+});
+$("#zero-reset").addEventListener("click", async () => {
+  if (!confirm("学習した重みを外し、GraphRAG Zero の固定の重みに戻しますか？")) return;
+  const r = await api("/api/zero/reset", {});
+  $("#zero-msg").textContent = r.error ? `❌ ${r.error}` : "固定の重みに戻しました";
+  if (!r.error) renderZero(r);
+});
+$("#zero-rebuild").addEventListener("click", async () => {
+  const r = await api("/api/zero/rebuild", {});
+  $("#zero-msg").textContent = r.error ? `❌ ${r.error}` : "索引を作り直しています（LLM 0 回）";
+  if (!r.error) renderZero(r);
+});
 
 async function saveSettings(quiet) {
   const profiles = {};

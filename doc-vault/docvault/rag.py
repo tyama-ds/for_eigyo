@@ -19,7 +19,7 @@ import re
 import time
 from typing import Iterator
 
-from . import db, decision, decision_api, folders, graph, lazygraph, ragopts, terms
+from . import db, decision, decision_api, folders, graph, lazygraph, ragopts, terms, zeroindex
 from .config import embed_space, load_config
 from .llm import LLM, LLMError, strip_think
 from .retrieval import INDEX, load_chunks
@@ -347,7 +347,7 @@ def retrieve(ctx: Ctx, plan: dict, allowed: set[str], doc_sens: dict[str, str]) 
                                   "hits": len(dec_rank)})
     dec_note = "経路スコア（たどった各段の判定確率の幾何平均）" + ("・選択式で並べ替え済み" if dec_rank and
                                                                  ev["decision"] and ev["decision"]["choice"] else "")
-    only_decision = not (opts["methods"] & {"bm25", "vector", "graph", "lazy", "summary", "community", "multi"})
+    only_decision = not (opts["methods"] & {"bm25", "vector", "graph", "lazy", "zero", "summary", "community", "multi"})
     if only_decision:
         if dec_rank:
             # 論文どおり第1段の検索器を使わない
@@ -429,6 +429,9 @@ def retrieve(ctx: Ctx, plan: dict, allowed: set[str], doc_sens: dict[str, str]) 
     lazy_irrelevant: set[str] = set()
     if use("lazy", plan["type"] in LAZY_TYPES):
         lazy_irrelevant = _lazy(ctx, plan, q, query_text, allowed, doc_sens, qv, k, fusion, ev)
+    zero_irrelevant: set[str] = set()
+    if use("zero", False):
+        zero_irrelevant = _zero(ctx, plan, q, allowed, qv, fusion, ev)
 
     if plan["type"] == "compare" and "multi" in opts["methods"] and (use_bm25 or use_vec):
         targets = (plan["entities"] or plan["keywords"])[:4]
@@ -467,13 +470,15 @@ def retrieve(ctx: Ctx, plan: dict, allowed: set[str], doc_sens: dict[str, str]) 
                    note="要約の質問のため、文書の最初から最後まで均等に取った箇所")
 
     fused = fusion.fuse()
-    if lazy_irrelevant:
-        # LazyGraphRAG で役立たないと判定した段落は、ほかの検索で上位でも資料に入れない
-        kept = [c for c in fused if c not in lazy_irrelevant]
-        dropped = sum(1 for c in fused[:k * 2] if c in lazy_irrelevant)
+    for name, irrelevant in (("LazyGraphRAG", lazy_irrelevant), ("GraphRAG Zero", zero_irrelevant)):
+        if not irrelevant:
+            continue
+        # 役立たないと判定した段落は、ほかの検索で上位でも資料に入れない
+        kept = [c for c in fused if c not in irrelevant]
+        dropped = sum(1 for c in fused[:k * 2] if c in irrelevant)
         if kept and dropped:
             fused = kept
-            ctx.step("LazyGraphRAG", f"役立たないと判定した {dropped} 段落を資料から外した")
+            ctx.step(name, f"役立たないと判定した {dropped} 段落を資料から外した")
     ev["why"] = fusion.why
     ev["passages"] = _diversify(fused, k=k * 2, per_doc=None if len(allowed) <= 2 else 4)
     return ev
@@ -547,6 +552,51 @@ def _lazy(ctx: Ctx, plan: dict, q: str, query_text: str, allowed: set[str], doc_
                                     + (f"・質問を「{'・'.join(expand[:4])}」で拡張" if expand else ""),
                           "hits": len(ranked)})
     return res["irrelevant"]
+
+
+def _zero(ctx: Ctx, plan: dict, q: str, allowed: set[str], qv: dict[str, list[float]],
+          fusion: Fusion, ev: dict) -> set[str]:
+    """GraphRAG Zero（試作）: 段落の関連を LLM ではなく点数で確かめ、基準を満たす段落を資料にする（LLM 0 回）。
+
+    点数の重みは、読み込んだ学習した重み（RAG Orchestrator の GraphRAG-Zlearning）か、Zero の固定の重み。
+    基準未満で外した段落の集合を返す（資料から外す）。
+    """
+    space, vec = next(iter(qv.items()), (None, None))
+    try:
+        res = zeroindex.search(q, allowed, qvec=vec, space=space)
+    except Exception as e:  # noqa: BLE001  索引の不具合で相談を止めない
+        ctx.warnings.append(f"GraphRAG Zero: {type(e).__name__}: {e}")
+        return set()
+    if res["stale"]:
+        ctx.warnings.append("GraphRAG Zero: 索引を作り直しています（新しく取り込んだ文書はまだ入っていません）")
+    d = res["detail"]
+    if d is None:
+        ctx.warnings.append(f"GraphRAG Zero: {res['error']}")
+        return set()
+    ctx.step("GraphRAG Zero", f"質問の語: {'・'.join(d['seeds']) or 'なし'} → グラフで広げた語: "
+             f"{'・'.join(d['expanded'][:5]) or 'なし'}・段落 {d['checked']} 件の関連を点数で確認"
+             f"（{d['scorer']}・基準 {d['relevance_min']}・LLM 0 回）"
+             f"→ {d['kept']} 件を採用、{d['removed']} 件を外した")
+    ev["zero"] = {k: d[k] for k in ("seeds", "expanded", "checked", "kept", "removed", "removed_high",
+                                    "relevance_min", "scorer", "embed")}
+    ranked = res["ranked"]
+    if ranked:
+        sub = {cid: [{"name": "GraphRAG Zero の点数", "rank": i, "score": sc,
+                      "note": "手がかり: " + "・".join(f"{ZERO_FEATS[f]} {v}" for f, v in
+                                                     d["candidates"][cid]["feats"].items()), "sub": True}]
+               for i, (cid, sc) in enumerate(ranked, 1)}
+        fusion.add(f"GraphRAG Zero（点数で関連を確認・{d['scorer']}）", ranked,
+                   2.0 if plan["type"] == "relation" else 1.5,
+                   note=f"関連の点数（基準 {d['relevance_min']} 以上を採用）", sub=sub)
+        ev["via"].append("GraphRAG Zero")
+    ev["methods"].append({"id": "zero", "label": "GraphRAG Zero",
+                          "detail": f"語の共起グラフ（NPMI）で質問の語を広げ、段落 {d['checked']} 件の関連を点数で確認"
+                                    f"（{d['scorer']}・LLM 0 回）→ 採用 {d['kept']} 件・外した {d['removed']} 件",
+                          "hits": len(ranked)})
+    return set(res["removed"])
+
+
+ZERO_FEATS = {"coverage": "質問の語の含有率", "graph": "広げた語の重み", "lexical": "字句の近さ"}
 
 
 def graph_modes_text(allowed: set[str]) -> str:
@@ -948,7 +998,7 @@ def ask(chat_id: str, question: str) -> Iterator[dict]:
         answer_model = pp.get("model") or ""
     meta = {"route": route_info, "sources": sources, "via": ev["via"], "profile": prof,
             "methods": ev.get("methods") or [], "answer_model": answer_model,
-            "decision": ev.get("decision"), "lazy": ev.get("lazy"),
+            "decision": ev.get("decision"), "lazy": ev.get("lazy"), "zero": ev.get("zero"),
             "sensitivity": sens, "steps": ctx.steps, "warnings": ctx.warnings,
             "elapsed": round(time.time() - ctx.t0, 2),
             "llm": {"calls": ctx.llm.stats["calls"], "embed_texts": ctx.llm.stats["embed_texts"]}}

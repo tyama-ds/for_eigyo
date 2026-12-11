@@ -482,6 +482,7 @@ body.dragging-docs .folder { background: rgba(167,139,250,.06); }
 .mode-desc { color: var(--muted); font-size: 11px; }
 .mode-cards.dim { opacity: .55; }
 .method.m-lazy { border-color: #6ee7b7; color: #6ee7b7; border-style: dashed; }
+.method.m-zero { border-color: #fde047; color: #fde047; border-style: dashed; }
 .wrap-any { overflow-wrap: anywhere; min-width: 0; }
 select.inline-select { max-width: 100%; }
 
@@ -1284,3 +1285,7 @@ p .rs-f-wrong { margin-left: 6px; }
 .lg-sh { color: var(--accent); font-size: 11px; margin-right: 6px; }
 .lg-more { margin: 10px 0; }
 @media (max-width: 760px) { .lg-filters { grid-template-columns: minmax(0, 1fr); } }
+
+/* GraphRAG Zero（試作） */
+.zero-box { margin: 12px 0; padding: 10px 12px; border: 1px dashed var(--border, #ccc); border-radius: 8px; }
+.zero-box .zero-weights { margin: 6px 0; font-size: 13px; line-height: 1.6; }
