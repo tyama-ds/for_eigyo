@@ -1164,8 +1164,11 @@ $("#mic").addEventListener("click", () => {
    調査中はほかの画面へ移ってよく、終わると 4 通り（ブラウザの通知・タブの題名の (1)・一覧の新着の印・右下の知らせ）で
    知らせる。報告書は節ごとに直す・書き直す（LLM 1 回）・写すができ、Word で書き出す。 */
 const RS_ACTIVE = ["planning", "queued", "running"];
-const RS_STEP = { planning: 1, plan: 1, queued: 2, running: 2, done: 3, stopped: 3, failed: 3 };
-const RS_ASPECT_ICON = { waiting: "⏳", running: "🔎", done: "✅", skipped: "⏭", stopped: "⏹", skip: "⏭" };
+const RS_STEP = { planning: 1, plan: 1, queued: 2, running: 2, paused: 2, done: 3, stopped: 3, failed: 3 };
+const RS_ASPECT_ICON = { waiting: "⏳", running: "🔎", done: "✅", skipped: "⏭", stopped: "⏹", skip: "⏭", paused: "⏸️" };
+const RS_PAUSE_SET = {        // 止まった理由から開く設定の欄（v0.24.0）
+  "llm.max_tokens": ["max_tokens", "Max Tokens を開く"], "llm.timeout": ["timeout", "Timeout を開く"],
+  "research.batch": ["", "1 回に送る段落の数を開く"], llm: ["model", "LLM の設定を開く"] };
 const RS_FORM_ICON = { overview: "📝", compare: "📊", timeline: "🕒" };
 const RS_FORM_THUMB = {
   overview: '<svg viewBox="0 0 64 40" aria-hidden="true"><rect x="4" y="4" width="30" height="5" rx="2" class="th-a"/><rect x="4" y="13" width="56" height="2.5" rx="1"/><rect x="4" y="18" width="48" height="2.5" rx="1"/><rect x="4" y="25" width="22" height="4" rx="1.5" class="th-a"/><rect x="4" y="32" width="54" height="2.5" rx="1"/></svg>',
@@ -1227,7 +1230,7 @@ function researchVisible() { return !$("#tab-research").classList.contains("hidd
 function rsMatches(x) {
   const q = rs.query.trim().toLowerCase();
   if (q && !`${x.title} ${x.theme}`.toLowerCase().includes(q)) return false;
-  if (rs.filter === "active") return RS_ACTIVE.includes(x.status) || x.status === "plan";
+  if (rs.filter === "active") return RS_ACTIVE.includes(x.status) || ["plan", "paused"].includes(x.status);
   if (rs.filter === "done") return ["done", "stopped"].includes(x.status);
   if (rs.filter === "internal") return x.sensitivity !== "public";
   return true;
@@ -1246,7 +1249,7 @@ function renderResearchList() {
       <span class="rs-ficon" title="${esc((rs.forms[x.form] || {}).label || "")}" aria-hidden="true">${RS_FORM_ICON[x.form] || "📝"}</span>
       <div class="t-wrap"><span class="t" data-full="${esc(x.title || x.theme)}">${esc(x.title || x.theme)}</span>
         <span class="chat-scope"><span class="rs-fbadge f-${esc(x.form)}" title="報告書の形: ${esc((rs.forms[x.form] || {}).label || "")}">${esc(RS_FORM_BADGE[x.form] || "概要")}</span>
-          <span class="rs-st st-${esc(x.status)} ${job ? "st-job" : ""}" ${job ? `title="${esc(x.job)}"` : ""}>${esc(label)}${prog}</span>
+          <span class="rs-st st-${esc(x.status)} ${job ? "st-job" : ""}" ${job ? `title="${esc(x.job)}"` : x.status === "paused" ? `title="${esc((x.job ? `${x.job}: ` : "") + (x.pause || ""))}（開くと直し方と［続きから］があります）"` : ""}>${esc(label)}${prog}</span>
           ${x.origin === "chat" ? '<span title="相談から始めた調査">💬</span>' : ""}${x.version >= 2 ? `<span class="rs-vtag" title="報告書の版">第 ${x.version} 版</span>` : ""}
           ${x.news && !active ? `<span class="rs-news" title="前の版の後に、範囲に増えた文書（開いて「更新する」で次の版を作れます）">新しい文書 ${x.news}</span>` : ""}${rsSchedChip(x)}
           ${autoNew ? '<span class="rs-new-dot rs-upd-dot" title="自動の更新で新しい版ができました（まだ開いていません）">更新あり</span>' : ""}<span>${esc(fmtDate(x.updated_at).slice(5))}</span></span>
@@ -1448,13 +1451,15 @@ function rsAnnounceAuto(id, a) {
 
 function rsAnnounce(f) {
   const viewing = rs.current === f.id && researchVisible() && document.visibilityState === "visible";
-  const failed = f.status === "failed";
-  if (!viewing && !failed) { rs.unseen.add(f.id); rsSave(); }
-  const msg = failed ? `調査「${clip(f.title, 24)}」は失敗しました` : `報告書ができました: ${clip(f.title, 28)}`;
-  if (!viewing) toast(msg, { label: "開く", ms: 12000, onClick: () => rsOpenFromAnywhere(f.id) });
+  const failed = f.status === "failed", paused = f.status === "paused";
+  if (!viewing && !failed && !paused) { rs.unseen.add(f.id); rsSave(); }
+  const msg = paused ? `調査「${clip(f.title, 24)}」は止まりました（LLM の失敗が続いたため）`
+    : failed ? `調査「${clip(f.title, 24)}」は失敗しました` : `報告書ができました: ${clip(f.title, 28)}`;
+  if (!viewing) toast(msg, { label: paused ? "直し方を見る" : "開く", ms: paused ? 20000 : 12000, onClick: () => rsOpenFromAnywhere(f.id) });
   if (rsNotifyReady() && Notification.permission === "granted" && document.visibilityState !== "visible") {
     try {
-      const n = new Notification(failed ? "Doc Vault: 調査が失敗しました" : "Doc Vault: 報告書ができました", { body: f.title, tag: `dv-rs-${f.id}` });
+      const n = new Notification(paused ? "Doc Vault: 調査が止まりました" : failed ? "Doc Vault: 調査が失敗しました" : "Doc Vault: 報告書ができました",
+        { body: paused ? `${f.title}（開くと理由と直し方が出ます）` : f.title, tag: `dv-rs-${f.id}` });
       n.onclick = () => { window.focus(); rsOpenFromAnywhere(f.id); n.close(); };
     } catch (e) { /* 通知を出せない環境 */ }
   }
@@ -2320,6 +2325,7 @@ async function openResearch(id, quiet) {
       const job = prev.job;
       rs.ver = null;
       if (rs.jobQuiet === id) toast(`${job.label}を取りやめました（報告書はそのままです）`);
+      else if (st === "paused") toast(`${job.label}は止まりました（報告書はそのままです。理由と直し方を上に出しています）`);
       else if (job.kind === "update") {          // 報告書の更新: 書き直した節に印。中止なら前の版のまま
         const v = d.research.version || 0;
         if (v <= (prev.version || 0)) toast(`${job.label}を中止しました（報告書は第 ${prev.version} 版のままです）`);
@@ -2361,6 +2367,10 @@ function renderResearchView() {
     renderPlanEditor();
   } else if ((r.status === "queued" || r.status === "running") && !rsJob(r)) {
     renderResearchProgress();
+  } else if (r.status === "paused" && (r.pause || {}).stage === "plan") {
+    renderPausedPlan();
+  } else if (r.status === "paused" && !(r.job && r.job.label && r.report)) {
+    renderResearchProgress();
   } else {
     renderResearchReport();
   }
@@ -2382,7 +2392,7 @@ function rsElapsed(r) {
 
 function renderResearchHead() {
   const r = rs.detail.research;
-  const step = RS_STEP[r.status] ?? 0;
+  const step = r.status !== "paused" ? RS_STEP[r.status] ?? 0 : (r.pause || {}).stage === "plan" ? 1 : r.job && r.job.label && r.report ? 3 : 2;
   $("#rs-steps").innerHTML = ["① 依頼", "② 計画の確認", "③ 調査", "④ 報告書"]
     .map((t, i) => `<span class="${i === step ? "on" : i < step ? "past" : ""}">${t}</span>`).join("");
   const info = r.scope_info || {};
@@ -2988,21 +2998,23 @@ function renderResearchProgress() {
     : writing ? `報告書を書いています（${form === "overview" ? `${drafts.length}/${aspects.length}` : drafts.length} 節）` : `${done}/${aspects.length} ${unit}`;
   const ask = rsNotifyReady() && Notification.permission === "default"
     ? ' <button class="link-btn" type="button" id="rs-allow-notify">ブラウザの通知も受け取る</button>' : "";
-  $("#rs-body").innerHTML = `
+  const paused = r.status === "paused";
+  $("#rs-body").innerHTML = `${paused ? rsPauseCard(r) : `
     <div class="rs-progress">
       <div class="rs-big">${esc(head)}${r.status === "running" ? `<span class="rs-remain">・${esc(rsRemaining(r))}</span>` : ""}</div>
       <div class="rs-bar" title="${Math.round((r.progress || 0) * 100)}%"><span style="width:${Math.round((r.progress || 0) * 100)}%"></span></div>
       <div class="rs-keep">ほかの画面へ移っても調査は続きます。終わったらお知らせします。${ask}</div>
       <div class="row wrap gap-s"><button class="btn danger" id="rs-stop" type="button">中止（集めた事実で報告書を作る）</button>
         <span class="muted">事実 ${kept.length} 件${dropped ? `（引用を本文で確かめられず捨てた ${dropped} 件）` : ""}・LLM ${r.calls}/${r.budget} 回</span></div>
-    </div>
+    </div>`}
     <div class="rs-asps">${aspects.map((a, i) => {
       const fs = kept.filter((f) => (f.group || f.aspect) === a.id);
       const st = a.skip && a.status !== "skipped" ? "skip" : a.status || "waiting";
       const nWeb = fs.filter((f) => f.origin === "web").length;
-      const label = { running: "調べています", skip: "飛ばす予定", skipped: "飛ばした", done: `事実 ${fs.length} 件${nWeb ? `（外部 ${nWeb}）` : ""}`, stopped: "中止", waiting: "待ち" }[st] || st;
+      const label = { running: "調べています", skip: "飛ばす予定", skipped: "飛ばした", done: `事実 ${fs.length} 件${nWeb ? `（外部 ${nWeb}）` : ""}`, stopped: "中止", waiting: "待ち",
+        paused: `止まった・事実 ${fs.length} 件${a.unread ? `・読めなかった段落 ${a.unread}` : ""}` }[st] || st;
       const webLine = a.web && (r.web || {}).enabled ? `<div class="rs-asp-web muted">🌐 社内＋Web${a.web_pages != null ? `・ページ ${a.web_pages} 件` : ""}${a.web_facts != null ? `・外部の事実 ${a.web_facts} 件` : ""}${a.web_note ? `・${esc(a.web_note)}` : ""}</div>` : "";
-      const canSkip = !a.skip && ["waiting", "running"].includes(a.status || "waiting");
+      const canSkip = !paused && !a.skip && ["waiting", "running"].includes(a.status || "waiting");
       return `<details class="rs-asp as-${esc(st)}" data-aid="${esc(a.id)}" ${rs.openAspects.has(a.id) ? "open" : ""}>
         <summary><span class="rs-asp-ic" aria-hidden="true">${RS_ASPECT_ICON[st] || "⏳"}</span><span class="rs-asp-no">${i + 1}</span>
           <span class="rs-asp-t">${esc(a.title)}${a.web && (r.web || {}).enabled ? ' <span class="rs-asp-wb" title="社内＋Web">🌐</span>' : ""}</span><span class="muted rs-asp-st">${esc(label)}${a.cut ? "・上限のため段落を減らした" : ""}${st === "running" && fs.length ? `・事実 ${fs.length} 件` : ""}</span>
@@ -3016,6 +3028,75 @@ function renderResearchProgress() {
     <details class="rs-more"><summary>経過</summary><div class="rd-log"><table class="log-table">${log.slice(-30).reverse().map((x) => `<tr><td class="nowrap">${esc(fmtDate(x.at).slice(11))}</td>
       <td class="nowrap">${esc(x.stage)}</td><td class="reason">${esc(x.text)}</td></tr>`).join("")}</table></div></details>`;
   bindMessageEvents($("#rs-body"));
+}
+
+// ---- 止まった調査（v0.24.0）: LLM の失敗が続いたら止めて、理由・直し方・［続きから］［ここまでで書く］［やめる］を出す
+function rsPauseCard(r) {
+  const p = r.pause || {};
+  const plan = p.stage === "plan";
+  const job = r.job && r.job.label ? r.job : null;
+  const facts = p.facts ?? 0;
+  const unit = rsForm(r) === "timeline" ? "種類" : rsUnit(r);
+  const where = plan ? "計画を作る前" : job ? `${job.label}の途中・報告書は第 ${r.version || 1} 版のまま` : `事実 ${facts} 件を集めたところ`;
+  const canFinish = plan || job || facts > 0;
+  const set = RS_PAUSE_SET[p.setting] || RS_PAUSE_SET.llm;
+  const n = p.count || 0;
+  const head = plan ? "計画を作る LLM の呼び出しが失敗しました" : `LLM の失敗が ${n} 回続いたので、止めました`;
+  const hint = plan ? `［続きから］は計画を作り直します（LLM 1 回）。［決まった${esc(unit)}で計画する］は LLM を使わずに${esc(unit)}を決め、計画の確認から始めます。`
+    : `［続きから］は読めなかった段落から読みます（読めた段落と集めた事実はそのまま）。止まる原因になった失敗 ${n} 回の分は、LLM の回数の上限に足します。`
+      + (job ? "［ここまでで書く］は、集めた事実でその節を書き直します。" : "［ここまでで書く］は残りを読まずに、集めた事実で報告書を書きます。");
+  return `<div class="rs-pause" id="rs-pause" role="alert">
+    <div class="rs-pause-h"><b>⏸️ 止まりました（${esc(where)}）</b><span class="muted">${esc(head)}</span></div>
+    <div class="rs-pause-why"><span class="rs-pause-k">理由</span><span>${esc(p.reason || "LLM が答えられませんでした")}</span></div>
+    <div class="rs-pause-fix"><span class="rs-pause-k">直し方</span><span>${esc(p.fix || "LLM の設定を確かめてください")}
+      <button class="link-btn" type="button" data-pause-set="${esc(p.setting || "llm")}">⚙ ${esc(set[1])}</button></span></div>
+    <div class="row wrap gap-s">
+      <button class="btn primary" type="button" data-pause="continue" title="直してから押します">続きから</button>
+      <button class="btn" type="button" data-pause="finish" ${canFinish ? "" : 'disabled title="まだ事実がありません。直してから［続きから］で読むか、［やめる］で終えてください"'}>${plan ? `決まった${esc(unit)}で計画する` : "ここまでで書く"}</button>
+      ${job ? "" : '<button class="btn danger" type="button" data-pause="stop" title="報告書を作らずに終えます（集めた事実は残ります）">やめる</button>'}
+      <span class="muted">LLM ${r.calls}/${r.budget} 回</span>
+    </div>
+    <div class="hint">${hint}</div>
+  </div>`;
+}
+
+function renderPausedPlan() {
+  const { research: r, log } = rs.detail;
+  $("#rs-body").innerHTML = `${rsPauseCard(r)}
+    <details class="rs-more"><summary>経過</summary><div class="rd-log"><table class="log-table">${log.slice(-30).reverse().map((x) => `<tr><td class="nowrap">${esc(fmtDate(x.at).slice(11))}</td>
+      <td class="nowrap">${esc(x.stage)}</td><td class="reason">${esc(x.text)}</td></tr>`).join("")}</table></div></details>`;
+}
+
+function rsOpenPauseSetting(setting, profile) {     // 直し方の欄へ: 設定を開き、詳細設定を開いて、その欄に印を付ける
+  const name = profile === "cloud" ? "cloud" : "local";
+  const f = (RS_PAUSE_SET[setting] || RS_PAUSE_SET.llm)[0];
+  const id = setting === "research.batch" ? "rc-batch" : `pf-${name}-${f}`;
+  showTab("settings");
+  let tries = 0;
+  const go = () => {                    // 設定は読み込んでから欄を作るので、できるまで待つ
+    const el = $(`#${id}`);
+    if (!el) { if (++tries < 40) setTimeout(go, 100); return; }
+    const adv = el.closest("details");
+    if (adv) adv.open = true;
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    el.classList.remove("rs-field-flash"); void el.offsetWidth; el.classList.add("rs-field-flash");
+    setTimeout(() => el.classList.remove("rs-field-flash"), 2600);
+    try { el.focus({ preventScroll: true }); } catch (e) { /* 古いブラウザ */ }
+  };
+  setTimeout(go, 80);
+}
+
+async function rsPauseAction(r, act, btn) {
+  if (act === "stop" && !confirm("止まった調査を、報告書を作らずに終えますか？（集めた事実は残ります）")) return;
+  if (btn) btn.disabled = true;
+  const out = await api(`/api/research/${r.id}/${act}`, {});
+  if (out.error) { toast(out.error); if (btn) btn.disabled = false; return; }
+  if (act !== "stop") { rs.watch.add(r.id); rsSave(); }
+  toast(act === "continue" ? ((r.pause || {}).stage === "plan" ? "計画を作り直します" : "続きから調べます（読めた段落は読み直しません）")
+    : act === "finish" ? ((r.pause || {}).stage === "plan" ? "決まった観点で計画しました。計画を確かめてから始めてください" : "集めた事実で書きます")
+    : "報告書を作らずに終えました");
+  await openResearch(r.id, true);
+  loadResearch(true);
 }
 
 // ---- 報告書: 目次（読んでいる節を示す）・報告書／事実／出典の切り替え・節ごとに直す／書き直す／写す・Word で書き出す
@@ -3481,11 +3562,12 @@ function renderResearchReport() {
       <span class="rs-dd"><button class="btn" type="button" id="rs-fmt" aria-haspopup="menu" aria-expanded="false">ほかの形式 ▾</button>
         <span class="rs-dd-menu hidden" id="rs-fmt-menu" role="menu">${rsShareLinks(r, "")}<a role="menuitem" href="/api/research/${id}/export?format=md" download>Markdown（.md）<small>見出しと出典つきの文字だけ</small></a></span></span>
       <button class="btn" type="button" id="rs-to-chat" title="報告書で引用した資料を範囲にして、相談で続けて質問します">💬 この報告書について相談</button>
-      <button class="btn" type="button" id="rs-add-open" aria-expanded="false" aria-controls="rs-addpanel" ${busy ? 'disabled title="調べ直しが終わってから足せます"' : 'title="終わった調査に足して、その分だけ調べます（ほかの節と事実はそのまま）"'}>${addLabel}</button>
+      <button class="btn" type="button" id="rs-add-open" aria-expanded="false" aria-controls="rs-addpanel" ${busy ? 'disabled title="調べ直しが終わってから足せます"' : r.status === "paused" ? 'disabled title="止まった調べ直しを、［続きから］か［ここまでで書く］で終えてから足せます"' : 'title="終わった調査に足して、その分だけ調べます（ほかの節と事実はそのまま）"'}>${addLabel}</button>
       <span class="spacer"></span>
       <span class="seg-btns" role="tablist" aria-label="表示">${views
         .map(([k, l]) => `<button type="button" role="tab" aria-selected="${rs.view === k}" class="seg ${rs.view === k ? "on" : ""}" data-view="${k}">${esc(l)}</button>`).join("")}</span>
     </div>
+    ${r.status === "paused" ? rsPauseCard(r) : ""}
     <div class="rs-update hidden" id="rs-update" role="region" aria-label="報告書の更新"></div>
     <div class="rs-job hidden" id="rs-job" role="status"></div>
     <div class="rs-addpanel hidden" id="rs-addpanel"></div>
@@ -4210,6 +4292,10 @@ $("#rs-body").addEventListener("click", async (ev) => {
     return;
   }
   if (ev.target.closest("#rs-allow-notify")) { rsAskNotify(); return; }
+  const pset = ev.target.closest("[data-pause-set]");
+  if (pset) { rsOpenPauseSetting(pset.dataset.pauseSet, r.profile); return; }
+  const pact = ev.target.closest("[data-pause]");
+  if (pact && r.status === "paused") { rsPauseAction(r, pact.dataset.pause, pact); return; }
   // 計画のカード
   const pe = rs.planEdit;
   if (pe && r.status === "plan") {

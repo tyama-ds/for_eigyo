@@ -236,6 +236,7 @@ CREATE TABLE IF NOT EXISTS research (
   origin TEXT NOT NULL DEFAULT '{}',
   external TEXT NOT NULL DEFAULT '{}',
   job TEXT NOT NULL DEFAULT '{}',
+  pause TEXT NOT NULL DEFAULT '{}',
   version INTEGER NOT NULL DEFAULT 0,
   sources TEXT NOT NULL DEFAULT '[]',
   stats TEXT NOT NULL DEFAULT '{}',
@@ -402,6 +403,18 @@ CREATE TABLE IF NOT EXISTS research_calls (
   note TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_rc_research ON research_calls(research_id, at);
+-- 調査で LLM が読めた段落（v0.24.0）: 止まったあとの［続きから］で、読めた段落は読み直さない。
+-- round は読んだ回（0 = 最初の検索・1〜 = 追加の検索）。段落の本文は持たず、中身のハッシュだけ残す
+CREATE TABLE IF NOT EXISTS research_reads (
+  research_id TEXT NOT NULL,
+  aspect TEXT NOT NULL,
+  chunk_id TEXT NOT NULL,
+  chunk_hash TEXT NOT NULL DEFAULT '',
+  round INTEGER NOT NULL DEFAULT 0,
+  model TEXT NOT NULL DEFAULT '',
+  at REAL NOT NULL,
+  PRIMARY KEY (research_id, aspect, chunk_id)
+);
 -- 実際の LLM の点検（v0.19.0・research_check.py）: フォルダとひな形で浅い調査を流し、数字とおすすめを残す
 CREATE TABLE IF NOT EXISTS research_selftests (
   id TEXT PRIMARY KEY,
@@ -486,6 +499,8 @@ def _migrate(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE research ADD COLUMN job TEXT NOT NULL DEFAULT '{}'")
     if "version" not in rcols:           # v0.16.0: 報告書の版（0 = まだ版が無い。報告書を開いたときに第 1 版にする）
         c.execute("ALTER TABLE research ADD COLUMN version INTEGER NOT NULL DEFAULT 0")
+    if "pause" not in rcols:             # v0.24.0: 止まった理由と直し方（LLM の失敗が続いたとき）
+        c.execute("ALTER TABLE research ADD COLUMN pause TEXT NOT NULL DEFAULT '{}'")
     fcols = {r[1] for r in c.execute("PRAGMA table_info(research_facts)")}
     if "origin" not in fcols:            # vault / web
         c.execute("ALTER TABLE research_facts ADD COLUMN origin TEXT NOT NULL DEFAULT 'vault'")

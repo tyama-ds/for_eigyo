@@ -743,6 +743,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _research_post(self, parts: list[str], body: dict) -> None:
         """調査の操作: 依頼（計画を作る）・計画を直す（観点を飛ばす）・始める・止める・削除・名前を変える・
+        止まった調査を続きから（/continue）・ここまでで書く（/finish）・やめる（/stop）・
         報告書について相談する・節を直す（PUT /sections/{key}）・戻す（/revert）・書き直す（/rewrite）・
         観点を足して追調査（/aspects）・観点 1 つを調べ直す（/aspects/{id}/rerun）・報告書の更新（/update）・
         範囲から無くなった文書の事実（/gone）・足せる事実（/sections/{key}/candidates）。"""
@@ -801,6 +802,10 @@ class Handler(BaseHTTPRequestHandler):
                 r = research.start(rid)
             elif action == "stop":
                 r = research.stop(rid)
+            elif action == "continue":       # 止まった調査を続きから（v0.24.0）
+                r = research.continue_research(rid)
+            elif action == "finish":         # 止まった調査を、集めた事実で書く（計画の前なら決まった観点で計画）
+                r = research.finish_paused(rid)
             elif action == "update":         # 報告書の更新: 範囲に増えた文書だけを調べて次の版を作る
                 research.start_update(rid, body)
                 r = research.detail(rid)["research"]
