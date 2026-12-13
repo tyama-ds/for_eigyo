@@ -291,6 +291,10 @@ GraphRAG Zero の段落の関連の判定（上の 3 の固定の重み）を、
  "teacher": {"model": "…", "prompt": "zlearn-grade-v1"}, "trained": {"date": "…", "questions": 7, "pairs": 28}, "metrics": {…}}
 ```
 
+**Doc Vault で使う**: 書き出した JSON は、Doc Vault の設定 › RAG の設定 › 「🧮 GraphRAG Zero」の「学習した重みを読み込む」でも読み込める
+（Doc Vault では学習せず、ここで学習した重みを使うだけ）。重みがそのまま効くよう、グラフの作成と手がかりの計算は
+`ragcore/zerocore.py`（`zero.py`・`terms.py` とともに Doc Vault と同じ内容。tests で一致を確かめる）にまとめてある。
+
 教師・突き合わせ役は「設定」タブの「GraphRAG-Zlearning の学習」で登録する（教師が空ならふだんの LLM を使う）。
 **段落の本文と質問が教師の LLM に送られる**ので、社外の API を使うときは送ってよい文書かを確認すること。
 
@@ -408,6 +412,7 @@ ragcore/
   textutil.py           チャンク分割・トークン化・BM25・RRF・LLM出力のJSON抽出
   terms.py              LLM を使わない語の共起グラフの抽出（GraphRAG の超高速。doc-vault と同じ内容）
   zero.py               GraphRAG Zero の部品（文の分割・関係の種類の推定・NPMI・抜き出し要約・PageRank・関連の点数）
+  zerocore.py           GraphRAG Zero の中核（グラフの作成・段落の関連の手がかりと点数・学習した重みの確認。doc-vault と同じ内容）
   zlearn.py             GraphRAG-Zlearning の学習（教師の採点・作る質問・ロジスティック回帰・交差検証・採用の判定・重みの保存）
   store.py              コーパス / インデックスの永続化（data/、corpus_rev で鮮度管理）
   graphio.py            LightRAG / nano-graphrag の GraphML 読み込み（グラフタブ表示用）

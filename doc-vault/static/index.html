@@ -341,6 +341,20 @@
             <input type="number" id="r-lazy_budget" min="6" max="120"></div>
           <div class="hint" id="lazy-budget-note"></div>
         </div>
+        <div class="zero-box" id="zero-box">
+          <div class="field-label">🧮 GraphRAG Zero（試作）— 段落が役立つかを LLM ではなく点数で確かめる</div>
+          <p class="hint">相談の「選んで使う」で GraphRAG Zero を選んだときだけ使います（自動では使いません）。取り込み・質問とも LLM 0 回。
+            点数の重みは、RAG Orchestrator の「学習」タブで学習して書き出した JSON を読み込むと、それに置き換わります（Doc Vault では学習しません）。</p>
+          <div class="hint" id="zero-status"></div>
+          <div id="zero-weights"></div>
+          <div class="row gap">
+            <label class="btn small" for="zero-file">学習した重みを読み込む</label>
+            <input type="file" id="zero-file" accept=".json,application/json" hidden>
+            <button class="btn small" id="zero-reset" type="button">固定の重みに戻す</button>
+            <button class="btn small" id="zero-rebuild" type="button">索引を作り直す</button>
+          </div>
+          <div class="hint" id="zero-msg"></div>
+        </div>
         <div class="field-label" id="graph-mode-label">グラフの作り方（文書ごとに「文書の情報」から別の方式でも作れます）</div>
         <div class="mode-cards" id="graph-mode-cards">
           <label class="mode-card"><input type="radio" name="graph_mode" value="standard">

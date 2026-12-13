@@ -9,7 +9,7 @@
   decision … DecisionRAG のみ（論文どおり検索器を使わない。見つからなければ全文検索で補う）
   classic  … 従来型: 自動から DecisionRAG を除いたもの
 
-検索の部品（retrievers）は LLM を使わないもの（BM25・埋め込み・GraphRAG の PPR・文書要約・
+検索の部品（retrievers）は LLM を使わないもの（BM25・埋め込み・GraphRAG の PPR・GraphRAG Zero・文書要約・
 マルチクエリ）が速く、DecisionRAG（判定）・LazyGraphRAG（段落の関連の確認）・コミュニティ要約（初回の要約）が
 LLM を呼ぶ。
 補助（helpers）の質問ルーター・根拠チェック（CRAG）・再順位付けは、それぞれ LLM を1回呼ぶ。
@@ -35,6 +35,10 @@ METHODS: dict[str, dict] = {
     "lazy": {"label": "LazyGraphRAG", "kind": "retriever", "llm": "lazy", "embed": 0,
              "desc": "関係のありそうなテーマ（概念のまとまり）から順に、段落が役立つかを LLM で確かめて使う。"
                      "取り込みは LLM なしで済み、確かめる段落の数に上限がある"},
+    "zero": {"label": "GraphRAG Zero（試作）", "kind": "retriever", "llm": 0, "embed": 0,
+             "desc": "LazyGraphRAG の「段落が役立つかの確認」を、LLM ではなく点数（質問の語の含有率・グラフで広げた語・"
+                     "字句の近さ）で行う。RAG Orchestrator で学習した重みを読み込める（設定 › RAG の設定）。"
+                     "自動では使わない（選んで使うときだけ）"},
     "decision": {"label": "DecisionRAG", "kind": "retriever", "llm": "budget", "embed": 0,
                  "desc": "フォルダ→文書→節→段落を判定モデルでたどる。言い換え・条件の判断に強いが LLM を何度も呼ぶ"},
     "summary": {"label": "文書要約（RAPTOR）", "kind": "retriever", "llm": 0, "embed": 0,

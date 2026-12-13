@@ -99,6 +99,13 @@ class TestTermsSync(unittest.TestCase):
         theirs = (APP_DIR.parent / "doc-vault" / "docvault" / "terms.py").read_bytes()
         self.assertEqual(ours, theirs, "ragcore/terms.py が doc-vault/docvault/terms.py と違う")
 
+    def test_zero_core_same_as_doc_vault(self):
+        """GraphRAG Zero の中核（zero.py・zerocore.py）も doc-vault と同じ内容（学習した重みを持ち運ぶため）。"""
+        for name in ("zero.py", "zerocore.py"):
+            ours = (APP_DIR / "ragcore" / name).read_bytes()
+            theirs = (APP_DIR.parent / "doc-vault" / "docvault" / name).read_bytes()
+            self.assertEqual(ours, theirs, f"ragcore/{name} が doc-vault/docvault/{name} と違う")
+
 
 class TestResolveModes(unittest.TestCase):
     def test_defaults_and_fast_paths_never_summarize_at_ingest(self):

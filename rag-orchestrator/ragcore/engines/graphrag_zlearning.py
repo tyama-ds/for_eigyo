@@ -7,7 +7,7 @@ Zero の固定の重み（0.45・0.35・0.20、基準 0.30）の代わりに、�
 """
 from __future__ import annotations
 
-from .. import zlearn
+from .. import zerocore, zlearn
 from .graphrag_zero import GraphRAGZeroEngine
 
 
@@ -21,15 +21,7 @@ class GraphRAGZlearningEngine(GraphRAGZeroEngine):
     )
 
     def scorer(self) -> dict:
-        doc = zlearn.active_weights()
-        if doc is None:
-            prior = zlearn.PRIOR
-            return {"score": lambda f: zlearn.predict(prior, f), "threshold": prior["threshold"],
-                    "label": "学習前（Zero と同じ判定）"}
-        teacher = (doc.get("teacher") or {}).get("model") or "教師"
-        date = (doc.get("trained") or {}).get("date", "")
-        return {"score": lambda f: zlearn.predict(doc, f), "threshold": doc["threshold"],
-                "label": f"学習した重み（{teacher}・{date}）"}
+        return zerocore.weights_scorer(zlearn.active_weights())
 
     def info(self, cfg: dict) -> dict:
         out = super().info(cfg)
