@@ -1,4 +1,4 @@
 [
-  {"repo": "for_eigyo", "github": "tyama-ds/for_eigyo", "path": "."},
+  {"repo": "for_eigyo", "github": "tyama-ds/for_eigyo", "path": ".", "ignore": ["reports", "research_notes"]},
   {"repo": "claudecode", "github": "tyama-ds/claudecode", "path": "../claudecode", "ignore": ["docs", "notebooks"]}
 ]

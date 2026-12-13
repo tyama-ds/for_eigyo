@@ -72,6 +72,25 @@ def mock_chat_response(prompt: str) -> str:
         return json.dumps({"points": [
             {"text": f"{cid} の要約から言えるポイント", "score": 7}]}, ensure_ascii=False)
 
+    if task == "zlearn_grade":         # GraphRAG-Zlearning の教師: 質問の語（既知の語）を段落がいくつ含むかで採点
+        question = prompt.split("# 質問", 1)[-1].split("# 段落", 1)[0]
+        body = prompt.split("# 段落", 1)[-1].split("# 出力", 1)[0]
+        names = [n for n, _ in KNOWN_ENTITIES if n in question]
+        parts = re.split(r"^\[(\d+)\] ", body, flags=re.M)
+        results = []
+        for k in range(1, len(parts) - 1, 2):
+            text = parts[k + 1]
+            hit = sum(1 for n in names if n in text)
+            score = 3 if names and hit == len(names) else (1 if hit else 0)
+            results.append({"i": int(parts[k]), "score": score})
+        return json.dumps({"results": results}, ensure_ascii=False)
+
+    if task == "zlearn_question":      # 段落から質問を作る: 段落に出てくる既知の語について尋ねる
+        body = prompt.split("# 段落", 1)[-1]
+        names = [n for n, _ in KNOWN_ENTITIES if n in body]
+        q = f"{names[0]}について教えてください" if names else "この資料の要点は何ですか"
+        return json.dumps({"question": q}, ensure_ascii=False)
+
     if task == "global_reduce":
         return "コーパス全体の統合回答です。[C1]"
 

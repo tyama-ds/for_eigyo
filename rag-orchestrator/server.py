@@ -28,10 +28,10 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 from ragcore import __version__  # noqa: E402
-from ragcore import decision_api, store  # noqa: E402
-from ragcore.config import load_config, public_config, save_config  # noqa: E402
+from ragcore import decision_api, store, zlearn  # noqa: E402
+from ragcore.config import chat_configured, conn_config, load_config, public_config, save_config  # noqa: E402
 from ragcore.engines import all_engines, external, get_engine  # noqa: E402
-from ragcore.engines.base import build_chunks  # noqa: E402
+from ragcore.engines.base import EngineContext, build_chunks  # noqa: E402
 from ragcore.graphio import GRAPHML_FILENAME, graphml_graph_payload  # noqa: E402
 from ragcore.llm import LLMClient, LLMError  # noqa: E402
 from ragcore.orchestrator import Orchestrator  # noqa: E402
@@ -194,6 +194,75 @@ def _valid_engine_ids(body: dict) -> list[str]:
     return [e for e in ids if isinstance(e, str) and get_engine(e)]
 
 
+# ---------------------------------------------------------------- GraphRAG-Zlearning の学習
+
+ZL_ENGINE = "graphrag-zlearning"
+
+
+def _zl_teacher(cfg: dict) -> dict | None:
+    """教師の接続設定（学習の教師が未設定なら、ふだんの LLM）。どちらも無ければ None。"""
+    return conn_config(cfg, "zlearn_teacher") or (cfg if chat_configured(cfg) else None)
+
+
+def api_zlearn_state() -> dict:
+    cfg = load_config()
+    corpus = store.load_corpus()
+    teacher = _zl_teacher(cfg)
+    checker = conn_config(cfg, "zlearn_checker")
+    return {"run": zlearn.RUN.snapshot(), "summary": zlearn.summary(), "active": zlearn.active_weights(),
+            "prior": zlearn.PRIOR, "features": list(zlearn.FEATURES),
+            "teacher": {"configured": teacher is not None, "model": (teacher or {}).get("model", ""),
+                        "uses_main": conn_config(cfg, "zlearn_teacher") is None},
+            "checker": {"configured": checker is not None, "model": (checker or {}).get("model", "")},
+            "parallel": cfg.get("zlearn_parallel", 2),
+            "index": store.index_status(ZL_ENGINE, corpus["rev"])}
+
+
+def api_zlearn_start(body: dict) -> dict:
+    if zlearn.RUN.running:
+        return {"error": "学習を実行中です"}
+    cfg = load_config()
+    index = store.load_index(ZL_ENGINE)
+    if index is None:
+        return {"error": "先に「エンジン」タブで GraphRAG-Zlearning のインデックスを構築してください（LLM 0 回で数秒）"}
+    tcfg = _zl_teacher(cfg)
+    if tcfg is None:
+        return {"error": "教師の LLM が未設定です（設定タブの「学習の教師」か、ふだんの LLM を設定してください）"}
+    ccfg = conn_config(cfg, "zlearn_checker")
+    raw = body.get("questions") or []
+    if isinstance(raw, str):
+        raw = raw.splitlines()
+    questions = [str(q).strip() for q in raw if isinstance(q, str) and str(q).strip()][:500]
+    try:
+        synthetic = max(0, min(200, int(body.get("synthetic") or 0)))
+    except (TypeError, ValueError):
+        synthetic = 0
+    engine = get_engine(ZL_ENGINE)
+    ctx = EngineContext(llm=LLMClient(cfg), cfg=cfg)
+    zlearn.RUN.start(engine=engine, index=index, ctx=ctx, teacher=LLMClient(tcfg),
+                     checker=LLMClient(ccfg) if ccfg else None, questions=questions, synthetic=synthetic,
+                     parallel=cfg.get("zlearn_parallel", 2), teacher_model=tcfg["model"],
+                     checker_model=(ccfg or {}).get("model", ""))
+    return {"ok": True}
+
+
+def api_zlearn_apply(body: dict) -> dict:
+    last = zlearn.summary()["last_train"]
+    if not last or not last.get("model"):
+        return {"error": "まだ学習していません"}
+    if not last.get("passed") and not body.get("force"):
+        return {"error": "採用の判定が不合格です（それでも適用するときは force を付けてください）"}
+    doc = zlearn.weights_document(last["model"], last, {"model": last.get("teacher_model", "")})
+    return {"active": zlearn.set_active(doc)}
+
+
+def api_zlearn_import(body: dict) -> dict:
+    try:
+        return {"active": zlearn.set_active(body.get("weights"))}
+    except ValueError as e:
+        return {"error": str(e)}
+
+
 # ---------------------------------------------------------------- HTTP server
 
 class Handler(BaseHTTPRequestHandler):
@@ -258,6 +327,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "ジョブが見つかりません"}, 404)
             else:
                 self._send_json(job.to_dict())
+        elif route == "/api/zlearn":
+            self._send_json(api_zlearn_state())
+        elif route == "/api/zlearn/review":
+            self._send_json({"items": zlearn.review_items(store.load_index(ZL_ENGINE))})
+        elif route == "/api/zlearn/export":
+            doc = zlearn.active_weights()
+            if doc is None:
+                self._send_json({"error": "適用中の重みがありません"}, 404)
+            else:
+                self._send_json(doc)
         elif route == "/api/graph":
             qs = parse_qs(parsed.query)
             engine_id = (qs.get("engine") or ["graphrag"])[0]
@@ -317,8 +396,41 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                 job = ORCH.start_query(engine_ids, question, mode, options)
                 self._send_json({"job_id": job.id})
+        elif route.startswith("/api/zlearn/"):
+            self._zlearn_post(route.rsplit("/", 1)[-1], body)
         else:
             self.send_error(404)
+
+    def _zlearn_post(self, action: str, body: dict) -> None:
+        if action == "start":
+            result = api_zlearn_start(body)
+        elif action == "stop":
+            zlearn.RUN.stop()
+            result = {"ok": True}
+        elif action == "train":
+            result = {"result": zlearn.retrain()}
+        elif action == "review":
+            try:
+                result = zlearn.set_review(str(body.get("key", "")), body.get("grade"))
+            except ValueError as e:
+                result = {"error": str(e)}
+        elif action == "apply":
+            result = api_zlearn_apply(body)
+        elif action == "reset":
+            zlearn.reset_active()
+            result = {"ok": True}
+        elif action == "import":
+            result = api_zlearn_import(body)
+        elif action == "clear":
+            if zlearn.RUN.running:
+                result = {"error": "学習を実行中です"}
+            else:
+                zlearn.clear_labels()
+                result = {"ok": True}
+        else:
+            self.send_error(404)
+            return
+        self._send_json(result, 400 if "error" in result else 200)
 
     def log_message(self, fmt: str, *args) -> None:  # 静かに
         sys.stderr.write("rag-orchestrator: " + fmt % args + "\n")
