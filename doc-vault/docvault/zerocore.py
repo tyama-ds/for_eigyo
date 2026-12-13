@@ -9,6 +9,8 @@ RAG Orchestrator（ragcore/zerocore.py）と Doc Vault（docvault/zerocore.py）
   plan(index, question, ...)   → 候補の段落・手がかり・点数・残す段落。LLM 0 回
   fixed_scorer() / weights_scorer(doc) → 段落の関連の点数の付け方（Zero の固定の重み / 学習した重み）
   validate_weights(doc)        → 学習した重みの JSON を確かめる（手がかりの版が違えば読み込まない）
+  grade_prompt / grade_rows / decision_metrics → 教師の採点の指示文・応答の読み方・指標
+                                 （学習と Doc Vault の効き目の評価で同じ基準にする）
 
 チャンクは {"id", "doc_id", "doc_title", "text"} の辞書。
 """
@@ -100,6 +102,112 @@ def weights_scorer(doc: dict | None, *, before: str = "学習前（Zero と同�
     date = (doc.get("trained") or {}).get("date", "")
     return {"score": lambda f: predict(doc, f), "threshold": doc["threshold"],
             "label": f"学習した重み（{teacher}・{date}）"}
+
+
+# ---------------------------------------------------------------- 教師の採点と評価の指標
+# RAG Orchestrator の学習（zlearn.py）と Doc Vault の効き目の評価（zeroeval.py）で同じ基準にする。
+# 指示文を変えたら PROMPT_VERSION を上げる（採点の尺度が変わるので、前の採点・評価とは比べない）
+
+PROMPT_VERSION = "zlearn-grade-v1"
+PASSAGE_CHARS = 700           # 採点で見せる段落の長さ
+GRADE_BATCH = 6               # 1 回の採点で見せる段落の数（LazyGraphRAG と同じ）
+RELEVANT = 2.0                # 採点（平均）がこれ以上なら「役立つ」
+GRADE_SYSTEM = "指示された JSON だけを出力してください。"
+GRADE_PROMPT = """[TASK:zlearn_grade]
+次の質問に答えるのに、各段落が役立つかを 0〜3 点で採点してください。
+質問の語が出てくるだけで答えが書かれていない段落は 1 点以下にしてください。
+
+# 質問
+{question}
+
+# 段落
+{passages}
+
+# 出力
+次の JSON だけを出力してください。段落ごとに 1 件、番号の順に。
+{{"results": [{{"i": 1, "score": 0}}]}}
+score: 3 = 質問に直接答えている / 2 = 答えの一部が書いてある / 1 = 話題は同じだが答えは書いていない / 0 = 関係しない"""
+
+QUESTION_PROMPT = """[TASK:zlearn_question]
+次の段落を読んで、この段落に答えが書かれている質問を 1 つ作ってください。
+社内の人が実際に尋ねそうな言い方にし、段落の文をそのまま写さないでください。
+
+# 段落
+{text}
+
+# 出力
+次の JSON だけを出力してください。
+{{"question": "質問"}}"""
+
+
+def grade_prompt(question: str, texts: list[str]) -> str:
+    """教師に段落を採点させる指示文（段落は番号つき・PASSAGE_CHARS 字まで）。"""
+    passages = "\n\n".join(f"[{i + 1}] {t[:PASSAGE_CHARS]}" for i, t in enumerate(texts))
+    return GRADE_PROMPT.format(question=question, passages=passages)
+
+
+def question_prompt(text: str) -> str:
+    return QUESTION_PROMPT.format(text=text[:1200])
+
+
+def grade_rows(data, n: int) -> dict[int, int]:
+    """採点の応答（JSON を読んだもの）→ {段落番号(0 始まり): 0〜3 点}。"""
+    rows = data.get("results") if isinstance(data, dict) else data
+    out: dict[int, int] = {}
+    if not isinstance(rows, list):
+        return out
+    for k, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            continue
+        try:
+            i = int(row.get("i", k)) - 1
+            score = max(0, min(3, int(round(float(row.get("score", 0))))))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= i < n and i not in out:
+            out[i] = score
+    return out
+
+
+def f_beta(tp: float, fp: float, fn: float, beta: float = 2.0) -> float:
+    """F値（β=2 は取りこぼしを重く見る）。"""
+    if tp <= 0:
+        return 0.0
+    p = tp / (tp + fp)
+    r = tp / (tp + fn)
+    b2 = beta * beta
+    return (1 + b2) * p * r / (b2 * p + r)
+
+
+def decision_metrics(rows) -> dict:
+    """(残したか, 役立つか[, 重み]) の組 → 指標。誤除去率 = 役立つ段落のうち外した割合。
+
+    重みは抽選で選んだ段落を、選ばなかった段落の分まで数えるときに使う（省けば 1）。
+    """
+    tp = fp = fn = tn = 0
+    for row in rows:
+        k, r = row[0], row[1]
+        w = row[2] if len(row) > 2 else 1
+        if k and r:
+            tp += w
+        elif k:
+            fp += w
+        elif r:
+            fn += w
+        else:
+            tn += w
+    rel = tp + fn
+    total = tp + fp + fn + tn
+
+    def n(v):
+        return v if isinstance(v, int) else round(v, 1)
+
+    return {"pairs": len(rows), "relevant": n(rel), "kept": n(tp + fp),
+            "precision": round(tp / (tp + fp), 3) if tp + fp else None,
+            "recall": round(tp / rel, 3) if rel else None,
+            "f2": round(f_beta(tp, fp, fn), 3),
+            "wrongly_removed": round(fn / rel, 3) if rel else None,
+            "accuracy": round((tp + tn) / total, 3) if total else None}
 
 
 # ---------------------------------------------------------------- 文字列・検索の部品（ほかに頼らない）
