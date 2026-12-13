@@ -83,6 +83,49 @@ def json_failure_reason(info: dict, text: str) -> str:
     return f"JSON ではない文章が返りました（冒頭: {text.strip()[:40]}）"
 
 
+
+def think_cut(info: dict) -> bool:
+    """推論モデルが思考だけで出力の上限に達し、答え（JSON・文）がほとんど出なかったか。"""
+    return info.get("finish") == "length" and bool(info.get("think_chars")) and info.get("content_chars", 0) < 20
+
+
+def classify_failure(info: dict | None = None, err: Exception | None = None) -> dict:
+    """LLM の失敗を「設定で直るもの」（kind=config）と「たまたまのもの」（kind=chance）に分ける（v0.24.0）。
+    調査は、設定で直る失敗が 2 回・どちらでも 3 回続いたら止めて、reason（何が起きたか）と fix（直し方）を出す。
+    setting は画面の［設定を開く］で開く所（llm.max_tokens / llm.timeout / llm / research.batch）。"""
+    if err is not None:
+        msg = str(err)
+        kind = getattr(err, "kind", "other")
+        if kind == "config":
+            return {"kind": "config", "reason": msg, "setting": "llm",
+                    "fix": "設定 › LLM の接続先（Base URL）・モデル名・API キーを確かめてください"}
+        if kind == "transient":
+            if "タイムアウト" in msg or "timed out" in msg:
+                return {"kind": "config", "reason": msg, "setting": "llm.timeout",
+                        "fix": "LLM の 1 回の答えが Timeout までに返りません。設定 › LLM の Timeout を延ばすか、"
+                               "深さを浅くするか、軽いモデルにしてください"}
+            return {"kind": "config", "reason": msg, "setting": "llm",
+                    "fix": "LLM のサーバー（Ollama・LM Studio・vLLM など）が動いているか、"
+                           "設定 › LLM の接続先（Base URL）が合っているかを確かめてください"}
+        if kind == "request" and re.search(r"context|token|length|too long|長", msg, re.IGNORECASE):
+            return {"kind": "config", "reason": msg, "setting": "research.batch",
+                    "fix": "LLM に送った文が長すぎます。設定 › 調査 の「事実の抜き出し 1 回で LLM に渡す段落の数」を"
+                           "減らすか、設定 › LLM の Context Window を LLM の実際の値に合わせてください"}
+        return {"kind": "chance", "reason": msg, "setting": "llm",
+                "fix": "LLM の呼び出しが続けて失敗しました。LLM のサーバーの記録（ログ）を確かめてください"}
+    info = info or {}
+    reason = info.get("reason") or "結果（JSON）を読み取れませんでした"
+    if think_cut(info):
+        limit = info.get("max_tokens")
+        now = f"（いま {limit:,} トークンまで使いました）" if isinstance(limit, int) else ""
+        reason = re.sub(r"（推論モデル。[^（）]*）\s*$", "", reason)     # 直し方は fix に書くので、理由からは外す
+        return {"kind": "config", "reason": reason, "setting": "llm.max_tokens",
+                "fix": f"設定 › LLM › 詳細設定の Max Tokens と Context Window を増やすか{now}、"
+                       "思考を止められるモデル（Qwen3 など）か思考の短いモデルに替えてください"}
+    return {"kind": "chance", "reason": reason, "setting": "research.batch",
+            "fix": "LLM の答えが続けて JSON になりませんでした。設定 › 調査 の「事実の抜き出し 1 回で LLM に渡す段落の数」を"
+                   "減らすか、指示に従いやすいモデルに替えてください"}
+
 # 推論モデルが思考だけで出力の上限に達したら、上限を広げて 1 回だけやり直す（v0.21.1）。
 # 広げた上限は接続先・モデルごとに覚え、次の呼び出しから最初に使う（同じ空振りを繰り返さない）。
 GROW_MAX = 16384
@@ -229,13 +272,51 @@ class LLM:
         messages = _as_messages(prompt)
         started = time.time()
         p = self._prof(profile)
+        sent = sum(len(m["content"]) for m in messages) + len(system)
         if p["provider"] == "anthropic":
-            text = "".join(self._anthropic(p, messages, system, max_tokens, purpose, stream=False))
+            text = strip_think("".join(self._anthropic(p, messages, system, max_tokens, purpose, stream=False)))
         else:
-            text = self._openai_chat(p, messages, system, max_tokens, purpose)
-        text = strip_think(text)
-        self._count(profile, sum(len(m["content"]) for m in messages) + len(system), text, started)
+            text = self._chat_growing(p, messages, system, max_tokens, purpose, sent)
+        self._count(profile, sent, text, started)
         return text
+
+    def _chat_growing(self, p: dict, messages: list[dict], system: str, max_tokens: int | None, purpose: str,
+                      sent: int) -> str:
+        """OpenAI 互換・Azure の chat。推論モデルが思考だけで上限に達して答えが空なら、chat_json と同じく上限を
+        2 倍（GROW_MAX と Context Window の残りまで）に広げて 1 回やり直し、広げた上限を覚える（v0.24.0。
+        相談の判定・根拠チェックなど上限 1,024 の短い呼び出しが、思考で使い切って空になっていた）。
+        広げて覚えた上限があれば、呼び出し側の上限より大きいときは最初からそれを使う。"""
+        model = p.get("model") or ""
+        if purpose == "ingest" and p.get("ingest_model") and p["provider"] != "azure":
+            model = p["ingest_model"]
+        cap = grow_cap(p, sent)
+        limit = int(max_tokens or p.get("max_tokens") or 4096)
+        limit = max(limit, min(grown_limit(p, model), cap))
+        raw, finish, think = self._openai_chat_full(p, messages, system, limit, purpose)
+        text = strip_think(raw)
+        think += max(0, len(raw) - len(text))
+        if think_cut({"finish": finish, "think_chars": think, "content_chars": len(text.strip())}):
+            wider = min(cap, limit * 2)
+            if wider >= limit + 512:
+                _remember_grown(p, model, wider)
+                try:
+                    raw2, _, _ = self._openai_chat_full(p, messages, system, wider, purpose)
+                except LLMError as e:
+                    if e.kind == "transient":
+                        raise
+                else:
+                    text = strip_think(raw2)
+        return text
+
+    def _openai_chat_full(self, p, messages, system, max_tokens, purpose) -> tuple[str, str, int]:
+        """(本文, finish_reason, 思考欄の字数)。思考欄は reasoning_content / reasoning。"""
+        url, headers, payload = self._payload(p, messages, system, max_tokens, purpose)
+        data = self._post_adaptive(p, url, payload, headers)
+        choices = data.get("choices") or []
+        ch = choices[0] if choices else {}
+        msg = ch.get("message") or {}
+        think = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        return msg.get("content") or "", ch.get("finish_reason") or "stop", len(think)
 
     def stream(self, profile: str, prompt: str | list[dict], *, sensitivity: str,
                system: str = "", max_tokens: int | None = None,
@@ -508,11 +589,7 @@ class LLM:
         return url, headers, payload
 
     def _openai_chat(self, p, messages, system, max_tokens, purpose) -> str:
-        url, headers, payload = self._payload(p, messages, system, max_tokens, purpose)
-        data = self._post_adaptive(p, url, payload, headers)
-        choices = data.get("choices") or []
-        msg = (choices[0].get("message") or {}) if choices else {}
-        return msg.get("content") or ""
+        return self._openai_chat_full(p, messages, system, max_tokens, purpose)[0]
 
     def _post_adaptive(self, p, url, payload, headers) -> dict:
         """新しめの OpenAI モデルが max_tokens / temperature を拒否したら形を変えて再送する。"""

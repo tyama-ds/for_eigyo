@@ -26,6 +26,11 @@ DELAY = [0.0]                      # 調査の呼び出しごとに待つ秒数�
 BROKEN_EVERY = [0]                 # 事実の抜き出しの N 回に 1 回、JSON の無い答えを返す（点検: 形の崩れ）
 THINK_TOKENS = [0]                 # 推論モデル: 調査の JSON の前にこのトークン数（1 字 = 1 トークン）だけ考える。
                                    # 思考は reasoning_content で送り、max_tokens を超えたら finish_reason=length で切る
+THINK_FROM = [0]                   # 考える仕事の何回目（0 から）から考えるか（最初の何回かは読める推論モデル）
+_THOUGHT = [0]
+THINK_TASKS = ["research_"]         # 考える仕事（[TASK:...] の頭。既定は調査のすべて。research_extract なら抜き出しだけ）
+THINK_CHAT = [0]                   # 推論モデル: 相談の判定・根拠チェック（JSON 以外の短い呼び出し）の前に考えるトークン数
+DOWN_TASKS = [""]                  # この仕事（[TASK:...] の頭）の呼び出しに HTTP 503 を返す（LLM が止まっている）
 _EXTRACTS = [0]
 
 
@@ -461,6 +466,9 @@ class MockLLMHandler(BaseHTTPRequestHandler):
             prompt = "\n".join(str(m.get("content", "")) for m in body.get("messages", [])
                                if m.get("role") == "user")
             last = [m for m in body.get("messages", []) if m.get("role") == "user"]
+            if DOWN_TASKS[0] and f"[TASK:{DOWN_TASKS[0]}" in (str(last[-1].get("content", "")) if last else ""):
+                self.send_error(503, "model is loading")
+                return
             text = respond(str(last[-1].get("content", "")) if last else prompt)
             if body.get("stream"):
                 self.send_response(200)
@@ -468,7 +476,11 @@ class MockLLMHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 pieces = [("content", text[i:i + 7]) for i in range(0, len(text), 7)]
                 last_text = str(last[-1].get("content", "")) if last else ""
-                if THINK_TOKENS[0] and "[TASK:research_" in last_text:
+                think = bool(THINK_TOKENS[0]) and f"[TASK:{THINK_TASKS[0]}" in last_text
+                if think:
+                    _THOUGHT[0] += 1
+                    think = _THOUGHT[0] > THINK_FROM[0]
+                if think:
                     thought = "".join(f"手順{i}: 段落{i * 7 % 101}の語と問い{i % 13}の関係を確かめる。\n"
                                       for i in range(THINK_TOKENS[0] // 20 + 1))[:THINK_TOKENS[0]]
                     pieces = [("reasoning_content", thought[i:i + 40]) for i in range(0, len(thought), 40)] + pieces
@@ -488,6 +500,16 @@ class MockLLMHandler(BaseHTTPRequestHandler):
                 return
             choice = {"message": {"role": "assistant", "content": text}}
             last_text = last[-1].get("content", "") if last else ""
+            if THINK_CHAT[0] and re.search(r"\[TASK:(route|grade)\]", str(last_text)):
+                limit = int(body.get("max_tokens") or 4096)
+                thought = "".join(f"手順{i}: 問いの語{i % 11}と履歴{i % 7}を見比べる。\n"
+                                  for i in range(THINK_CHAT[0] // 15 + 1))[:THINK_CHAT[0]]
+                if len(thought) >= limit:          # 思考だけで上限に達した: 答えは空
+                    choice = {"message": {"role": "assistant", "content": "", "reasoning_content": thought[:limit]},
+                              "finish_reason": "length"}
+                else:
+                    choice = {"message": {"role": "assistant", "content": text, "reasoning_content": thought},
+                              "finish_reason": "stop"}
             if body.get("logprobs") and "[TASK:decide]" in last_text:
                 choice["logprobs"] = {"content": decide_logprobs(text)}
             elif body.get("logprobs") and "[TASK:decide_choice]" in last_text:

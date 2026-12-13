@@ -60,7 +60,7 @@ from . import research_forms as forms
 from . import research_ledger as ledger
 from . import research_trace as trace
 from .config import RESEARCH_DEPTHS, load_config
-from .llm import LLM, LLMError
+from .llm import LLM, LLMError, classify_failure
 from .retrieval import load_chunks
 from .textutil import as_str_list
 
@@ -87,7 +87,7 @@ FORMS = {   # 報告書の形。unit は計画の単位（観点・対象・出�
 FORM_HINTS = {"compare": r"比較|比べ|違い|差異|対比|\b[Vv][Ss]\b|ＶＳ",
               "timeline": r"経緯|推移|変遷|時系列|沿革|歴史|経過|いつ(?!も)"}
 STATUS_LABEL = {"planning": "計画を作成中", "plan": "計画待ち", "queued": "順番待ち", "running": "調査中",
-                "done": "完了", "stopped": "中止", "failed": "失敗"}
+                "done": "完了", "stopped": "中止", "failed": "失敗", "paused": "止まった"}
 ACTIVE = ("planning", "queued", "running")
 NO_SOURCE = "〔出典なし〕"
 CONFLICT = forms.CONFLICT   # 資料によって値や日付が食い違う文・マスの頭に付ける
@@ -192,6 +192,18 @@ class Budget(Exception):
     """LLM の呼び出し回数の上限に達した。"""
 
 
+class Paused(Exception):
+    """LLM の失敗が続いたので止める（v0.24.0）。info: kind・reason（何が起きたか）・fix（直し方）・setting・count。"""
+
+    def __init__(self, info: dict):
+        super().__init__(info.get("reason") or "LLM の失敗が続きました")
+        self.info = dict(info)
+
+
+PAUSE_CONFIG = 2      # 設定で直る失敗（思考で上限・つながらない・毎回タイムアウトなど）がこの回数続いたら止める
+PAUSE_ANY = 3         # どの失敗でも、この回数続いたら止める
+
+
 class Deferred(ValueError):
     """自動の更新: その日の上限（設定）では足りないため、翌日に回す。"""
 
@@ -266,7 +278,7 @@ def depth_catalog(cfg: dict) -> list[dict]:
 # ---------------------------------------------------------------- 保存
 
 JSON_FIELDS = {"scope": {}, "plan": {}, "sources": [], "stats": {}, "warnings": [], "body": {}, "origin": {},
-               "external": {}, "job": {}}
+               "external": {}, "job": {}, "pause": {}}
 
 
 def _row(r) -> dict:
@@ -415,10 +427,20 @@ class Caller:
     """調査の LLM 呼び出し: 回数を数えて上限を守り、相談を優先し、取り込みと LLM の枠を分け合い、
     待てば通るエラーはやり直す（取り込みの Patient と同じ）。"""
 
-    def __init__(self, rid: str, cfg: dict, prof: str, budget: int, used: int, check, *, count: bool = True):
+    def __init__(self, rid: str, cfg: dict, prof: str, budget: int, used: int, check, *, count: bool = True,
+                 pause_config: int = PAUSE_CONFIG, pause_any: int = PAUSE_ANY):
         from .indexer import Patient, llm_slots
         self.rid = rid
         self.count = count               # False: 調査の回数（上限）に数えない（報告書の書き直し）
+        # 失敗が続いたら止める（v0.24.0）: streak は最後に読めてから続いた失敗の種類（config / chance）。
+        # 執筆では止めない（pause_on=False。書けない節は事実の一覧で埋める）
+        self.pause_on = True
+        self.pause_config = int(pause_config)
+        self.pause_any = int(pause_any)
+        self.streak: list[str] = []
+        self.failures = 0
+        self.last_failure: dict | None = None
+        self.model = str((cfg["profiles"].get(prof) or {}).get("model") or "")
         self.prof = prof
         self.budget = int(budget)
         self.used = int(used)
@@ -463,6 +485,7 @@ class Caller:
                                                 max_tokens=max_tokens, purpose="grade")
         except LLMError as e:
             self._record(prompt, started, 0, "error", str(e))
+            self._fail(classify_failure(err=e))
             raise
         info = info if isinstance(info, dict) else {}
         shape = ("unreadable" if data is None else "salvaged" if info.get("salvaged")
@@ -473,7 +496,29 @@ class Caller:
             note = note or f"思考で上限に達したため {before:,} → {after:,} トークンに広げてやり直した"
             self._log_grown(before, after)
         self._record(prompt, started, info.get("content_chars") or 0, shape, note)
+        if data is None:
+            self._fail(classify_failure(info=info))
+        else:
+            self._ok()
         return data, info
+
+    def _fail(self, f: dict) -> None:
+        """失敗を数え、続いたら Paused で止める（設定で直る失敗は pause_config 回・どれでも pause_any 回）。"""
+        self.failures += 1
+        self.last_failure = dict(f)
+        self.streak.append(f.get("kind") or "chance")
+        if not self.pause_on:
+            return
+        run = 0
+        for k in reversed(self.streak):
+            if k != "config":
+                break
+            run += 1
+        if run >= self.pause_config or len(self.streak) >= self.pause_any:
+            raise Paused(dict(f, count=len(self.streak)))
+
+    def _ok(self) -> None:
+        self.streak.clear()
 
     def _log_grown(self, before: int, after: int) -> None:
         """上限を広げたことを調査の記録に 1 回だけ残す（同じ広げ方は繰り返し書かない）。"""
@@ -497,9 +542,51 @@ class Caller:
                                     max_tokens=max_tokens, purpose="answer")
         except LLMError as e:
             self._record(prompt, started, 0, "error", str(e))
+            self._fail(classify_failure(err=e))
             raise
         self._record(prompt, started, len(out or ""), "")
+        self._ok()
         return out
+
+
+# ---------------------------------------------------------------- 読みの記録・止まった調査（v0.24.0）
+
+def chunk_hash(text: str) -> str:
+    return hashlib.sha1((text or "").encode("utf-8")).hexdigest()[:16]
+
+
+def reads_of(rid: str, aid: str | None = None) -> dict[str, int]:
+    """読めた段落（段落 → 読んだ回。0 = 最初の検索・1〜 = 追加の検索）。aid=None は調査のすべての観点。"""
+    if aid is None:
+        rows = db.query("SELECT chunk_id, round FROM research_reads WHERE research_id=?", (rid,))
+    else:
+        rows = db.query("SELECT chunk_id, round FROM research_reads WHERE research_id=? AND aspect=?", (rid, aid))
+    return {r["chunk_id"]: int(r["round"]) for r in rows}
+
+
+def mark_read(rid: str, aid: str, chunks: list[dict], round_: int, model: str = "") -> None:
+    """LLM が読めた段落を残す（止まったあとの［続きから］で、読めた段落は読み直さない）。"""
+    now = db.now()
+    db.write_many([("INSERT OR REPLACE INTO research_reads(research_id,aspect,chunk_id,chunk_hash,round,model,at) "
+                    "VALUES(?,?,?,?,?,?,?)", (rid, aid, c["id"], chunk_hash(c.get("text") or ""), int(round_), model, now))
+                   for c in chunks])
+
+
+def clear_reads(rid: str, aid: str) -> None:
+    db.write("DELETE FROM research_reads WHERE research_id=? AND aspect=?", (rid, aid))
+
+
+def pause_info(info: dict, *, stage: str, facts: int = 0, aspect: str = "") -> dict:
+    """画面に出す止まった理由（stage: plan = 計画の前・read = 事実を集める途中）。"""
+    return {"stage": stage, "kind": info.get("kind") or "chance", "reason": str(info.get("reason") or "")[:400],
+            "fix": str(info.get("fix") or "")[:400], "setting": info.get("setting") or "llm",
+            "count": int(info.get("count") or 0), "facts": int(facts), "aspect": aspect, "at": db.now()}
+
+
+def _pause_line(p: dict) -> str:
+    n = p.get("count") or 0
+    what = "計画を作る LLM の呼び出しが失敗しました" if p.get("stage") == "plan" else f"LLM の失敗が {n} 回続きました"
+    return f"{what}: {p.get('reason')}。直し方: {p.get('fix')}"
 
 
 _TASK = re.compile(r"\[TASK:([a-z0-9_]+)\]")
@@ -840,7 +927,10 @@ def make_plan(rid: str) -> None:
     unit = FORMS[form]["unit"]
     if prof:
         docs, n_docs = _doc_lines(allowed)
-        caller = Caller(rid, cfg, prof, max(1, r["budget"]), 0, lambda: None)
+        # 設定で直る失敗（思考で上限・つながらない・毎回タイムアウトなど）は 1 回で止める。決まった観点に逃げて
+        # 読み始めると、同じ失敗で回数を使い切るため（v0.24.0）。たまたまの失敗は、いままでどおり決まった観点で続ける
+        used = int(r["calls"] or 0)
+        caller = Caller(rid, cfg, prof, used + max(1, r["budget"]), used, lambda: None, pause_config=1)
         try:
             data, info = caller.json(_plan_prompt(r, docs, n_docs, web_on), sensitivity=sens)
             calls = caller.used
@@ -850,12 +940,30 @@ def make_plan(rid: str) -> None:
             if not aspects:
                 warnings.append(f"LLM の計画を読み取れなかったため、決まった{unit}で計画しました"
                                 + (f"（{info.get('reason')}）" if isinstance(info, dict) and info.get("reason") else ""))
+        except Paused as pz:
+            cur = get(rid)
+            if cur and cur["status"] == "planning":
+                pinfo = pause_info(pz.info, stage="plan")
+                update(rid, status="paused", pause=pinfo, calls=caller.used, sensitivity=sens, profile=prof,
+                       finished_at=db.now())
+                log(rid, "止まりました", _pause_line(pinfo))
+            return
         except LLMError as e:
             calls = caller.used
             warnings.append(f"計画の作成に LLM を使えなかったため、決まった{unit}で計画しました: {e}")
     else:
         warnings.append(no_llm_reason(llm, r["mode"], sens))
-    if not aspects:
+    _finish_plan(rid, r, cfg, title=title, aspects=aspects, extra=extra, calls=calls, sens=sens, prof=prof,
+                 warnings=warnings, web_on=web_on)
+
+
+def _finish_plan(rid: str, r: dict, cfg: dict, *, title: str, aspects: list[dict], extra: dict, calls: int,
+                 sens: str, prof: str | None, warnings: list[str], web_on: bool) -> None:
+    """計画を保存して「計画待ち」にする（計画が無ければ決まった観点）。依頼で自動で始める指定なら始める。"""
+    form = r["form"]
+    unit = FORMS[form]["unit"]
+    fallback = not aspects
+    if fallback:
         aspects, extra = _plan_fallback(r, extra)
         if form == "compare" and len(aspects) < 2:
             warnings.append("比べる対象を決められませんでした。計画の画面で対象を 2 つ以上入れてください")
@@ -865,11 +973,11 @@ def make_plan(rid: str) -> None:
         return
     update(rid, title=title or r["title"], plan={"aspects": aspects, **extra}, calls=calls, sensitivity=sens,
            profile=prof or "", status="plan", warnings=warnings,
-           budget=total_budget(cfg, r["depth"], aspects, r["external"]))
+           budget=total_budget(cfg, r["depth"], aspects, r["external"]) + max(0, int(calls or 0) - 1))
     n_web = sum(1 for a in aspects if a.get("web"))
     log(rid, "計画", f"{unit} {len(aspects)} 件"
         + (f"・項目 {len(extra.get('items') or [])} 件" if form == "compare" else "")
-        + f"（{'LLM が提案' if title or calls else '決まった' + unit}）"
+        + f"（{'決まった' + unit if fallback else 'LLM が提案'}）"
         + (f"・社内＋Web {n_web} 件" if n_web else ""))
     if r["auto_start"]:
         try:
@@ -997,9 +1105,115 @@ def start(rid: str) -> dict:
     if not active:
         raise ValueError(f"調べる{FORMS.get(r['form'], FORMS['overview'])['unit']}がありません")
     update(rid, status="queued", queued_at=db.now(), error="",
-           budget=total_budget(cfg, r["depth"], r["plan"].get("aspects") or [], r["external"]))
+           budget=total_budget(cfg, r["depth"], r["plan"].get("aspects") or [], r["external"])
+           + max(0, int(r["calls"] or 0) - 1))      # 計画で止まって続けたときの、失敗した計画の呼び出しの分
     log(rid, "開始", "順番待ちに入れました" if RUNNER.busy() else "調査を始めます")
     RUNNER.enqueue(rid)
+    return get(rid)
+
+
+def _pause_research(rid: str, info: dict, *, used: int) -> None:
+    """LLM の失敗が続いたので止める: 調べていた観点を「止まった」にし、理由と直し方を残す（v0.24.0）。
+    集めた事実と読めた段落はそのまま。報告書は書かない（［ここまでで書く］で書く）。"""
+    r = get(rid)
+    aid = ""
+    ids = set((r.get("job") or {}).get("aspects") or []) or None
+    for a in r["plan"].get("aspects") or []:
+        if a.get("status") == "running":
+            patch_aspect(rid, a["id"], status="paused")
+            aid = a["id"]
+        elif a.get("status") == "done" and a.get("unread") and (ids is None or a["id"] in ids):
+            patch_aspect(rid, a["id"], status="paused")      # 続いた失敗の前の分（読めなかった段落がある観点）
+    pz = pause_info(info, stage="read", facts=len(facts_of(rid)), aspect=aid)
+    if info.get("empty"):
+        pz["empty"] = True
+    update(rid, status="paused", pause=pz, calls=used, finished_at=db.now())
+    job = r.get("job") or {}
+    log(rid, "止まりました", (f"{job.get('label')}: " if job.get("label") else "") + _pause_line(pz)
+        + (f"（事実 {pz['facts']} 件・読めた段落はそのまま。直してから［続きから］で続けられます）"
+           if not info.get("empty") else "（事実を 1 件も集められませんでした）"))
+
+
+def _paused(rid: str) -> dict:
+    r = get(rid)
+    if not r:
+        raise LookupError("調査が見つかりません")
+    if r["status"] != "paused":
+        raise ValueError("止まっている調査ではありません")
+    return r
+
+
+def continue_research(rid: str) -> dict:
+    """止まった調査を続きから: 計画の前で止まったら計画を作り直し、事実を集める途中なら、止まった観点の
+    読めなかった段落から読む（読めた段落と事実はそのまま。回数は止まるまでに使った分を引いた残り）。"""
+    with db._write_lock:
+        r = _paused(rid)
+        pz = r["pause"] or {}
+        if pz.get("stage") == "plan":
+            update(rid, status="planning", pause={}, error="", finished_at=None)
+            log(rid, "続きから", "計画を作り直します")
+            planning = True
+        else:
+            plan = r["plan"]
+            if pz.get("empty"):              # 事実が 1 件も無い: 調べ終えた観点も、読めなかった段落を読み直す
+                ids = set((r.get("job") or {}).get("aspects") or []) or None
+                for a in plan.get("aspects") or []:
+                    if (ids is None or a["id"] in ids) and a.get("status") == "done" and not a.get("skip"):
+                        a["status"] = "paused"
+            back = max(0, int(pz.get("count") or 0))       # 止まる原因になった失敗の分は、続きからの上限に足す
+            job = r.get("job") or {}
+            if job:
+                job = dict(job, allot=int(job.get("allot") or 0) + back)
+            update(rid, plan=plan, status="queued", pause={}, error="", queued_at=db.now(), finished_at=None,
+                   budget=int(r["budget"]) + back, job=job)
+            planning = False
+    if planning:
+        _start_planning(rid)
+    else:
+        RUNNER.enqueue(rid)
+    return get(rid)
+
+
+def finish_paused(rid: str) -> dict:
+    """止まった調査を［ここまでで書く］: 残りは読まずに、集めた事実で報告書（調べ直しはその節）を書く。
+    計画の前で止まったときは、決まった観点で計画する（計画の画面で直してから始める）。"""
+    with db._write_lock:
+        r = _paused(rid)
+        pz = r["pause"] or {}
+        if pz.get("stage") == "plan":
+            cfg = load_config()
+            allowed, doc_sens = scope_docs(r["scope"], r["mode"])
+            sens = data_sensitivity(allowed, doc_sens)
+            update(rid, status="planning", pause={}, error="", finished_at=None)
+            r = get(rid)
+            r["form"] = r["form"] if r["form"] in FORMS else "overview"
+            warnings = list(r["warnings"]) + [f"計画を作る LLM が止まったため、決まった{FORMS[r['form']]['unit']}で計画しました"
+                                              f"（{pz.get('reason') or ''}）"]
+            log(rid, "計画", "決まった観点で計画します（LLM は使いません）")
+            planning = True
+        else:
+            if not r.get("job") and not facts_of(rid):
+                raise ValueError("まだ事実がありません。直してから［続きから］で読むか、［やめる］で終えてください")
+            update(rid, status="queued", pause=dict(pz, finish=True), queued_at=db.now(), finished_at=None)
+            planning = False
+    if planning:
+        _finish_plan(rid, r, cfg, title="", aspects=[], extra={}, calls=int(r["calls"] or 0), sens=sens,
+                     prof=r["profile"] or None, warnings=warnings, web_on=websearch.enabled(cfg))
+    else:
+        RUNNER.enqueue(rid)
+    return get(rid)
+
+
+def abandon(rid: str) -> dict:
+    """止まった調査を［やめる］: 報告書を作らずに終える（集めた事実は残る。調べ直しは［続きから］か［ここまでで書く］）。"""
+    with db._write_lock:
+        r = _paused(rid)
+        if r.get("job"):
+            raise ValueError("止まった調べ直しは、［続きから］か［ここまでで書く］で終えてください（報告書はそのまま残ります）")
+        pz = r["pause"] or {}
+        update(rid, status="failed", pause={}, finished_at=db.now(),
+               error=f"LLM が止まったため、報告書を作らずに終えました: {pz.get('reason') or ''}"[:500])
+    log(rid, "中止", "止まった調査を、報告書を作らずに終えました")
     return get(rid)
 
 
@@ -1011,6 +1225,8 @@ def stop(rid: str) -> dict:
         RUNNER.request_stop(rid)
         log(rid, "指示", "中止（報告書は前の版のままにします）" if (r.get("job") or {}).get("kind") == "update"
             else "中止（集めた事実で報告書を作ります）")
+    elif r["status"] == "paused":
+        return abandon(rid)
     elif r["status"] in ("queued", "planning", "plan"):
         RUNNER.dequeue(rid)
         if r["status"] == "queued" and r.get("job"):       # 始まる前の調べ直し・追調査: 取りやめて元に戻す
@@ -1037,6 +1253,7 @@ def delete(rid: str) -> None:
                    ("DELETE FROM research_log WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_sent WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_calls WHERE research_id=?", (rid,)),
+                   ("DELETE FROM research_reads WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_versions WHERE research_id=?", (rid,)),
                    ("DELETE FROM research_schedules WHERE research_id=?", (rid,)),
                    ("DELETE FROM research WHERE id=?", (rid,))])
@@ -1368,25 +1585,42 @@ def _fact_version(rid: str) -> int:
 
 
 def research_aspect(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: Caller, allowance: int,
-                    log_fn=log) -> dict:
+                    log_fn=log, *, resume: bool = False) -> dict:
     """1 つの観点を調べる: 検索 → 事実の抜き出し（6 段落ずつ）→ 引用の確認 → 追加の検索。
-    allowance はこの観点に使ってよい呼び出しの回数。"""
+    allowance はこの観点に使ってよい呼び出しの回数。resume=True（止まった・再起動で途中だった観点の続き。v0.24.0）は、
+    集めた事実を消さず、読めた段落（research_reads）は読み直さず、追加の検索も済んだ回の次から続ける。"""
     depth = DEPTHS.get(r["depth"]) or DEPTHS["standard"]
-    db.write("DELETE FROM research_facts WHERE research_id=? AND aspect=?", (rid, a["id"]))   # 途中から再開したとき
     res = {"facts": 0, "dropped": 0, "chunks": 0, "calls": 0, "missing": "", "cut": False, "rounds": 0}
     known: list[str] = []
-    tested: set[str] = set()
+    done: dict[str, int] = reads_of(rid, a["id"]) if resume else {}
+    if resume:
+        have = [f for f in facts_of(rid, verified=None) if f["aspect"] == a["id"]]
+        res["facts"] = sum(1 for f in have if f["verified"])
+        res["dropped"] = len(have) - res["facts"]
+        known = [f["claim"] for f in have if f["verified"]]
+    else:
+        db.write("DELETE FROM research_facts WHERE research_id=? AND aspect=?", (rid, a["id"]))
+        clear_reads(rid, a["id"])
+    tested: set[str] = set(done)
     ev = _search(ctx, a["question"], a.get("keywords") or [], allowed, doc_sens)
     cands = ev["passages"][:depth["chunks"]]
     rank = {p["id"]: i for i, p in enumerate(ev["passages"])}
     why = dict(ev.get("why") or {})
-    log_fn(rid, "検索", f"「{a['title']}」: 段落 {len(cands)} 件（{' + '.join(ev.get('via') or []) or '該当なし'}）")
-    next_q = ""
+    again = sum(1 for c in cands if c["id"] in done)
+    log_fn(rid, "検索", f"「{a['title']}」: 段落 {len(cands)} 件（{' + '.join(ev.get('via') or []) or '該当なし'}）"
+           + (f"・止まる前に読めた {again} 件は読み直さない" if again else ""))
+    next_q = str(a.get("next_q") or "") if resume else ""
+    if resume:
+        res["missing"] = str(a.get("missing") or "")
 
     def run_batch(batch: list[dict], round_: int, follow: bool) -> dict:
         got = _extract(caller, r, a, batch, known, follow)
         res["calls"] += 1
         tested.update(c["id"] for c in batch)
+        if not got["error"]:
+            mark_read(rid, a["id"], batch, round_, caller.model)
+        else:
+            res["unread"] = res.get("unread", 0) + len(batch)
         kept, dropped = _save_facts(rid, a["id"], got, rank, why, round_)
         res["facts"] += kept
         res["dropped"] += dropped
@@ -1397,20 +1631,25 @@ def research_aspect(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
         if got["error"]:
             msg += f"・読み取れなかった: {got['error'][:80]}"
         log_fn(rid, "追加の検索" if follow else "抜き出し", msg)
-        patch_aspect(rid, a["id"], facts=res["facts"], chunks=len(tested), calls=res["calls"])
+        patch_aspect(rid, a["id"], facts=res["facts"], chunks=len(tested), calls=res["calls"],
+                     unread=res.get("unread", 0))
         return got
 
     bs = batch_size()
-    for i in range(0, len(cands), bs):
+    first = [c for c in cands if c["id"] not in done]
+    for i in range(0, len(first), bs):
         if res["calls"] >= allowance:
             res["cut"] = True
             break
-        got = run_batch(cands[i:i + bs], 0, False)
+        got = run_batch(first[i:i + bs], 0, False)
         if got["missing"] or got["query"]:
             res["missing"], next_q = got["missing"], got["query"]
         elif not got["error"]:
             res["missing"], next_q = "", ""
-    for n in range(depth["followups"]):
+        patch_aspect(rid, a["id"], next_q=next_q, missing=res["missing"])
+    start_round = int(a.get("rounds") or 0) if resume else 0
+    res["rounds"] = start_round
+    for n in range(start_round, depth["followups"]):
         if not next_q:
             break
         if res["calls"] >= allowance:
@@ -1431,6 +1670,7 @@ def research_aspect(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
         res["rounds"] = n + 1
         res["missing"] = got["missing"] if (got["missing"] or not got["error"]) else res["missing"]
         next_q = got["query"] if got["query"] and got["query"] != prev else ""
+        patch_aspect(rid, a["id"], rounds=res["rounds"], next_q=next_q, missing=res["missing"])
     res["chunks"] = len(tested)
     return res
 
@@ -1441,13 +1681,17 @@ def _target_facts(rid: str, name: str, item: str | None = None) -> list[dict]:
 
 
 def research_target(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: Caller, allowance: int, *,
-                    items: list[str], keep: bool = False, sent: set[str] | None = None, log_fn=log) -> dict:
+                    items: list[str], keep: bool = False, sent: set[str] | None = None, log_fn=log,
+                    resume: bool = False) -> dict:
     """比較表の対象 1 つを調べる: 「対象 + 項目」の組ごとに検索して段落を集め（LLM なし）、対象・項目・値・引用を
     抜き出す。抜き出しにはすべての対象を渡すので、同じ段落は調査の中で 1 回だけ LLM に渡す（sent）。
-    空の項目が残れば、その項目で追加の検索。keep=True（項目を足した追調査）は、これまでの事実を消さない。"""
+    空の項目が残れば、その項目で追加の検索。keep=True（項目を足した追調査）は、これまでの事実を消さない。
+    resume=True（止まった・再起動で途中だった対象の続き。v0.24.0）も事実を消さず、読めた段落（呼ぶ側が sent に入れる）は
+    読み直さない。"""
     depth = DEPTHS.get(r["depth"]) or DEPTHS["standard"]
-    if not keep:
-        db.write("DELETE FROM research_facts WHERE research_id=? AND aspect=?", (rid, a["id"]))   # 途中から再開したとき
+    if not keep and not resume:
+        db.write("DELETE FROM research_facts WHERE research_id=? AND aspect=?", (rid, a["id"]))
+        clear_reads(rid, a["id"])
     sent = sent if sent is not None else set()
     name = a["title"]
     res = {"facts": 0, "dropped": 0, "chunks": 0, "calls": 0, "missing": "", "cut": False, "rounds": 0}
@@ -1492,6 +1736,11 @@ def research_target(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
         got = _extract(caller, r, a, batch, known, follow, items=items)
         res["calls"] += 1
         tested.update(c["id"] for c in batch)
+        if got["error"]:
+            sent.difference_update(c["id"] for c in batch)     # 読めなかった段落は、ほかの対象・続きからで読む
+            res["unread"] = res.get("unread", 0) + len(batch)
+        else:
+            mark_read(rid, a["id"], batch, round_, caller.model)
         fresh = []
         for f in got["facts"]:
             d = f["data"]
@@ -1511,7 +1760,8 @@ def research_target(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
         if got["error"]:
             msg += f"・読み取れなかった: {got['error'][:80]}"
         log_fn(rid, "追加の検索" if follow else "抜き出し", msg)
-        patch_aspect(rid, a["id"], facts=len(_target_facts(rid, name)), chunks=len(tested), calls=res["calls"])
+        patch_aspect(rid, a["id"], facts=len(_target_facts(rid, name)), chunks=len(tested), calls=res["calls"],
+                     unread=res.get("unread", 0))
         return got
 
     bs = batch_size()
@@ -1780,6 +2030,8 @@ def research_external(rid: str, r: dict, a: dict, cfg: dict, materials: list[str
         batch = chunks[i:i + bs]
         got = _extract(caller, r, a, batch, known, False, items=items)
         res["calls"] += 1
+        if not got["error"]:
+            mark_read(rid, a["id"], batch, 0, caller.model)
         kept, dropped = _save_facts(rid, a["id"], got, rank, {}, 0)
         res["facts"] += kept
         res["dropped"] += dropped
@@ -2059,6 +2311,8 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
                 out.append(f"「{a['title']}」: {a['missing']}")
             if a.get("cut"):
                 out.append(f"「{a['title']}」: LLM の回数の上限のため、調べる段落を減らしました")
+            if a.get("halted"):
+                out.append(f"「{a['title']}」: LLM が止まったため、途中までに集めた事実で書きました")
             if a.get("web_note"):
                 out.append(f"「{a['title']}」: {a['web_note']}"
                            + ("。社内の資料だけで書きました" if a.get("web") and not a.get("web_facts") else ""))
@@ -2843,8 +3097,15 @@ def run(rid: str, runner: "Runner") -> None:
     ids = set(job.get("aspects") or []) if job else None
     budget = int(job.get("base") or 0) + int(job.get("allot") or 0) if job else r["budget"]
     resumed = r["status"] == "running"
-    update(rid, status="running", started_at=r["started_at"] or db.now(), profile=prof, sensitivity=sens)
-    log(rid, "再開" if resumed else "調べ直し" if job else "開始",
+    finish = bool((r.get("pause") or {}).get("finish"))        # 止まった調査の［ここまでで書く］
+    # 途中だった観点（止まった・再起動の前に調べていた）は、読めた段落と事実を残して続きから（v0.24.0）
+    resume_ids = {a["id"] for a in r["plan"].get("aspects") or [] if a.get("status") in ("running", "paused")}
+    continued = any(a.get("status") == "paused" for a in r["plan"].get("aspects") or [])
+    update(rid, status="running", started_at=r["started_at"] or db.now(), profile=prof, sensitivity=sens,
+           finished_at=None)
+    if finish:
+        log(rid, "執筆", "止まったところまでに集めた事実で書きます")
+    log(rid, "再開" if resumed else "続きから" if continued else "調べ直し" if job else "開始",
         (f"{job.get('label')}・この分の上限 {job.get('allot')} 回・" if job else "")
         + f"{'ローカル' if prof == 'local' else 'クラウド'} LLM・上限 {budget} 回（使用済み {r['calls']} 回）"
         + ("・社外秘を含むためローカルだけで処理" if sens != "public" else ""))
@@ -2862,8 +3123,11 @@ def run(rid: str, runner: "Runner") -> None:
     items = list(r["plan"].get("items") or [])
     job_items = [job["item"]] if job.get("kind") == "item" and job.get("item") else None
     sent_chunks: set[str] = set()         # 比較表: 調査の中で LLM に渡した段落（同じ段落は 1 回だけ）
+    if form == "compare" and resume_ids:
+        sent_chunks.update(reads_of(rid))   # 続きから: 止まる前に読めた段落は、どの対象でも読み直さない
+    halted: dict | None = None
     try:
-        materials = prepare_materials(rid, r, cfg, web_on, check)
+        materials = prepare_materials(rid, r, cfg, web_on, check) if not finish else []
         aspects = r["plan"].get("aspects") or []
         for idx, a0 in enumerate(aspects):
             if ids is not None and a0["id"] not in ids:
@@ -2872,6 +3136,12 @@ def run(rid: str, runner: "Runner") -> None:
             a = next((x for x in plan_now if x["id"] == a0["id"]), a0)
             if a.get("status") in ("done", "skipped"):
                 continue
+            if finish:                     # ［ここまでで書く］: 残りは読まずに、集めた事実で書く
+                n_have = (len(_target_facts(rid, a["title"])) if form == "compare"
+                          else sum(1 for f in facts_of(rid) if f["aspect"] == a["id"]))
+                patch_aspect(rid, a["id"], status="done", halted=True, facts=n_have)
+                continue
+            resume = a["id"] in resume_ids
             if a.get("skip"):
                 patch_aspect(rid, a["id"], status="skipped")
                 continue
@@ -2885,7 +3155,7 @@ def run(rid: str, runner: "Runner") -> None:
             allowance = max(0, free // max(1, len(rest)))
             if free > 0 and allowance == 0:
                 allowance = 1
-            patch_aspect(rid, a["id"], status="running", started=db.now())
+            patch_aspect(rid, a["id"], status="running", started=db.now(), **({} if resume else {"unread": 0}))
 
             def check_aspect(aid=a["id"]) -> None:
                 check()
@@ -2897,13 +3167,15 @@ def run(rid: str, runner: "Runner") -> None:
             try:
                 if form == "compare":
                     res = research_target(rid, r, a, ctx, allowed, doc_sens, caller, allowance,
-                                          items=job_items or items, keep=bool(job_items), sent=sent_chunks)
+                                          items=job_items or items, keep=bool(job_items), sent=sent_chunks,
+                                          resume=resume)
                 else:
-                    res = research_aspect(rid, r, a, ctx, allowed, doc_sens, caller, allowance)
+                    res = research_aspect(rid, r, a, ctx, allowed, doc_sens, caller, allowance, resume=resume)
                 if ext_of.get(a["id"]):
                     ext_allow = min(ext_per, max(0, caller.left - writing - (ext_rest - ext_per)))
                     if ext_allow > 0:
-                        got = research_external(rid, r, a, cfg, materials, caller, ext_allow, web_on, items=job_items)
+                        got = research_external(rid, r, a, cfg, materials, caller, ext_allow, web_on, items=job_items,
+                                                skip=set(reads_of(rid, a["id"])) if resume else None)
                         res["facts"] = res.get("facts", 0) + got["facts"]
                         res["calls"] = res.get("calls", 0) + got["calls"]
                     else:
@@ -2931,8 +3203,18 @@ def run(rid: str, runner: "Runner") -> None:
             if a.get("status") == "running":
                 patch_aspect(rid, a["id"], status="stopped" if not job else "done")
         log(rid, "中止", f"{job.get('label') or '調査'}を中止しました（集めた事実で報告書を作ります）")
+    except Paused as pz:
+        halted = pz.info
     if warnings != r["warnings"]:
         update(rid, warnings=warnings)
+    # 事実が 1 件も無く、LLM の失敗があった: 空の報告書を書かずに止める（執筆の回数も使わない）
+    if halted is None and not stopped and not finish and caller.failures and caller.last_failure \
+            and not job and not facts_of(rid):
+        halted = dict(caller.last_failure, count=len(caller.streak) or caller.failures, empty=True)
+    if halted is not None:
+        _pause_research(rid, halted, used=caller.used)
+        return
+    caller.pause_on = False                       # 執筆では止めない（書けない節は事実の一覧で埋める）
     if not stopped:
         log(rid, "執筆", f"報告書を書きます（残り {caller.left} 回）")
     if job:
@@ -2941,7 +3223,7 @@ def run(rid: str, runner: "Runner") -> None:
         w = list(done["warnings"])
         if stopped:
             w.append(f"{job.get('label') or '調べ直し'}は途中で中止しました（集めた事実で節を作りました）")
-        update(rid, status="done", job={}, finished_at=db.now(), warnings=list(dict.fromkeys(w)))
+        update(rid, status="done", job={}, finished_at=db.now(), warnings=list(dict.fromkeys(w)), pause={})
         log(rid, "完了", f"{job.get('label') or '調べ直し'}: 事実 {done['stats'].get('facts', 0)} 件・"
             f"LLM {caller.used - int(job.get('base') or 0)} 回（上限 {job.get('allot')} 回）")
         return
@@ -2949,7 +3231,7 @@ def run(rid: str, runner: "Runner") -> None:
     done = get(rid)
     _save_version(rid, 1, base_docs, calls=caller.used)       # 第 1 版（範囲の文書は調査を始めたときのもの）
     _set_version(rid, 1)
-    update(rid, status="stopped" if stopped else "done", finished_at=db.now())
+    update(rid, status="stopped" if stopped else "done", finished_at=db.now(), pause={})
     log(rid, "完了" if not stopped else "中止",
         f"事実 {done['stats'].get('facts', 0)} 件・出典 {done['stats'].get('sources', 0)} 件・LLM {caller.used} 回")
 
@@ -2962,6 +3244,8 @@ def _job_ready(rid: str) -> dict:
         raise LookupError("調査が見つかりません")
     if r["status"] in ACTIVE:
         raise ValueError("調査中・順番待ちのあいだは調べ直せません")
+    if r["status"] == "paused":
+        raise ValueError("止まっている調査があります。［続きから］か［ここまでで書く］で終えてから使ってください")
     if not r["report"]:
         raise ValueError("報告書ができてから調べ直せます")
     r = ensure_body(r)
@@ -3523,6 +3807,11 @@ def run_update(rid: str, r: dict, runner: "Runner", cfg: dict) -> None:
     except Stopped:
         _abort_update(rid, f"{job.get('label')}を中止しました（報告書は第 {frm} 版のままです）")
         return
+    except Paused as pz:      # LLM の失敗が続いた: 新しい事実を消して前の版のまま（直してから、もう一度更新する）
+        info = pause_info(pz.info, stage="read")
+        _abort_update(rid, f"{job.get('label')}は止まりました（報告書は第 {frm} 版のままです）。{_pause_line(info)}",
+                      error=True)
+        return
     used = (caller.used - base) if caller else 0
     auto = bool(job.get("auto"))
     with db._write_lock:
@@ -3987,11 +4276,7 @@ def resume() -> int:
         if row["status"] == "planning":
             _start_planning(rid)
         else:
-            r = get(rid)
-            for a in r["plan"].get("aspects") or []:
-                if a.get("status") == "running":
-                    patch_aspect(rid, a["id"], status="waiting")
-            RUNNER.enqueue(rid)
+            RUNNER.enqueue(rid)     # 調べていた観点は running のまま: 読めた段落と事実を残して続きから（v0.24.0）
         n += 1
     return n
 
@@ -4002,6 +4287,10 @@ def progress_of(r: dict) -> float:
     """一覧の小さな進み具合の棒（0〜1）: 観点の調査で 85%、節の執筆で残り。調べ直しは job の観点だけで数える。"""
     if r["status"] in ("done", "stopped", "failed"):
         return 1.0
+    if r["status"] == "paused":
+        aspects = [a for a in r["plan"].get("aspects") or [] if not a.get("skip")] or [None]
+        done = sum(1 for a in aspects if a and a.get("status") in ("done", "skipped"))
+        return round(min(0.85, 0.08 + 0.77 * done / len(aspects)), 3)
     if r["status"] != "running":
         return 0.03 if r["status"] == "planning" else 0.06
     ids = set((r.get("job") or {}).get("aspects") or [])
@@ -4041,6 +4330,7 @@ def summary_row(r: dict, schedule: dict | None = None) -> dict:
             "writing": bool(r["body"].get("draft")) and r["status"] == "running",
             "version": int(r.get("version") or 0), "news": int(r.get("news_count") or 0), "schedule": schedule,
             "template": (r.get("origin") or {}).get("title", "") if (r.get("origin") or {}).get("kind") == "template" else "",
+            "pause": (r.get("pause") or {}).get("reason", "") if r["status"] == "paused" else "",
             "created_at": r["created_at"], "updated_at": r["updated_at"], "finished_at": r["finished_at"]}
 
 

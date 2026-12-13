@@ -619,6 +619,20 @@ select.inline-select { max-width: 100%; }
 .rs-st.st-queued, .rs-st.st-plan { color: var(--accent); border-color: var(--accent); }
 .rs-st.st-done { color: var(--ok); border-color: var(--ok); }
 .rs-st.st-failed { color: var(--ng); border-color: var(--ng); }
+.rs-st.st-paused { color: var(--warn); border-color: var(--warn); border-style: dashed; }
+/* 止まった調査（v0.24.0）: 理由・直し方・続きから */
+.rs-pause { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--warn); border-left-width: 4px;
+  background: #2a2213; border-radius: 10px; margin-bottom: 10px; font-size: 13px; }
+.rs-pause-h { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.rs-pause-h b { color: var(--warn); font-size: 15px; }
+.rs-pause-why, .rs-pause-fix { display: grid; grid-template-columns: 4.5em 1fr; gap: 8px; align-items: baseline; overflow-wrap: anywhere; }
+.rs-pause-k { color: var(--muted); font-size: 12px; }
+.rs-pause-fix .link-btn { margin-left: 6px; white-space: nowrap; }
+.rs-pause .hint { margin: 0; }
+.rs-asp.as-paused > summary .rs-asp-st { color: var(--warn); }
+.rs-field-flash { animation: rs-field-flash 2.4s ease-out; }
+@keyframes rs-field-flash { 0%, 40% { box-shadow: 0 0 0 3px var(--warn); border-color: var(--warn); } 100% { box-shadow: 0 0 0 0 transparent; } }
+@media (prefers-reduced-motion: reduce) { .rs-field-flash { animation: none; outline: 3px solid var(--warn); } }
 .rs-wait { padding: 12px; border: 1px dashed var(--border); border-radius: 10px; color: var(--muted); margin-bottom: 10px; }
 .rs-band { position: sticky; top: -14px; z-index: 3; display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center;
   background: var(--card); padding: 10px 0; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
