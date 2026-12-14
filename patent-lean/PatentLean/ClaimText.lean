@@ -240,40 +240,87 @@ def antecedentIssues (cs : List Claim) : List Issue :=
 
 /-! ### クレームチャート -/
 
+/-- 人の判断による上書き。構成要件は「請求項の番号-その請求項の中での順番」（例：1-4）で指す。 -/
+structure Override where
+  target : String := ""     -- 対象のファイル名（空か * ならすべての対象）
+  claim : Nat
+  index : Nat               -- 1 始まり
+  value : Bool              -- true：あり　false：なし
+  note : String := ""
+  text : String := ""       -- 上書きを書いたときの構成要件の文（食い違いの検出用。空なら確かめない）
+  deriving Repr, Inhabited
+
+def Override.id (o : Override) : String := s!"{o.claim}-{o.index}"
+
 structure ElementResult where
+  id : String := ""
   element : String
   terms : List String
   found : List String
   missing : List String
+  /-- 語の照合による自動判定。 -/
+  auto : Bool
+  /-- 人の判断（あれば）。 -/
+  override : Option Bool := none
+  note : String := ""
+  /-- 上書きを書いたときから構成要件の文が変わっている。 -/
+  stale : Bool := false
+  /-- 最終の判断（人の判断があればそれ、無ければ自動判定）。 -/
   ok : Bool
   deriving Repr, Inhabited
 
-/-- 構成要件 1 つを対象の文章と照らす。語のうち `threshold`％以上が見つかれば「開示あり」とする。 -/
+/-- 構成要件 1 つを対象の文章と照らす。語のうち `threshold`％以上が見つかれば「あり」とする。 -/
 def judgeElement (target : Array Char) (threshold : Nat) (e : String) : ElementResult :=
   let ts := Text.terms e
   let found := ts.filter fun t => Text.containsChars target t.toList.toArray
   let missing := ts.filter fun t => !found.contains t
-  { element := e, terms := ts, found := found, missing := missing
-    ok := !ts.isEmpty && found.length * 100 ≥ threshold * ts.length }
+  let ok := !ts.isEmpty && found.length * 100 ≥ threshold * ts.length
+  { element := e, terms := ts, found := found, missing := missing, auto := ok, ok := ok }
 
 structure ClaimResult where
   claim : Claim
   elements : List ElementResult     -- この請求項が加える構成要件
-  ownOk : Bool                      -- 自分の構成要件がすべて開示あり
-  satisfied : Bool                  -- 請求項として充足（引用先を含めてすべて開示あり）
+  ownOk : Bool                      -- 自分の構成要件がすべて「あり」
+  satisfied : Bool                  -- 請求項として充足（引用先を含めてすべて「あり」）
+  autoSatisfied : Bool              -- 人の判断を入れない場合の充足
   parentsOk : List Nat              -- 充足した引用先
   deriving Repr
 
-/-- 対象 1 件に対するクレームチャート。充足の集計は `Claims.judgeAll` による。 -/
-def chart (cs : List Claim) (target : String) (threshold : Nat := 100) : List ClaimResult :=
+/-- 存在しない構成要件を指している上書き。 -/
+def unknownOverrides (cs : List Claim) (ovs : List Override) : List Override :=
+  ovs.filter fun o =>
+    match cs.find? (·.num == o.claim) with
+    | some c => o.index == 0 || o.index > c.elements.length
+    | none => true
+
+/-- 対象 1 件に対するクレームチャート。
+    構成要件ごとの判断（自動判定、人の判断があればそれ）を決めたあと、
+    請求項ごとの充足は `Claims.judgeAll` で集計する。
+    構成要件は番号（1-4 など）で区別するので、同じ文の構成要件が別の請求項にあっても混ざらない。 -/
+def chart (cs : List Claim) (target : String) (threshold : Nat := 100)
+    (ovs : List Override := []) : List ClaimResult :=
   let t := Text.normChars target
-  let has := fun (e : String) => (judgeElement t threshold e).ok
-  let verdicts := judgeAll has cs
-  cs.map fun c =>
+  let rows : List (Claim × List ElementResult) := cs.map fun c =>
+    (c, (List.range c.elements.length).map fun i =>
+      let r := judgeElement t threshold c.elements[i]!
+      let id := s!"{c.num}-{i + 1}"
+      match ovs.find? (fun o => o.claim == c.num && o.index == i + 1) with
+      | some o =>
+        { r with id := id, override := some o.value, note := o.note, ok := o.value
+                 stale := !o.text.isEmpty && Text.trim (Text.normalize o.text) != r.element }
+      | none => { r with id := id })
+  let byId : List Claim := rows.map fun (c, rs) => { c with elements := rs.map (·.id) }
+  let all := rows.flatMap (·.2)
+  let final := fun (id : String) => ((all.find? (·.id == id)).map (·.ok)).getD false
+  let auto := fun (id : String) => ((all.find? (·.id == id)).map (·.auto)).getD false
+  let verdicts := judgeAll final byId
+  let autoVerdicts := judgeAll auto byId
+  rows.map fun (c, rs) =>
     { claim := c
-      elements := c.elements.map (judgeElement t threshold)
-      ownOk := c.elements.all has
+      elements := rs
+      ownOk := rs.all (·.ok)
       satisfied := lookupOk verdicts c.num
+      autoSatisfied := lookupOk autoVerdicts c.num
       parentsOk := c.parents.filter (lookupOk verdicts) }
 
 end PatentLean.ClaimText

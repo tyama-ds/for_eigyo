@@ -62,7 +62,19 @@ def checks : IO (List (String × Bool)) := do
   let exClaims := ClaimText.parse (← IO.FS.readFile "examples/claims.txt")
   let exProj := projectOfJson (← IO.FS.readFile "examples/patent-atlas-project.json")
   let exLabels := patentsOfCsv (← IO.FS.readFile "examples/patent-labels.csv")
+  let exOverrides ← IO.FS.readFile "examples/overrides.json"
   let stats := Stats.summarize ps
+  -- 人の判断による上書き
+  let target2 := "正極と負極と固体電解質層を備える全固体電池。固体電解質層は酸化物である。接合層を有する。"
+  let satWith := fun (ovs : List ClaimText.Override) =>
+    ((ClaimText.chart cs target2 100 ovs).filter (·.satisfied)).map (·.claim.num)
+  let ovJson := "{\"overrides\": [{\"target\": \"docs/a.txt\", \"id\": \"2-1\", \"judgment\": \"あり\", \"note\": \"段落12\"}, " ++
+    "{\"id\": \"１－２\", \"judgment\": false}, {\"id\": \"3-1\", \"judgment\": null}]}"
+  let ovs := match Render.overridesOfJson ovJson with | .ok o => o | .error _ => []
+  let twin := ClaimText.parse "【請求項1】部材Aを備える、装置。【請求項2】部材Aを備える、装置。"
+  let twinSat := ((ClaimText.chart twin "部材Aを備える装置" 100 [{ claim := 2, index := 1, value := false }]).filter (·.satisfied)).map (·.claim.num)
+  let exported := Render.chartJson 100 [("a.txt", ClaimText.chart cs target2 100 [{ claim := 2, index := 1, value := true, note := "根拠 \"A\"" }])]
+  let reread := match Render.overridesOfJson exported with | .ok o => o | .error _ => []
   let counter := match checkImplies (.const true) (parseQ "A OR B") (parseQ "A AND B") with
     | .counter w => some w
     | _ => none
@@ -116,6 +128,32 @@ def checks : IO (List (String × Bool)) := do
       let has := fun (e : String) => Text.contains e "正極" || Text.contains e "接合層"
       cs.all fun c => lookupOk (judgeAll has cs) c.num == satAlts has (altsOf (expandAll cs) c.num)),
     ("サンプルの請求項", exClaims.length == 5 && (ClaimText.antecedentIssues exClaims).length == 1),
+    -- 人の判断による上書き
+    ("上書きなしは自動判定のまま", satWith [] == [1, 3]),
+    ("「あり」への上書きで従属項が充足に変わる", satWith [{ claim := 2, index := 1, value := true }] == [1, 2, 3]),
+    ("「なし」への上書きは従属項にも及ぶ", satWith [{ claim := 1, index := 2, value := false }] == []),
+    ("択一の片方が残れば従属項は充足のまま",
+      satWith [{ claim := 2, index := 1, value := true }, { claim := 5, index := 1, value := true }] == [1, 2, 3, 5]),
+    ("上書きで変わった請求項が分かる",
+      ((ClaimText.chart cs target2 100 [{ claim := 1, index := 2, value := false }]).filter
+        fun r => r.satisfied != r.autoSatisfied).map (·.claim.num) == [1, 3]),
+    ("同じ文の構成要件でも請求項ごとに別々に上書きできる", twinSat == [1]),
+    ("上書きの JSON を読む（全角の番号・true/false・null は読み飛ばす）",
+      ovs.map (fun o => (o.target, o.claim, o.index, o.value)) == [("docs/a.txt", 2, 1, true), ("", 1, 2, false)]),
+    ("上書きの対象はファイル名でも合う",
+      ovs.map (Render.overrideApplies "x/a.txt") == [true, true] && ovs.map (Render.overrideApplies "b.txt") == [false, true]),
+    ("読めない判断はエラー", (Render.overridesOfJson "{\"overrides\": [{\"id\": \"1-1\", \"judgment\": \"たぶん\"}]}").toOption.isNone),
+    ("読めない番号はエラー", (Render.overridesOfJson "{\"overrides\": [{\"id\": \"1\", \"judgment\": \"あり\"}]}").toOption.isNone),
+    ("存在しない構成要件への上書きを見つける",
+      (ClaimText.unknownOverrides cs [{ claim := 9, index := 1, value := true }, { claim := 1, index := 9, value := true },
+        { claim := 1, index := 1, value := true }]).map (·.id) == ["9-1", "1-9"]),
+    ("構成要件の文が変わった上書きに気づく",
+      ((ClaimText.chart cs target2 100 [{ claim := 1, index := 1, value := true, text := "古い文" }]).flatMap
+        fun r => r.elements.filter (·.stale)).map (·.id) == ["1-1"]),
+    ("書き出したチャートを読み戻せる",
+      reread.map (fun o => (o.target, o.id, o.value, o.note)) == [("a.txt", "2-1", true, "根拠 \"A\"")]),
+    ("サンプルの上書き",
+      match Render.overridesOfJson exOverrides with | .ok o => o.length == 2 | .error _ => false),
     -- 語の取り出し
     ("語：指示語と接続の漢字を外す", Text.terms "前記正極及び当該負極を備える" == ["正極", "負極"]),
     ("語：動詞の語幹を外す", Text.terms "電池モジュールを複数備える" == ["電池モジュール"]),

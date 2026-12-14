@@ -29,8 +29,10 @@ jobs:
           lake exe patent-lean query atlas examples/patent-atlas-project.json --out atlas.txt
           lake exe patent-lean claims check examples/claims.txt --against examples/prior-art-1.txt --out chart.txt
           lake exe patent-lean spec examples/spec.txt --out spec.txt
+          lake exe patent-lean claims check examples/claims.txt --against examples/prior-art-2.txt --overrides examples/overrides.json --out override.txt
           lake exe patent-lean stats examples/patent-labels.csv --out stats.txt
           grep -q "v3 は v2 より狭い式です" atlas.txt
-          grep -q "全構成要件が見つかった請求項：1" chart.txt
+          grep -q "全構成要件が「あり」の請求項：1" chart.txt
           grep -q "ニオブ酸リチウム" spec.txt
+          grep -q "上書きで結論が変わった請求項：1（非充足→充足）、3（非充足→充足）" override.txt
           grep -q "件数 72" stats.txt
