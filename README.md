@@ -36,6 +36,7 @@ Patent Atlas は初回に専用の仮想環境と依存パッケージを準備�
 | [mycel/](mycel/) | Mycel — ローカルの Markdown フォルダを、つながるノートに。[[リンク]]・バックリンク・グラフ・全文検索・デイリーノート・テンプレート、ノートに質問（RAG）・要約・リンク候補の AI 機能（OpenAI 互換 / Azure OpenAI）。共有に備えたプラグイン機構つき（標準ライブラリのみ） |
 | [launcher/](launcher/) | App Portal — 上記アプリ群を呼び出す窓口 |
 | [patent-atlas/](patent-atlas/) | Patent Atlas — IPC・Fターム候補の選択、特許CSVの可視化と要不要判定、学習・LLM判定からの検索式更新、探索ラボと統括ワークフロー、収束グラフ（Python + HTML/JS、ローカルLLM対応） |
+| [patent-lean/](patent-lean/) | Patent Lean — Lean 4（定理証明支援系）で書いた特許分析の CLI。検索式の同値・包含・矛盾・冗長を証明つきで判定、請求項の引用関係とクレームチャート、明細書全文の点検（サポート・符号・記載項目）、特許一覧の集計。Patent Atlas の書き出し（JSON / CSV）をそのまま読む（外部ライブラリなし） |
 
 Research Atlas をポータルから使う場合は、最初に
 [専用仮想環境と依存パッケージを準備](launcher/README.md)してください。

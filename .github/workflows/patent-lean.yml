@@ -1,0 +1,36 @@
+# patent-lean のビルド（＝定理の検査）とテスト。Lean 4 のツールチェーンは lean-toolchain の版を使う。
+name: patent-lean tests
+
+on:
+  push:
+    paths: ["patent-lean/**", ".github/workflows/patent-lean.yml"]
+  pull_request:
+    paths: ["patent-lean/**", ".github/workflows/patent-lean.yml"]
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (proof check) + lake test
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: patent-lean
+          use-mathlib-cache: false
+      - name: CLI smoke test
+        working-directory: patent-lean
+        shell: bash
+        run: |
+          lake exe patent-lean query atlas examples/patent-atlas-project.json --out atlas.txt
+          lake exe patent-lean claims check examples/claims.txt --against examples/prior-art-1.txt --out chart.txt
+          lake exe patent-lean spec examples/spec.txt --out spec.txt
+          lake exe patent-lean stats examples/patent-labels.csv --out stats.txt
+          grep -q "v3 は v2 より狭い式です" atlas.txt
+          grep -q "全構成要件が見つかった請求項：1" chart.txt
+          grep -q "ニオブ酸リチウム" spec.txt
+          grep -q "件数 72" stats.txt
