@@ -10,6 +10,8 @@ def usage : String := "patent-lean — Lean 4 で特許を分析する
   patent-lean query atlas   <project.json>            Patent Atlas の保存式を点検・採点・版どうしで比較
   patent-lean claims parse  <請求項.txt> [--json]     請求項の引用関係・構成要件・形式の点検
   patent-lean claims check  <請求項> --against <対象.txt>...   クレームチャート（新規性・侵害の一次確認）
+                            [--overrides 上書き.json]  構成要件の「あり／なし」を人の判断で上書き
+                            [--json]                   編集できるチャートを書き出す（上書きの下書き）
   patent-lean claims screen <請求項> --data F [--claim N]      特許一覧から近い文献を探す
   patent-lean spec  <明細書.txt>                      明細書全文の分析（サポート・符号・記載項目）
   patent-lean stats <F> [--json]                      件数の集計（年・出願人・IPC・判定）
@@ -38,6 +40,7 @@ structure Args where
   top : Nat := 10
   threshold : Nat := 100
   claim : Option Nat := none
+  overrides : Option String := none
   json : Bool := false
 
 def parseArgs (args : List String) : Except String Args := do
@@ -57,6 +60,11 @@ def parseArgs (args : List String) : Except String Args := do
       let v ← needValue x rest
       rest := rest.tail!
       a := { a with data := some v }
+      mode := ""
+    else if x == "--overrides" then
+      let v ← needValue x rest
+      rest := rest.tail!
+      a := { a with overrides := some v }
       mode := ""
     else if x == "--out" then
       let v ← needValue x rest
@@ -153,10 +161,27 @@ def run (args : List String) : IO String := do
       if a.against.isEmpty then throw (IO.userError "--against <対象.txt> を 1 つ以上指定してください。")
       let cs ← readClaims f
       if cs.isEmpty then throw (IO.userError "請求項が見つかりません。")
-      let mut out := s!"クレームチャート（語の一致率 {a.threshold}% 以上で「あり」）\n\n"
+      let ovs ← match a.overrides with
+        | some p => liftE (Render.overridesOfJson (← readText p))
+        | none => pure []
+      let unknown := ClaimText.unknownOverrides cs ovs
+      if !unknown.isEmpty then
+        throw (IO.userError s!"上書きが指す構成要件がありません：{"、".intercalate (unknown.map (·.id))}（claims parse で番号を確かめてください）")
+      let mut charts : List (String × List ClaimText.ClaimResult) := []
       for t in a.against do
-        out := out ++ Render.chartReport cs t (← readText t) a.threshold ++ "\n"
-      pure (out ++ Render.note ++ "\n")
+        let mine := ovs.filter (Render.overrideApplies t)
+        charts := charts ++ [(t, ClaimText.chart cs (← readText t) a.threshold mine)]
+      if a.json then pure (Render.chartJson a.threshold charts)
+      else
+        let used := ovs.filter fun o => a.against.any (Render.overrideApplies · o)
+        let unused := ovs.filter fun o => !(a.against.any (Render.overrideApplies · o))
+        let head := if ovs.isEmpty then "" else s!"・人の判断 {used.length} 件を反映"
+        let mut out := s!"クレームチャート（語の一致率 {a.threshold}% 以上で「あり」{head}）\n\n"
+        for (t, rs) in charts do
+          out := out ++ Render.chartReport t rs ++ "\n"
+        if !unused.isEmpty then
+          out := out ++ s!"△ 今回の対象に当てはまらない上書きが {unused.length} 件あります（対象：{"、".intercalate (Text.dedup (unused.map (·.target)))}）。\n\n"
+        pure (out ++ Render.note ++ "\n")
     | _ => throw (IO.userError "claims check <請求項> --against <対象.txt>... の形で指定してください。")
   | "claims" :: "screen" :: rest =>
     let a ← liftE (parseArgs rest)

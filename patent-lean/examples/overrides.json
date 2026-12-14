@@ -1,0 +1,8 @@
+{
+  "overrides": [
+    {"target": "prior-art-2.txt", "id": "1-4", "judgment": "あり",
+     "note": "本文の段落 0021 に硫化物固体電解質を用いる変形例の記載（要約には無い）"},
+    {"target": "prior-art-1.txt", "id": "1-3", "judgment": "なし",
+     "note": "固体電解質層は電極の間ではなく側面に配置されている"}
+  ]
+}

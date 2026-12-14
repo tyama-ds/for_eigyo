@@ -16,6 +16,8 @@
                             （独立項が非充足なら、その従属項は検討するまでもなく非充足）
   ・`novel_child`         … 引用する請求項がどの文献にも開示されていなければ、従属項も開示されていない
   ・`judge_mono`          … 対象の特徴が増えても、充足していた請求項は充足のまま
+  ・`judgeAll_mono`       … 構成要件の判断を「なし」から「あり」に変えても（人の上書きを含む）、
+                            充足だった請求項が非充足に変わることはない
 -/
 namespace PatentLean.Claims
 
@@ -182,6 +184,23 @@ theorem judge_mono (has has' : String → Bool) (env env' : List (Nat × Bool)) 
   rcases h.2 with h0 | ⟨p, hp, hok⟩
   · exact Or.inl h0
   · exact Or.inr ⟨p, hp, henv p hok⟩
+
+/-- オールエレメントルールは、備える構成要件が増える向きに単調。 -/
+theorem satAlts_mono (has has' : String → Bool) (alts : List (List String))
+    (hle : ∀ e, has e = true → has' e = true) (h : satAlts has alts = true) :
+    satAlts has' alts = true := by
+  simp only [satAlts, List.any_eq_true, List.all_eq_true] at h ⊢
+  obtain ⟨a, ha, hall⟩ := h
+  exact ⟨a, ha, fun e he => hle e (hall e he)⟩
+
+/-- 請求項全体について：構成要件の判断を「なし」から「あり」に変えても、
+    充足だった請求項が非充足に変わることはない。
+    （逆向きに読めば、「あり」を「なし」に変えても、非充足だった請求項が充足に変わることはない。） -/
+theorem judgeAll_mono (has has' : String → Bool) (cs : List Claim) (n : Nat)
+    (hle : ∀ e, has e = true → has' e = true) (h : lookupOk (judgeAll has cs) n = true) :
+    lookupOk (judgeAll has' cs) n = true := by
+  rw [judgeAll_eq_expand] at h ⊢
+  exact satAlts_mono has has' _ hle h
 
 /-! ### 表示・順位づけ用 -/
 

@@ -208,31 +208,118 @@ def claimsOfJson (text : String) : Except String (List Claim) := do
       elements := jstrs c "elements"
       text := jstr c "text" }
 
-def chartReport (cs : List Claim) (targetName target : String) (threshold : Nat) : String := Id.run do
-  let rs := ClaimText.chart cs target threshold
+/-! ### 人の判断による上書き -/
+
+private def baseName (path : String) : String :=
+  ((path.split fun c => c == '/' || c == '\\').toList.map (·.toString)).getLast?.getD path
+
+/-- 上書きの `target` が、この対象を指しているか（空・* はすべての対象。ファイル名だけでも一致）。 -/
+def overrideApplies (target : String) (o : ClaimText.Override) : Bool :=
+  o.target.isEmpty || o.target == "*" || o.target == target || baseName o.target == baseName target
+
+private def judgmentOf (j : Json) : Except String (Option Bool) :=
+  match j with
+  | .null => pure none
+  | .bool b => pure (some b)
+  | .str s =>
+    let t := Text.trim (Text.normalize s)
+    if ["あり", "有", "有り", "yes", "y", "true", "○", "〇", "充足", "開示あり"].contains t then pure (some true)
+    else if ["なし", "無", "無し", "no", "n", "false", "×", "非充足", "開示なし"].contains t then pure (some false)
+    else if ["", "auto", "自動", "未判断"].contains t then pure none
+    else throw s!"判断「{s}」を読めません。「あり」か「なし」で書いてください。"
+  | _ => throw "判断は「あり」か「なし」（または true / false）で書いてください。"
+
+private def overrideOfJson (target : String) (j : Json) : Except String (Option ClaimText.Override) := do
+  let id := jstr j "id"
+  let judgment := match j.getObjVal? "judgment" with | .ok v => v | .error _ => Json.null
+  match ← judgmentOf judgment with
+  | none => return none
+  | some v =>
+    match ((Text.normalize id).splitOn "-").map (fun s => (Text.trim s).toNat?) with
+    | [some c, some i] =>
+      return some { target := target, claim := c, index := i, value := v, note := jstr j "note", text := jstr j "text" }
+    | _ => throw s!"構成要件の番号「{id}」を読めません。「1-4」（請求項1 の 4 番目）のように書いてください。"
+
+/-- 上書きのファイルを読む。次のどちらの形でもよい。
+    ・`{"overrides": [{"target": "対象.txt", "id": "1-4", "judgment": "あり", "note": "…"}]}`
+    ・`claims check --json` が書き出したチャート（`judgment` を書き換えたもの） -/
+def overridesOfJson (text : String) : Except String (List ClaimText.Override) := do
+  let j ← (Json.parse text).mapError fun e => s!"JSON を読めません：{e}"
+  let flat ← (jarr j "overrides").toList.filterMapM fun o => overrideOfJson (jstr o "target") o
+  let nested ← (jarr j "targets").toList.mapM fun t =>
+    (jarr t "claims").toList.mapM fun c =>
+      (jarr c "elements").toList.filterMapM fun e => overrideOfJson (jstr t "target") e
+  if (j.getObjVal? "overrides").toOption.isNone && (j.getObjVal? "targets").toOption.isNone then
+    throw "overrides も targets もありません。"
+  return flat ++ nested.flatten.flatten
+
+private def q (s : String) : String := (Json.str s).compress
+
+/-- 編集できるチャート（JSON）。`judgment` を「あり」「なし」に書き換えて `--overrides` に渡す。 -/
+def chartJson (threshold : Nat) (charts : List (String × List ClaimText.ClaimResult)) : String := Id.run do
+  let mut out := "{\n"
+  out := out ++ s!"  \"threshold\": {threshold},\n"
+  out := out ++ "  \"how_to\": \"judgment を あり / なし に書き換え、note に根拠を書いて、claims check の --overrides に渡します。null は自動判定のまま。\",\n"
+  out := out ++ "  \"targets\": [\n"
+  let ts := charts.map fun (name, rs) =>
+    let cs := rs.map fun r =>
+      let es := r.elements.map fun e =>
+        let jv := match e.override with
+          | some true => "\"あり\""
+          | some false => "\"なし\""
+          | none => "null"
+        let miss := ", ".intercalate (e.missing.map q)
+        s!"        \{\"id\": {q e.id}, \"judgment\": {jv}, \"note\": {q e.note}, \"auto\": {e.auto}, \"missing\": [{miss}],\n         \"text\": {q e.element}}"
+      s!"      \{\"num\": {r.claim.num}, \"satisfied\": {r.satisfied}, \"elements\": [\n" ++ ",\n".intercalate es ++ "\n      ]}"
+    s!"    \{\"target\": {q name}, \"claims\": [\n" ++ ",\n".intercalate cs ++ "\n    ]}"
+  out := out ++ ",\n".intercalate ts ++ "\n  ]\n}\n"
+  return out
+
+def chartReport (targetName : String) (rs : List ClaimText.ClaimResult) : String := Id.run do
+  let word := fun (b : Bool) => if b then "あり" else "なし"
   let mut out := s!"━━ 対象：{targetName} ━━\n"
   for r in rs do
     let c := r.claim
     let own := (r.elements.filter (·.ok)).length
     let mark := if r.satisfied then "● 充足" else "○ 非充足"
-    out := out ++ s!"請求項{c.num}　{mark}（自分の構成要件 {own} / {r.elements.length}）\n"
+    let changed := if r.satisfied != r.autoSatisfied then
+      s!"　※人の判断により {if r.autoSatisfied then "充足 → 非充足" else "非充足 → 充足"}" else ""
+    out := out ++ s!"請求項{c.num}　{mark}（自分の構成要件 {own} / {r.elements.length}）{changed}\n"
     if !c.parents.isEmpty then
       if r.parentsOk.isEmpty then
         let which := if c.parents.length == 1 then s!"請求項{joinNums c.parents} を" else s!"請求項{joinNums c.parents} のどれも"
         out := out ++ s!"  引用する{which}充足しないため、この請求項も充足しません（定理 not_judge_child）。\n"
       else
         out := out ++ s!"  引用する請求項のうち充足：請求項{joinNums r.parentsOk}\n"
-    for i in [0:r.elements.length] do
-      let e := r.elements[i]!
+    for e in r.elements do
       let m := if e.ok then "✓" else "✗"
-      let miss := if e.missing.isEmpty then "" else s!"　見つからない語：{"、".intercalate e.missing}"
-      out := out ++ s!"  {m} {c.num}-{i + 1}  {e.element}{miss}\n"
+      let miss := if e.missing.isEmpty then "" else s!"見つからない語：{"、".intercalate e.missing}"
+      match e.override with
+      | none =>
+        out := out ++ s!"  {m} {e.id}  {e.element}{if miss.isEmpty then "" else "　" ++ miss}\n"
+      | some v =>
+        let autoPart := if v == e.auto then "自動判定と同じ"
+          else s!"自動判定は「{word e.auto}」{if miss.isEmpty then "" else "。" ++ miss}"
+        out := out ++ s!"  {m} {e.id}  {e.element}\n"
+        out := out ++ s!"        人の判断：{word v}（{autoPart}）{if e.note.isEmpty then "" else "　メモ：" ++ e.note}\n"
+        if e.stale then
+          out := out ++ "        △ 上書きを書いたときから構成要件の文が変わっています。判断を見直してください。\n"
   let sat := rs.filter (·.satisfied)
+  let overridden := rs.flatMap fun r => r.elements.filter (·.override.isSome)
+  let flipped := rs.filter fun r => r.satisfied != r.autoSatisfied
   out := out ++ "\nまとめ\n"
   if sat.isEmpty then
-    out := out ++ "  充足する請求項はありません（どの請求項にも、見つからない構成要件があります）。\n"
+    out := out ++ "  充足する請求項はありません（どの請求項にも、「なし」の構成要件があります）。\n"
   else
-    out := out ++ s!"  全構成要件が見つかった請求項：{joinNums (sat.map (·.claim.num))}\n"
+    out := out ++ s!"  全構成要件が「あり」の請求項：{joinNums (sat.map (·.claim.num))}\n"
+  if !overridden.isEmpty then
+    out := out ++ s!"  人の判断で上書きした構成要件：{overridden.length} 件（{"、".intercalate (overridden.map (·.id))}）\n"
+    if flipped.isEmpty then
+      out := out ++ "  上書きで結論が変わった請求項はありません。\n"
+    else
+      out := out ++ s!"  上書きで結論が変わった請求項：{"、".intercalate (flipped.map fun r =>
+        s!"{r.claim.num}（{if r.satisfied then "非充足→充足" else "充足→非充足"}）")}\n"
+  if !sat.isEmpty then
     out := out ++ "  新規性の検討ではこの文献が各構成要件を実際に開示しているか、侵害の検討では対象が各構成要件を実際に備えるかを、原文で確かめてください。\n"
   return out
 
