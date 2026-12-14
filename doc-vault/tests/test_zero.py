@@ -7,6 +7,8 @@
   - 取り込みと相談（モック LLM + 実 HTTP サーバー）: 索引は LLM を呼ばずに作る・選んで使うで GraphRAG Zero を
     選ぶと点数で関連を確かめ（LLM は回答の 1 回だけ）、基準未満の段落を資料から外す・自動では使わない・
     文書を足すと索引を作り直す・相談先の文書だけを候補にする
+  - 効き目の評価（zeroeval.py）: 相談の履歴の質問と段落から作った質問で、教師の採点（RAG Orchestrator の学習と
+    同じ指示文）と固定の重み・学習した重みの判定を比べる。学習はしない・社外秘の段落はローカル LLM だけで採点する
 """
 from __future__ import annotations
 
@@ -29,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("DOCVAULT_QUIET", "1")
 
 import mock_llm  # noqa: E402
-from docvault import config, db, ragopts, zerocore, zeroindex  # noqa: E402
+from docvault import config, db, ragopts, zerocore, zeroeval, zeroindex  # noqa: E402
 from docvault.indexer import INDEXER  # noqa: E402
 from docvault.retrieval import INDEX  # noqa: E402
 
@@ -257,6 +259,84 @@ class TestZeroInDocVault(unittest.TestCase):
         if zeroindex.ZERO.thread:
             zeroindex.ZERO.thread.join(30)
         self.assertFalse(self.api("/api/zero")["index"]["building"])
+
+    # ---- 効き目の評価
+    def run_eval(self, **body):
+        before_calls = len(mock_llm.ZLEARN_CALLS)
+        start = len(mock_llm.REQUESTS)
+        r = self.api("/api/zero/eval", dict({"questions": 6, "history": True}, **body))
+        self.assertNotIn("error", r)
+        zeroeval.RUN.thread.join(60)
+        st = self.api("/api/zero")["eval"]
+        self.assertFalse(st["running"])
+        self.assertEqual(st["error"], "", st["log"])
+        sent = self.chat_calls(mock_llm.REQUESTS[start:])
+        return st["result"], sent, mock_llm.ZLEARN_CALLS[before_calls:]
+
+    def test_07_eval_with_fixed_weights_only(self):
+        self.api("/api/zero/reset", {})
+        r, sent, tasks = self.run_eval()
+        self.assertEqual(set(r["metrics"]), {"fixed"})               # 学習した重みが無ければ固定の重みだけ
+        self.assertEqual(r["verdict"]["level"], "info")
+        self.assertGreaterEqual(r["questions"]["history"], 1)        # 相談の履歴の質問を使う
+        self.assertGreaterEqual(r["questions"]["synthetic"], 1)      # 段落から作った質問も使う
+        self.assertEqual(r["prompt"], zerocore.PROMPT_VERSION)       # 学習と同じ採点の基準
+        self.assertEqual(len(sent), len(tasks))                       # 呼んだ LLM は質問作りと採点だけ
+        self.assertEqual(r["calls"], len(tasks))
+        self.assertIn("grade", tasks)
+        m = r["metrics"]["fixed"]
+        self.assertIsNotNone(m["f2"])
+        self.assertIsNotNone(m["source"])                             # 作った質問の元の段落を残せたか
+        self.assertNotIn("pairs_detail", r)
+        self.assertFalse((db.DATA_DIR / "zero" / "weights.json").exists())   # 評価で重みは変えない（学習しない）
+
+    def test_08_eval_compares_learned_weights(self):
+        self.api("/api/zero/weights", {"weights": weights_doc(threshold=0.97)})   # 厳しすぎる重み
+        try:
+            r, _, _ = self.run_eval()
+        finally:
+            self.api("/api/zero/reset", {})
+        self.assertEqual(set(r["metrics"]), {"fixed", "learned"})
+        f, l = r["metrics"]["fixed"], r["metrics"]["learned"]
+        self.assertGreaterEqual(l["wrongly_removed"], f["wrongly_removed"])
+        self.assertLessEqual(l["kept_per_question"], f["kept_per_question"])
+        self.assertEqual(r["verdict"]["level"], "bad")
+        self.assertIn("固定の重みに戻す", r["verdict"]["text"])
+        self.assertEqual(r["weights"]["orchestrator"], 0.783)          # RAG Orchestrator での評価も並べる
+        self.assertTrue(r["examples"])                                 # 判定が分かれた段落の例
+        self.assertTrue(all(e["fixed"] != e["learned"] for e in r["examples"]))
+        self.assertIsNotNone(r["compare"])
+
+    def test_09_internal_paragraphs_are_graded_by_local_llm_only(self):
+        cfg = self.api("/api/config")
+        mode = cfg["policy"]["chat_mode"]
+        self.api("/api/config", {"policy": {"chat_mode": "cloud"}})    # 公開の段落はクラウドへ回る設定
+        try:
+            _, sent, _ = self.run_eval(history=False)
+        finally:
+            self.api("/api/config", {"policy": {"chat_mode": mode}})
+        internal = [r["text"][:30] for r in db.query(
+            "SELECT c.text FROM chunks c JOIN documents d ON d.id=c.doc_id WHERE d.sensitivity!='public'")
+            if len(r["text"]) >= 30]
+        models = set()
+        for req in sent:
+            body = json.dumps(req["body"], ensure_ascii=False)
+            models.add(req["body"].get("model"))
+            if any(t in body for t in internal):
+                self.assertEqual(req["body"].get("model"), "local-chat", "社外秘の段落がクラウドへ送られた")
+        self.assertIn("cloud-chat", models)                            # 公開だけの採点はクラウドで
+
+    def test_10_only_one_eval_at_a_time_and_stop(self):
+        mock_llm.DELAY[0] = 0.0
+        r = self.api("/api/zero/eval", {"questions": 20, "history": False})
+        self.assertNotIn("error", r)
+        again = self.api("/api/zero/eval", {"questions": 4})
+        self.assertIn("すでに実行中", again["error"])
+        self.api("/api/zero/eval-stop", {})
+        zeroeval.RUN.thread.join(60)
+        self.assertFalse(self.api("/api/zero")["eval"]["running"])
+        bad = self.api("/api/zero/eval", {"questions": "たくさん"})
+        self.assertIn("数字", bad["error"])
 
 
 if __name__ == "__main__":

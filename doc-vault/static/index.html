@@ -354,6 +354,22 @@
             <button class="btn small" id="zero-rebuild" type="button">索引を作り直す</button>
           </div>
           <div class="hint" id="zero-msg"></div>
+          <div class="zero-eval" id="zero-eval">
+            <div class="field-label">重みの効き目を確かめる（この Doc Vault の段落で）</div>
+            <p class="hint">LLM（教師）が段落を 0〜3 点で採点し、固定の重みと学習した重みのどちらが採点に合うかを比べます（RAG Orchestrator の学習と同じ採点の基準）。
+              学習はしません。質問は相談の履歴と、段落から LLM が作る質問です。社外秘の段落はローカル LLM だけで採点します。</p>
+            <div class="row gap zero-eval-opts">
+              <label class="inline">質問の数 <input type="number" id="zero-eval-n" min="2" max="100" value="20"></label>
+              <label class="inline"><input type="checkbox" id="zero-eval-history" checked> 相談の履歴の質問も使う（半分まで）</label>
+              <span class="hint" id="zero-eval-calls"></span>
+            </div>
+            <div class="row gap">
+              <button class="btn small" id="zero-eval-start" type="button">効き目を確かめる</button>
+              <button class="btn small" id="zero-eval-stop" type="button" style="display:none">止める</button>
+            </div>
+            <div class="hint" id="zero-eval-status"></div>
+            <div id="zero-eval-result"></div>
+          </div>
         </div>
         <div class="field-label" id="graph-mode-label">グラフの作り方（文書ごとに「文書の情報」から別の方式でも作れます）</div>
         <div class="mode-cards" id="graph-mode-cards">

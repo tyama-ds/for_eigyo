@@ -94,6 +94,10 @@ def respond(prompt: str) -> str:
         return decide_choice(prompt)
     if task == "lazy_relevance":
         return lazy_relevance(prompt)
+    if task == "zlearn_grade":
+        return zlearn_grade(prompt)
+    if task == "zlearn_question":
+        return zlearn_question(prompt)
     if task == "research_plan":
         return research_plan(prompt)
     if task == "research_extract":
@@ -151,6 +155,37 @@ def lazy_relevance(prompt: str) -> str:
         best = max(sents, key=lambda x: len(qg & _grams(x)), default="")
         out.append({"i": int(num), "score": score, "sentences": [best.strip()] if score else []})
     return json.dumps({"results": out}, ensure_ascii=False)
+
+
+ZLEARN_CALLS: list[str] = []       # GraphRAG Zero の効き目の評価の呼び出し（grade / question）
+
+
+def zlearn_grade(prompt: str) -> str:
+    """教師の採点（RAG Orchestrator の学習と同じ指示文）: 質問と段落の文字バイグラムの重なりで 0〜3 点。
+
+    段落の本文に「無関係」を含むと 0 点。"""
+    ZLEARN_CALLS.append("grade")
+    q = prompt.split("# 質問", 1)[-1].split("# 段落", 1)[0]
+    qg = _grams(q)
+    body = prompt.split("# 段落", 1)[-1].split("# 出力", 1)[0]
+    parts = re.split(r"^\[(\d+)\] ", body, flags=re.M)
+    out = []
+    for k in range(1, len(parts) - 1, 2):
+        text = parts[k + 1]
+        hit = len(qg & _grams(text)) / max(1, len(qg))
+        score = 0 if "無関係" in text else 3 if hit >= 0.5 else 2 if hit >= 0.3 else 1 if hit >= 0.15 else 0
+        out.append({"i": int(parts[k]), "score": score})
+    return json.dumps({"results": out}, ensure_ascii=False)
+
+
+def zlearn_question(prompt: str) -> str:
+    """段落から質問を作る: 段落に出てくる既知の語について尋ねる（無ければ段落の先頭の語）。"""
+    ZLEARN_CALLS.append("question")
+    body = prompt.split("# 段落", 1)[-1].split("# 出力", 1)[0].strip()
+    names = [n for n, _ in KNOWN_ENTITIES if n in body]
+    head = re.sub(r"\s+", "", body)[:12]
+    q = f"{names[0]}の{head}について教えてください" if names else f"{head}について教えてください"
+    return json.dumps({"question": q}, ensure_ascii=False)
 
 
 RESEARCH_CALLS: list[str] = []     # 調査の呼び出し（タスク名）の記録（テストで上限を確かめる）

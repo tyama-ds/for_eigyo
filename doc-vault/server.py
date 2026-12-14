@@ -429,13 +429,16 @@ def api_graph(qs: dict) -> dict:
 # ---------------------------------------------------------------- GraphRAG Zero（試作）
 
 def api_zero() -> dict:
-    """GraphRAG Zero の索引の状態と、点数の重み（固定 / RAG Orchestrator で学習した重み）。"""
-    from docvault import zeroindex
-    return {"index": zeroindex.ZERO.status(), "weights": zeroindex.weights_info()}
+    """GraphRAG Zero の索引の状態・点数の重み（固定 / RAG Orchestrator で学習した重み）・効き目の評価。"""
+    from docvault import zeroeval, zeroindex
+    return {"index": zeroindex.ZERO.status(), "weights": zeroindex.weights_info(),
+            "eval": zeroeval.RUN.status(),
+            "eval_limits": {"default": zeroeval.QUESTIONS_DEFAULT, "max": zeroeval.QUESTIONS_MAX,
+                            "calls_per_question": zeroeval.estimate_calls(1)}}
 
 
 def api_zero_post(action: str, body: dict) -> dict:
-    from docvault import zeroindex
+    from docvault import zeroeval, zeroindex
     if action == "weights":            # RAG Orchestrator の「重みを書き出す」の JSON を読み込む
         try:
             zeroindex.set_weights(body.get("weights"))
@@ -445,6 +448,16 @@ def api_zero_post(action: str, body: dict) -> dict:
         zeroindex.reset_weights()
     elif action == "rebuild":          # 索引を作り直す（バックグラウンド）
         zeroindex.ZERO.rebuild_async()
+    elif action == "eval":             # 重みの効き目を Doc Vault の段落で確かめる（LLM を使う・学習はしない）
+        try:
+            n = int(body.get("questions") or zeroeval.QUESTIONS_DEFAULT)
+        except (TypeError, ValueError):
+            return {"error": "質問の数は数字で入れてください"}
+        r = zeroeval.RUN.start(n, history=bool(body.get("history", True)))
+        if r.get("error"):
+            return r
+    elif action == "eval-stop":        # 評価を止める（ここまでの採点で集計する）
+        zeroeval.RUN.stop()
     else:
         return {"error": f"知らない操作です: {action}"}
     return api_zero()
