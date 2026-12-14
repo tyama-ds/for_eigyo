@@ -1,0 +1,15 @@
+name = "patent-lean"
+version = "0.1.0"
+defaultTargets = ["patent-lean"]
+testDriver = "tests"
+
+[[lean_lib]]
+name = "PatentLean"
+
+[[lean_exe]]
+name = "patent-lean"
+root = "Main"
+
+[[lean_exe]]
+name = "tests"
+root = "Tests"
