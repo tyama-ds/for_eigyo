@@ -34,47 +34,23 @@ FORMAT, FORMAT_VERSION, FEATURES, FEATURE_VERSION = (zerocore.FORMAT, zerocore.F
                                                      zerocore.FEATURES, zerocore.FEATURE_VERSION)
 PRIOR = zerocore.PRIOR
 sigmoid, predict, validate_weights = zerocore.sigmoid, zerocore.predict, zerocore.validate_weights
-PROMPT_VERSION = "zlearn-grade-v1"   # 採点の指示文の版（変えたら採点し直す）
+# 採点の指示文・応答の読み方・指標も zerocore（Doc Vault の効き目の評価と同じ基準）
+PROMPT_VERSION = zerocore.PROMPT_VERSION   # 採点の指示文の版（変えたら採点し直す）
+GRADE_SYSTEM, GRADE_PROMPT, QUESTION_PROMPT = zerocore.GRADE_SYSTEM, zerocore.GRADE_PROMPT, zerocore.QUESTION_PROMPT
+_f_beta, decision_metrics = zerocore.f_beta, zerocore.decision_metrics
 
-BATCH = 6                 # 1 回の採点で見せる段落の数（LazyGraphRAG と同じ）
+BATCH = zerocore.GRADE_BATCH   # 1 回の採点で見せる段落の数（LazyGraphRAG と同じ）
 PER_QUESTION = 12         # 1 問あたり教師に回す段落の上限
 TOP_PICK = 3              # 今の点数の上位から必ず入れる数
 LOW_PICK = 2              # 下位から抽選する数（判定していない段落を「無関係」とみなさないため）
 BAND = (0.15, 0.60)       # 今の点数がこの範囲なら「判定の境目付近」（Zero の基準は 0.30）
-RELEVANT = 2.0            # 平均点がこれ以上なら「役立つ」
+RELEVANT = zerocore.RELEVANT   # 平均点がこれ以上なら「役立つ」
 SPLIT = 2                 # 採点がこれ以上違えば「割れた」
-PASSAGE_CHARS = 700       # 採点で見せる段落の長さ
+PASSAGE_CHARS = zerocore.PASSAGE_CHARS   # 採点で見せる段落の長さ
 
 L2 = 0.05
 EPOCHS = 400
 LEARNING_RATE = 1.0
-
-GRADE_SYSTEM = "指示された JSON だけを出力してください。"
-GRADE_PROMPT = """[TASK:zlearn_grade]
-次の質問に答えるのに、各段落が役立つかを 0〜3 点で採点してください。
-質問の語が出てくるだけで答えが書かれていない段落は 1 点以下にしてください。
-
-# 質問
-{question}
-
-# 段落
-{passages}
-
-# 出力
-次の JSON だけを出力してください。段落ごとに 1 件、番号の順に。
-{{"results": [{{"i": 1, "score": 0}}]}}
-score: 3 = 質問に直接答えている / 2 = 答えの一部が書いてある / 1 = 話題は同じだが答えは書いていない / 0 = 関係しない"""
-
-QUESTION_PROMPT = """[TASK:zlearn_question]
-次の段落を読んで、この段落に答えが書かれている質問を 1 つ作ってください。
-社内の人が実際に尋ねそうな言い方にし、段落の文をそのまま写さないでください。
-
-# 段落
-{text}
-
-# 出力
-次の JSON だけを出力してください。
-{{"question": "質問"}}"""
 
 _lock = threading.RLock()
 
@@ -190,27 +166,11 @@ def disputed(pair: dict) -> bool:
 
 def parse_grades(text, n: int) -> dict[int, int]:
     """採点の応答 → {段落番号(0 始まり): 点}。"""
-    data = extract_json(text) if isinstance(text, str) else text
-    rows = data.get("results") if isinstance(data, dict) else data
-    out: dict[int, int] = {}
-    if not isinstance(rows, list):
-        return out
-    for k, row in enumerate(rows, 1):
-        if not isinstance(row, dict):
-            continue
-        try:
-            i = int(row.get("i", k)) - 1
-            score = max(0, min(3, int(round(float(row.get("score", 0))))))
-        except (TypeError, ValueError):
-            continue
-        if 0 <= i < n and i not in out:
-            out[i] = score
-    return out
+    return zerocore.grade_rows(extract_json(text) if isinstance(text, str) else text, n)
 
 
 def grade_batch(llm, question: str, texts: list[str]) -> dict[int, int]:
-    passages = "\n\n".join(f"[{i + 1}] {t[:PASSAGE_CHARS]}" for i, t in enumerate(texts))
-    text = llm.chat(GRADE_PROMPT.format(question=question, passages=passages),
+    text = llm.chat(zerocore.grade_prompt(question, texts),
                     system=GRADE_SYSTEM, temperature=0.0, max_tokens=1024)
     return parse_grades(text, len(texts))
 
@@ -260,30 +220,6 @@ def select_candidates(candidates: list[dict], *, source: str | None, chunk_id_of
 
 
 # ---------------------------------------------------------------- 学習と評価
-
-def _f_beta(tp: int, fp: int, fn: int, beta: float = 2.0) -> float:
-    if tp == 0:
-        return 0.0
-    p = tp / (tp + fp)
-    r = tp / (tp + fn)
-    b2 = beta * beta
-    return (1 + b2) * p * r / (b2 * p + r)
-
-
-def decision_metrics(rows: list[tuple[bool, bool]]) -> dict:
-    """(残したか, 役立つか) の組 → 指標。誤除去率 = 役立つ段落のうち外した割合。"""
-    tp = sum(1 for k, r in rows if k and r)
-    fp = sum(1 for k, r in rows if k and not r)
-    fn = sum(1 for k, r in rows if not k and r)
-    tn = sum(1 for k, r in rows if not k and not r)
-    rel = tp + fn
-    return {"pairs": len(rows), "relevant": rel, "kept": tp + fp,
-            "precision": round(tp / (tp + fp), 3) if tp + fp else None,
-            "recall": round(tp / rel, 3) if rel else None,
-            "f2": round(_f_beta(tp, fp, fn), 3),
-            "wrongly_removed": round(fn / rel, 3) if rel else None,
-            "accuracy": round((tp + tn) / len(rows), 3) if rows else None}
-
 
 def best_threshold(scored: list[tuple[float, bool, float]]) -> float:
     """(確率, 役立つか, 重み) から、F2（取りこぼしを重く見る）が最大になるしきい値。"""
@@ -565,7 +501,7 @@ def run_learning(run: LearnRun, *, engine, index: dict, ctx, teacher, checker=No
                 break
             run._set(message=f"質問を作成 {i + 1}/{min(synthetic, len(pool))}")
             try:
-                data = extract_json(teacher.chat(QUESTION_PROMPT.format(text=c["text"][:1200]),
+                data = extract_json(teacher.chat(zerocore.question_prompt(c["text"]),
                                                  system=GRADE_SYSTEM, temperature=0.7, max_tokens=512))
                 calls("teacher")
             except LLMError as e:

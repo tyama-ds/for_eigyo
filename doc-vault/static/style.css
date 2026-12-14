@@ -1312,3 +1312,19 @@ p .rs-f-wrong { margin-left: 6px; }
 /* GraphRAG Zero（試作） */
 .zero-box { margin: 12px 0; padding: 10px 12px; border: 1px dashed var(--border, #ccc); border-radius: 8px; }
 .zero-box .zero-weights { margin: 6px 0; font-size: 13px; line-height: 1.6; }
+.zero-eval { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border, #ccc); }
+.zero-eval .zero-eval-opts { flex-wrap: wrap; align-items: center; margin: 6px 0; }
+.zero-eval label.inline { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap; }
+.zero-eval #zero-eval-n { width: 5.5em; }
+.zero-eval input[type=checkbox] { width: auto; margin: 0; }
+.zero-eval-verdict { margin: 8px 0; padding: 6px 10px; border-radius: 6px; font-size: 13px; line-height: 1.6; border: 1px solid var(--border, #ccc); }
+.zero-eval-verdict.lv-good { border-color: #22c55e; }
+.zero-eval-verdict.lv-bad { border-color: #ef4444; }
+.zero-eval-verdict.lv-even, .zero-eval-verdict.lv-info { border-color: #fde047; }
+.zero-eval-table { border-collapse: collapse; font-size: 13px; margin: 6px 0; }
+.zero-eval-table th, .zero-eval-table td { padding: 3px 10px; border-bottom: 1px solid var(--border, #ccc); text-align: right; }
+.zero-eval-table tbody th { text-align: left; font-weight: normal; }
+.zero-eval-examples { margin-top: 6px; font-size: 13px; }
+.zero-eval-examples li { margin: 6px 0; }
+.zero-eval-examples li.miss { border-left: 3px solid #ef4444; padding-left: 6px; }
+.zero-eval-examples .q { font-weight: bold; }

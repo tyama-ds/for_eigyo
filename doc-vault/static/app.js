@@ -6500,8 +6500,76 @@ function renderZero(z) {
   $("#zero-weights").innerHTML = html + "</div>";
   $("#zero-reset").disabled = !w.active;
   clearTimeout(zeroTimer);
-  if (ix.building) zeroTimer = setTimeout(loadZero, 1500);
+  renderZeroEval(z);
+  if (ix.building || (z.eval || {}).running) zeroTimer = setTimeout(loadZero, 1500);
 }
+// 重みの効き目を Doc Vault の段落で確かめる（教師の LLM の採点と、固定の重み・学習した重みの判定を比べる）
+let zeroEvalPerQ = 4;
+function zeroEvalCalls() {
+  const n = Math.max(2, Math.min(100, parseInt($("#zero-eval-n").value, 10) || 20));
+  $("#zero-eval-calls").textContent = `LLM 約 ${n * zeroEvalPerQ} 回（質問を作る・採点）`;
+}
+function zeroPct(v) { return v == null ? "—" : `${Math.round(v * 1000) / 10}%`; }
+function renderZeroEval(z) {
+  const ev = z.eval || {}, lim = z.eval_limits || {};
+  zeroEvalPerQ = lim.calls_per_question || 4;
+  zeroEvalCalls();
+  $("#zero-eval-start").disabled = !!ev.running;
+  $("#zero-eval-stop").style.display = ev.running ? "" : "none";
+  $("#zero-eval-status").textContent = ev.running
+    ? `⏳ ${ev.phase}${ev.message ? "：" + ev.message : ""}・LLM ${ev.calls} 回`
+    : ev.error ? `❌ ${ev.error}` : "";
+  const r = ev.result;
+  if (!r) { $("#zero-eval-result").innerHTML = ""; return; }
+  const m = r.metrics || {}, f = m.fixed || {}, l = m.learned;
+  const w = r.weights;
+  const col = (fn) => `<td>${fn(f)}</td>` + (l ? `<td>${fn(l)}</td>` : "");
+  const src = (x) => x.source ? `${zeroPct(x.source.kept)}（候補に入った ${zeroPct(x.source.in_candidates)}）` : "—";
+  let html = `<div class="zero-eval-verdict lv-${esc(r.verdict.level)}">${esc(r.verdict.text)}</div>`
+    + `<table class="zero-eval-table"><thead><tr><th></th><th>固定の重み</th>`
+    + (l ? `<th>学習した重み</th>` : "") + `</tr></thead><tbody>`
+    + `<tr><th>教師の採点との一致（F2）</th>${col((x) => x.f2)}</tr>`
+    + `<tr><th>役立つ段落を外した割合</th>${col((x) => zeroPct(x.wrongly_removed))}</tr>`
+    + `<tr><th>残した段落のうち役立つ割合</th>${col((x) => zeroPct(x.precision))}</tr>`
+    + `<tr><th>1 問あたり資料に渡す段落</th>${col((x) => x.kept_per_question ?? "—")}</tr>`
+    + `<tr><th>作った質問の元の段落を残せた割合</th>${col(src)}</tr>`
+    + `</tbody></table>`;
+  if (w && w.orchestrator != null) {
+    html += `<div class="hint">参考: RAG Orchestrator での評価（学習時）は F2 ${w.orchestrator_baseline ?? "?"} → ${w.orchestrator}。`
+      + `比べた重み: ${esc(w.label)}・基準 ${w.threshold}</div>`;
+  }
+  if (r.compare && r.compare.questions) {
+    html += `<div class="hint">質問ごと（役立つ段落のある ${r.compare.questions} 問）: 学習した重みで良くなった ${r.compare.better} 問・`
+      + `悪くなった ${r.compare.worse} 問・同じ ${r.compare.same} 問</div>`;
+  }
+  const q = r.questions || {};
+  html += `<div class="hint">${new Date(r.evaluated_at * 1000).toLocaleString()}・質問 ${q.graded}/${q.total} 問`
+    + `（履歴 ${q.history}・作った ${q.synthetic}）・採点 ${r.pairs} 段落・LLM ${r.calls} 回・採点の基準 ${esc(r.prompt)}`
+    + (r.stale_index ? "・⚠ 索引の作り直し中に評価しました" : "") + `</div>`;
+  if ((r.examples || []).length) {
+    html += `<details class="zero-eval-examples"><summary>判定が分かれた段落（${r.examples.length} 件）</summary><ul>`
+      + r.examples.map((e) => {
+        const miss = e.grade >= 2 && !e.learned;
+        return `<li${miss ? ' class="miss"' : ""}><div class="q">Q. ${esc(e.question)}</div>`
+          + `<div>${esc(e.doc_title)}：${esc(e.text)}…</div>`
+          + `<div class="hint">教師 ${e.grade} 点・固定の重み ${e.fixed ? "残す" : "外す"}・学習した重み ${e.learned ? "残す" : "外す"}`
+          + (miss ? "（⚠ 役立つ段落を外した）" : "") + `</div></li>`;
+      }).join("") + `</ul></details>`;
+  }
+  $("#zero-eval-result").innerHTML = html;
+}
+$("#zero-eval-n").addEventListener("input", zeroEvalCalls);
+$("#zero-eval-start").addEventListener("click", async () => {
+  const n = parseInt($("#zero-eval-n").value, 10) || 20;
+  if (!confirm(`${n} 問で重みの効き目を確かめますか？（LLM 約 ${n * zeroEvalPerQ} 回。社外秘の段落はローカル LLM で採点します）`)) return;
+  const r = await api("/api/zero/eval", { questions: n, history: $("#zero-eval-history").checked });
+  $("#zero-eval-status").textContent = r.error ? `❌ ${r.error}` : "⏳ 始めました";
+  if (!r.error) renderZero(r);
+});
+$("#zero-eval-stop").addEventListener("click", async () => {
+  const r = await api("/api/zero/eval-stop", {});
+  if (!r.error) renderZero(r);
+});
 async function loadZero() { renderZero(await api("/api/zero")); }
 $("#zero-file").addEventListener("change", async (ev) => {
   const file = ev.target.files[0];

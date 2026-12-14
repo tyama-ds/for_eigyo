@@ -96,6 +96,11 @@
   ],
   "log": [
     {
+      "date": "2026-12-13",
+      "summary": "教師の採点の指示文（zlearn-grade-v1）・応答の読み方・指標（F2・誤除去率）を zerocore.py に移し、Doc Vault の「効き目を確かめる」と同じ基準にした（学習の動きは変えていない）",
+      "ref": "#134"
+    },
+    {
       "date": "2026-12-11",
       "summary": "GraphRAG Zero のグラフの作成と段落の関連の手がかり・点数・学習した重みの確認を ragcore/zerocore.py にまとめ、Doc Vault と同じ内容にした（Doc Vault で GraphRAG-Zlearning の重みを読み込めるように。結果は変わらないことを確認）",
       "ref": "#132"
@@ -169,7 +174,7 @@
       "ref": "#43"
     }
   ],
-  "updated": "2026-12-11",
+  "updated": "2026-12-13",
   "images": [
     {
       "file": "images/rag-orchestrator/2026-12-11-zlearning-tab.jpg",
