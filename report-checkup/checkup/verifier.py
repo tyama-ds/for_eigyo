@@ -333,15 +333,23 @@ def _judge_number(llm, tgt: dict, quote: str, vote: dict, *, name: str, sensitiv
 
 def judge_naive(llm, claim_text: str, passages: list[dict], *, sensitivity: str, check_quote: bool,
                 name: str = "main") -> dict:
-    """比較用の素の判定（実験の条件 1・2）。主張と根拠を見せて判定させる。check_quote で引用の照合を足す。"""
+    """比較用の素の判定（実験の条件 1・2）。主張と根拠を見せて判定させる。check_quote で引用の照合を足す。
+
+    {outcome, quote, quote_ok, raw, quote_check}
+      raw         … LLM の答えそのもの（found 支持か反証と答えた / notfound 根拠からは分からないと答えた / unreadable）
+      quote_check … ok 一致 / bad 根拠に無い / none 引用を示さなかった / skip 確かめていない（支持・反証でないとき）
+    """
+    passages = [c for p in passages for c in chunks(p)]         # 見せる範囲と、引用を確かめる範囲を同じにする
     order = list(range(len(passages)))
     data = extract_json(llm.chat(NAIVE.format(passages=_passages(passages, order), claim=claim_text), name=name,
                                  sensitivity=sensitivity, task="naive"))
     verdict = str((data or {}).get("verdict") or "").strip().lower() if isinstance(data, dict) else ""
     vote = {"outcome": verdict if verdict in ("support", "refute", "nei") else "unclear",
-            "quote": str((data or {}).get("quote") or "")[:400] if isinstance(data, dict) else "", "quote_ok": None}
+            "quote": str((data or {}).get("quote") or "")[:400] if isinstance(data, dict) else "", "quote_ok": None,
+            "raw": {"support": "found", "refute": "found", "nei": "notfound"}.get(verdict, "unreadable"), "quote_check": "skip"}
     if vote["outcome"] in ("support", "refute"):
-        vote["quote_ok"] = bool(vote["quote"]) and _find_quote(vote["quote"], passages)[0] >= 0
+        vote["quote_check"] = "none" if not vote["quote"] else "ok" if _find_quote(vote["quote"], passages)[0] >= 0 else "bad"
+        vote["quote_ok"] = vote["quote_check"] == "ok"
         if check_quote and not vote["quote_ok"]:
             vote["outcome"] = "invalid"
     return vote

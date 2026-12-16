@@ -187,6 +187,50 @@ class Conditions(Base):
         self.assertFalse(any("[TASK:rc_compare]" in q["prompt"] for q in mock_llm.REQUESTS))
 
 
+class RelativeTime(Base):
+    """「前年度」「5 年前」のような、今から数えた時点の言い方。"""
+    SITES = "国内の導入事業所は2024年度末に8,700か所となった。5年前は3,100か所であった。"
+
+    def test_previous_year_is_not_refuted_by_a_dated_value(self):
+        """主張は「前年度」、根拠は「2024年度」: 同じ時点か決められないので、反証にも支持にもしない。"""
+        ev = "2024年度の国内出荷台数は12,400台であった。出荷先は自動車と電機が中心である。"
+        r = self.verify(claim("前年度は10,000台であった。", "10,000台", question="前年度の国内出荷台数はいくつですか"), ev,
+                        says("12,400台", "2024年度の国内出荷台数は12,400台であった。"))
+        self.assertEqual((r["verdict"], r["code"]), ("review", "ambiguous"), r["reason"])
+        self.assertIn("時点の言い方", r["reason"])
+
+    def test_years_ago_is_a_time_and_still_compares(self):
+        ok = self.verify(claim("5年前は3,100か所であった。", "3,100か所", item="導入事業所", question="5年前の導入事業所はいくつですか"),
+                         self.SITES, says("3,100か所", self.SITES))
+        self.assertEqual(ok["verdict"], "support", ok["reason"])
+        ng = self.verify(claim("5年前は4,185か所であった。", "4,185か所", item="導入事業所", question="5年前の導入事業所はいくつですか"),
+                         self.SITES, says("3,100か所", self.SITES))
+        self.assertEqual(ng["verdict"], "refute", ng["reason"])
+        self.assertIn("3,100か所", ng["reason"])
+
+    def test_years_ago_does_not_take_the_current_value(self):
+        r = self.verify(claim("5年前は3,100か所であった。", "3,100か所", item="導入事業所", question="5年前の導入事業所はいくつですか"),
+                        "国内の導入事業所は2024年度末に8,700か所となった。", says("8,700か所", "国内の導入事業所は2024年度末に8,700か所となった。"))
+        self.assertNotIn(r["verdict"], ("support", "refute"), r["reason"])
+
+    def test_compared_with_last_year_is_not_a_condition(self):
+        f = B.facts("出荷台数は前年度から24%増えた。")[0]
+        self.assertEqual((f["text"], f["conds"]), ("24%", {}))
+        f = B.facts("前年度の出荷台数は10,000台であった。")[0]
+        self.assertEqual(f["conds"], {"相対": {"前の期"}})
+        self.assertEqual(B.time_of("5年前")["term"], {"5年前"})
+        self.assertEqual([x["text"] for x in B.facts("回収には5年前後かかる。")], ["5年"])       # 「5年前後」は期間
+
+    def test_sentence_without_a_subject_borrows_the_topic(self):
+        """項目の言葉が無い文は、前の文の話題を引き継ぐ。ただし語の重なりだけでは決めず、LLM に確かめる。"""
+        f = B.facts(self.SITES)[-1]
+        self.assertEqual((f["text"], f["borrowed"]), ("3,100か所", True))
+        self.assertIn("導入", f["ctx"])
+        self.assertEqual(f["masked"], "国内の導入事業所は2024年度末に＿となった。5年前は■であった")
+        m = B.match(B.target(claim("5年前は3,100か所であった。", "3,100か所", item="導入事業所")), self.SITES, "3,100か所")
+        self.assertEqual((m["status"], m["ask"]), ("ok", True))
+
+
 class Facts(unittest.TestCase):
     """bind.facts: 文の中の数値を、項目・時点・条件に結び付ける（LLM 0 回）。"""
 

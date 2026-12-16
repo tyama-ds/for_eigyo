@@ -37,7 +37,7 @@ COND = {
     "地域": {"国内": r"国内", "海外": r"海外|国外", "世界": r"世界(?![初一最])|グローバル"},
     "確度": {"予測": r"予測|予想|見通し|見込み|計画値|目標", "実績": r"実績|確定値|確報"},
     "統計": {"平均": r"平均", "中央値": r"中央値", "最大": r"最大|最高", "最小": r"最小|最低"},
-    "相対": {"前の期": rf"(?:前年同期|前年度|前年|前期|昨年度|昨年){_NOT_BASE}", "今の期": r"当期|今期|当年度|今年度|本年度",
+    "相対": {"前の期": rf"(?:前年同期|前年度|前年(?!度|同期)|前期|昨年度|昨年(?!度)){_NOT_BASE}", "今の期": r"当期|今期|当年度|今年度|本年度",
              "次の期": r"来期|翌年度|翌年|来年度|来年"},
     "税": {"税込": r"税込", "税抜": r"税抜|税別"},
     "名実": {"名目": r"名目", "実質": r"実質"},
@@ -45,6 +45,7 @@ COND = {
 _COND_RE = {g: {k: re.compile(rx) for k, rx in members.items()} for g, members in COND.items()}
 _AFTER = (("<", r"未満"), ("<=", r"以下|弱|足らず"), (">", r"超|を超え|を上回"), (">=", r"以上|強|余り|あまり"))
 _BEFORE = ((">=", r"(?:少なくとも|最低でも|at least|more than|over)\s?$"), ("<=", r"(?:最大でも|多くても|最大|up to|less than|under)\s?$"))
+_AGO = re.compile(r"[前後](?![後半期年月日回])")    # 「5年前」「3か月後」（「5年前後」「前半」「前期」などは別）
 _SKIP_UNITS = ("章", "ページ", "号")        # 値として比べない数（章・ページの番号）
 
 
@@ -122,6 +123,10 @@ def _marks(t: str, nums: list[dict], keep_unit: str) -> tuple[list[tuple], list[
         if any(a <= n["start"] < b for a, b in spans):
             continue
         whole = float(n["value"]).is_integer()
+        ago = _AGO.match(t, n["end"]) if n["unit"] in ("年", "か月", "週間", "日") else None
+        if ago:                                                                  # 「5年前」「3か月後」は時点（今から数えた言い方）
+            marks.append(("term", n["start"], ago.end(), n["text"] + ago.group(0)))
+            continue
         digits = re.sub(r"\D", "", n["text"].split("年")[0])
         if n["unit"] in ("年", "") and whole and 1900 <= n["value"] <= 2100 and len(digits) == 4 and "," not in n["text"]:
             marks.append(("year", n["start"], n["end"], int(n["value"])))        # 「2024年度」「2024」
@@ -167,7 +172,7 @@ def facts(text: str, dates: bool = False, keep_unit: str = "") -> list[dict]:
         values = [dict(n, month=next((v for a, v in months.items() if 0 <= a - n["end"] <= 1), None))
                   for n in nums if any(k == "year" and a == n["start"] for k, a, _, _ in marks)]
         marks = [m for m in marks if m[0] == "term"]
-    blank = [(n["start"], n["end"]) for n in nums] + [(a, b) for k, a, b, _ in marks if k != "term"]
+    blank = [(n["start"], n["end"]) for n in nums] + [(a, b) for k, a, b, v in marks if k != "term" or v[-1] in "前後"]
 
     def clean(a: int, b: int, sep: str = " ") -> str:
         """区間の文字列から、数値と年月の表記を抜いたもの。"""
@@ -186,9 +191,11 @@ def facts(text: str, dates: bool = False, keep_unit: str = "") -> list[dict]:
         return got
 
     out = []
+    last = None                                      # 前の文の最後の値（主語の省かれた文が、話題を引き継ぐ）
     for sa, sb in _split(t, _SENT, 0, len(t)):
         mine = [v for v in values if sa <= v["start"] < sb]
         if not mine:
+            last = None if words(clean(sa, sb)) else last
             continue
         clauses = _split(t, _CLAUSE, sa, sb)
         topic = [(a, b) for a, b in clauses if not any(a <= v["start"] < b for v in mine)]
@@ -212,12 +219,19 @@ def facts(text: str, dates: bool = False, keep_unit: str = "") -> list[dict]:
                     " ".join(clean(a, b, sep="") for a, b in topic).strip(" 　:：") or (prev["label"] if prev else "")
                 ctx = own | words(topic_text) | (prev["ctx"] if prev and len(own) <= 1 else set())
                 masked = "".join("■" if x is v else "＿" if isinstance(x, dict) else x for x in _pieces(t, sa, sb, mine))
+                lead = ""
+                if not ctx and last:                 # この文に項目の言葉が無い（「5年前は3,100か所であった。」）: 前の文の話題を引き継ぐ
+                    ctx, label = set(last["ctx"]), label or last["label"]
+                    pa, pb = last["sent"]
+                    lead = "".join("＿" if isinstance(x, dict) else x
+                                   for x in _pieces(t, pa, pb, [u for u in values if pa <= u["start"] < pb])).strip()
                 f = {"text": v["text"], "num": v, "start": v["start"], "end": v["end"], "bound": _bound(t, v),
                      "label": label, "noun": _PARTICLE.sub("", label).strip() or label, "own": own, "ctx": ctx,
-                     "time": time, "time_src": src, "conds": conds, "sent": (sa, sb), "masked": masked.strip(),
-                     "month": v.get("month")}
+                     "time": time, "time_src": src, "conds": conds, "sent": (sa, sb), "masked": (lead + "。" + masked if lead else masked).strip(),
+                     "month": v.get("month"), "borrowed": bool(lead)}
                 out.append(f)
                 prev = f
+        last = prev or last
     return out
 
 
@@ -295,7 +309,29 @@ def _clash(tgt: dict, f: dict) -> list[str]:
         theirs = f["conds"].get(group)
         if theirs and not mine & theirs:
             out.append("別の条件（" + "・".join(sorted(theirs)) + "）")
+    f["vague"] = "" if out or tgt["date"] else _vague(tgt, f)
     return out
+
+
+def _relative(time: dict, conds: dict) -> set[str]:
+    """今から数えた時点の言い方（「前年度」「5年前」など）。"""
+    return set(conds.get("相対") or ()) | {x for x in time["term"] if x[-1] in "前後"}
+
+
+def _vague(tgt: dict, f: dict) -> str:
+    """時点の言い方が、片方は「前年度」「5年前」、もう片方は「2024年度」のように違っていて、同じ時点か決められないときの説明。"""
+    mine, theirs = _relative(tgt["time"], tgt["conds"]), _relative(f["time"], f["conds"])
+    if mine == theirs or (mine and theirs) or (tgt["time"]["year"] & f["time"]["year"]):
+        return ""                                    # 同じ言い方・食い違いは _clash で見ている・年が同じ
+    said = lambda t, rel: "・".join(sorted(_NAMES.get(x, x) for x in rel) or [f"{y}年" for y in sorted(t["year"])])  # noqa: E731
+    if mine and (f["time"]["year"] or f["time_src"] in ("own", "topic")):
+        return f"主張は「{said(tgt['time'], mine)}」、根拠は「{said(f['time'], theirs)}」"
+    if theirs and tgt["time"]["year"]:
+        return f"主張は「{said(tgt['time'], mine)}」、根拠は「{said(f['time'], theirs)}」"
+    return ""
+
+
+_NAMES = {"前の期": "前年・前期", "今の期": "当期", "次の期": "翌年・来期"}
 
 
 def _same_number(a: dict, b: dict) -> bool:
@@ -356,11 +392,14 @@ def match(tgt: dict, text: str, llm_value: str = "") -> dict:
                           "why": f"LLM の答え（{f['text']}）は、引用の中では「{f['noun'][:24]}」の値です"
                                  f"（「{right['noun'][:24]}」の値は {right['text']}）"}
         return out | {"status": "other", "fact": f, "why": f"根拠の引用にあるのは、別の項目（{f['noun'][:24]}）の値です"}
+    if f.get("vague"):
+        return out | {"status": "ambiguous", "fact": f,
+                      "why": f"時点の言い方が違うので、同じ時点の値か決められません（{f['vague']}）"}
     if f["soft"]:
         return out | {"status": "ambiguous", "fact": f,
                       "why": f"根拠の引用の値（{f['text']}）がいつの時点のものか、引用からは決められません（前の値は{f['soft'][2:]}）"}
     cover = lambda want: (len(want & f["ctx"]) / len(want)) if want else 1.0  # noqa: E731
-    sure = cover(tgt["item"]) >= 0.75 and cover(tgt["subject"]) >= 1.0
+    sure = cover(tgt["item"]) >= 0.75 and cover(tgt["subject"]) >= 1.0 and not f.get("borrowed")      # 前の文から借りた話題は、LLM に確かめる
     return out | {"status": "ok", "fact": f, "ask": not sure}
 
 
