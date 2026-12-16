@@ -3,7 +3,9 @@
 層 1 根拠の捏造 … 根拠の一字一句の引用を必須にし、文字列で照合する。一致しない判定は採用しない（プログラム）
 層 2 偽の反証   … 反証にも矛盾箇所の引用を必須にする。示せない反証は「根拠不足」に下げる（プログラム）
 層 3 同調       … 主張を見せず、根拠と質問だけを渡して答えさせ、その答えと主張を突き合わせる（LLM・目隠し）。
-                  数値・日付は、確かめた引用の中の数値と主張の値をプログラムで比べる
+                  数値・日付は、確かめた引用の中で「主張と同じ項目・時点・条件の値」をプログラムが選び（bind.py）、
+                  その値と主張の値を比べる。引用に主張の数字があるだけでは支持にしない。LLM の答えの値が、引用の中で
+                  別の項目・別の時点の値なら「判定できず」にする
 層 4 偽の支持   … 判定を複数回と別モデルで取り、入れ替わる割合（フリップ率）を見る。割れたら「要確認」（LLM と集計）
 
 1 回の判定の結果（outcome）:
@@ -19,6 +21,7 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
+from . import bind as B
 from . import numbers as N
 from . import quotes
 from .textutil import extract_json
@@ -57,6 +60,22 @@ JSON だけを返します: {{"relation": "same"}}
 {a}
 
 # 文 B
+{b}
+"""
+
+SAME = """[TASK:rc_same]
+「主張の項目」と、根拠の文の ■ に入る値が、同じ対象・同じ項目・同じ時点のものかを判定します。値は伏せてあります（＿ は別の値）。
+
+- same: 同じ対象・同じ項目（言い回しの違いだけ。根拠の側で対象が省かれているだけのときも same）
+- different: 別の対象・別の項目・別の時点・別の条件（連結と単体、予測と実績、国内と海外 など）
+- unclear: どちらとも言えない
+
+JSON だけを返します: {{"relation": "same"}}
+
+# 主張の項目
+{a}
+
+# 根拠の文
 {b}
 """
 
@@ -138,15 +157,43 @@ def _claim_value(claim: dict) -> str:
     return value + (unit if unit and unit not in value else "")
 
 
+def _same_item(llm, tgt: dict, fact: dict, *, name: str, sensitivity: str, memo: dict | None) -> str:
+    """語の重なりでは確かめ切れないとき、同じ対象・項目かを LLM に聞く（値は伏せる）。same / different / unclear。"""
+    key = (name, tgt["phrase"], fact["masked"])
+    if memo is not None and key in memo:
+        return memo[key]
+    rel = extract_json(llm.chat(SAME.format(a=tgt["phrase"], b=fact["masked"]), name=name, sensitivity=sensitivity,
+                                temperature=0.0, task="same"))
+    out = str((rel or {}).get("relation") or "").strip().lower() if isinstance(rel, dict) else ""
+    out = out if out in ("same", "different") else "unclear"
+    if memo is not None:
+        memo[key] = out
+    return out
+
+
+def _window(quote: str, hit: list[int] | None, size: int = 400) -> tuple[str, list[int] | None]:
+    """載せる引用（長いときは、比べた値が見える範囲を切り出す）と、その中での値の位置。"""
+    if len(quote) <= size or not hit:
+        return quote[:size], hit if hit and hit[1] <= size else None
+    start = max(0, min(hit[0] - size // 3, len(quote) - size))
+    return quote[start:start + size], [hit[0] - start, hit[1] - start]
+
+
 def judge(llm, claim: dict, passages: list[dict], *, sensitivity: str, name: str = "main",
-          temperature: float = 0.0, rng: random.Random | None = None) -> dict:
-    """目隠しの判定を 1 回（層 1〜3）。{outcome, answer, value, quote, src, model, why}。"""
+          temperature: float = 0.0, rng: random.Random | None = None, memo: dict | None = None) -> dict:
+    """目隠しの判定を 1 回（層 1〜3）。
+
+    {outcome, answer, value, quote, src, model, conn, why, raw, quote_check, bound, hit}
+      raw         … LLM の答えそのものの種類（found / notfound / unreadable）
+      quote_check … 引用の照合（ok 一致 / bad 根拠に無い / none 引用を示さなかった / skip 照合していない）
+      bound       … 引用の中で、主張の項目・時点の値としてプログラムが選んだ数値   hit … その値の、quote の中での位置
+    """
     order = list(range(len(passages)))
     if rng:
         rng.shuffle(order)                      # 繰り返すときは段落の並びを変える
     shown = [passages[i] for i in order]
-    vote = {"outcome": "unclear", "answer": "", "value": "", "quote": "", "src": -1,
-            "model": llm.label(name), "why": ""}
+    vote = {"outcome": "unclear", "answer": "", "value": "", "quote": "", "src": -1, "model": llm.label(name),
+            "conn": name, "why": "", "raw": "unreadable", "quote_check": "skip", "bound": "", "hit": None}
     data = extract_json(llm.chat(BLIND.format(passages=_passages(passages, order), question=claim["question"]),
                                  name=name, sensitivity=sensitivity, temperature=temperature, task="blind"))
     if not isinstance(data, dict):
@@ -155,30 +202,28 @@ def judge(llm, claim: dict, passages: list[dict], *, sensitivity: str, name: str
     vote["answer"] = str(data.get("answer") or "")[:300]
     vote["value"] = str(data.get("value") or "")[:120]
     quote = str(data.get("quote") or "").strip()
-    if data.get("found") is False or str(data.get("found")).lower() == "false" or not quote:
-        vote.update(outcome="nei", why="根拠に答えが書かれていません")
+    if data.get("found") is False or str(data.get("found")).lower() == "false":
+        vote.update(outcome="nei", raw="notfound", why="根拠に答えが書かれていません")
+        return vote
+    vote["raw"] = "found"
+    if not quote:                                # 答えたのに引用を示さない判定も採用しない
+        vote.update(outcome="invalid", quote_check="none", why="LLM が、答えの根拠になる引用を示しませんでした")
         return vote
     at, shown_quote, near = _find_quote(quote, shown)
     if at < 0:                                   # 層 1・2: 引用が根拠に無い判定は採用しない
-        vote.update(outcome="invalid", quote=quote[:300],
+        vote.update(outcome="invalid", quote=quote[:300], quote_check="bad",
                     why="LLM が示した引用が根拠にありません" + (
                         "（近い文はあるが" + {"num": "数字が違う", "neg": "打ち消しが違う"}.get(near["why"], "言い回しが違う") + "）"
                         if near else ""))
         return vote
-    vote.update(quote=shown_quote[:400], src=order[at])
+    vote.update(quote=shown_quote[:400], src=order[at], quote_check="ok")
+    tgt = B.target(claim)
+    if tgt["num"] is not None:                   # 層 3: 数値・日付は、引用の中の「同じ項目・時点の値」と比べる
+        return _judge_number(llm, tgt, shown_quote, vote, name=name, sensitivity=sensitivity, memo=memo)
     when, seen = _years(claim.get("time", "")), _years(shown_quote)
-    if when and seen and not when & seen:        # 別の時点の値と比べて「反証」にしない
+    if when and seen and not when & seen:        # 別の時点の記述と比べて「反証」にしない
         vote.update(outcome="nei", why=f"根拠の引用は別の時点（{'・'.join(sorted(seen))}年）の記述です")
         return vote
-    value = _claim_value(claim)
-    if N.find_numbers(N.nfkc(value)):            # 層 3: 数値・日付は、確かめた引用の数値と主張の値をプログラムで比べる
-        r = N.compare(value, shown_quote)
-        if r == "same":
-            vote.update(outcome="support", why="根拠の引用に、主張と同じ値があります")
-            return vote
-        if r == "different" and (not vote["value"] or N.compare(vote["value"], shown_quote) == "same"):
-            vote.update(outcome="refute", why="根拠の引用の値が、主張の値と違います")
-            return vote
     rel = extract_json(llm.chat(COMPARE.format(a=claim["quote"], b=vote["answer"] or shown_quote), name=name,
                                 sensitivity=sensitivity, temperature=0.0, task="compare"))
     relation = str((rel or {}).get("relation") or "").strip().lower() if isinstance(rel, dict) else ""
@@ -188,6 +233,35 @@ def judge(llm, claim: dict, passages: list[dict], *, sensitivity: str, name: str
         vote.update(outcome="refute", why="根拠から得た答えが、主張と食い違います")
     else:
         vote["why"] = "根拠から得た答えと主張が同じかどうか、判定できません"
+    return vote
+
+
+def _judge_number(llm, tgt: dict, quote: str, vote: dict, *, name: str, sensitivity: str, memo: dict | None) -> dict:
+    """数値・日付の主張: 引用の中で主張に当たる値をプログラムが選び、主張の値と比べる。決められなければ、そう返す。"""
+    m = B.match(tgt, quote, vote["value"])
+    f = m["fact"]
+    if f:
+        vote["bound"] = f["text"]
+        vote["quote"], vote["hit"] = _window(quote, B.locate(quote, f))
+    if m["status"] == "none":
+        vote["why"] = "根拠の引用に、主張の値と比べられる数値がありません"
+    elif m["status"] == "other":
+        vote.update(outcome="nei", why=m["why"])
+    elif m["status"] != "ok":                    # conflict・ambiguous
+        vote["why"] = m["why"]
+    else:
+        rel = _same_item(llm, tgt, f, name=name, sensitivity=sensitivity, memo=memo) if m["ask"] else "same"
+        got = B.compare(tgt, f)
+        if rel == "different":
+            vote.update(outcome="nei", why=f"根拠の引用にあるのは、主張とは別の対象・項目の値です（{f['noun'][:30] or f['text']}）")
+        elif rel != "same":
+            vote["why"] = "根拠の引用の値が、主張と同じ対象・項目のものか、確かめられません"
+        elif got == "same":
+            vote.update(outcome="support", why="根拠の引用で、主張と同じ項目の値が、主張と同じです")
+        elif got == "different":
+            vote.update(outcome="refute", why="根拠の引用の値が、主張の値と違います")
+        else:
+            vote["why"] = f"根拠には「{f['text']}{'以上' if f['bound'][:1] == '>' else '以下' if f['bound'] else ''}」と書かれていて、主張の値と同じとは言えません"
     return vote
 
 
@@ -223,22 +297,27 @@ def verify(llm, claim: dict, units: list[dict], params: dict, *, sensitivity: st
             flip_limit・repeat_temperature
     念入りでは、主のモデルが判定を繰り返すあいだに、別モデルもそれぞれ 1 回ずつ同時に判定する。
     """
+    if claim.get("unsure"):                     # 抜き出しがあいまいな主張は、誤った値で根拠に当てない
+        return {"verdict": "review", "reason": f"主張の抜き出しがあいまいなので、照合していません（{claim['unsure']}）",
+                "votes": [], "flip": None, "evidence": [], "passages": 0}
     passages = retrieve(claim["quote"] + " " + claim.get("question", ""), units)
+    memo: dict = {}
     if not passages:
         return {"verdict": "weak", "reason": "根拠の資料に、この主張に関係する箇所が見つかりません", "votes": [],
                 "flip": None, "evidence": [], "passages": 0}
-    votes = [judge(llm, claim, passages, sensitivity=sensitivity)]
+    votes = [judge(llm, claim, passages, sensitivity=sensitivity, memo=memo)]
     deep = params.get("depth") == "deep" and (params.get("repeat_scope") == "all" or votes[0]["outcome"] == "support")
     notes = []
     if deep:
         rng = random.Random(claim.get("id", ""))
         others = [j for j in params.get("judges") or [] if llm.ready(j)]
         with ThreadPoolExecutor(max_workers=max(1, len(others))) as pool:
-            waiting = [(j, pool.submit(judge, llm, claim, passages, sensitivity=sensitivity, name=j)) for j in others]
+            waiting = [(j, pool.submit(judge, llm, claim, passages, sensitivity=sensitivity, name=j, memo=memo))
+                       for j in others]
             for _ in range(max(1, int(params.get("repeats", 5))) - 1):
                 if cancelled and cancelled():
                     break
-                votes.append(judge(llm, claim, passages, sensitivity=sensitivity, rng=rng,
+                votes.append(judge(llm, claim, passages, sensitivity=sensitivity, rng=rng, memo=memo,
                                    temperature=float(params.get("repeat_temperature", 0.7))))
             for j, job in waiting:
                 try:
@@ -253,15 +332,16 @@ def verify(llm, claim: dict, units: list[dict], params: dict, *, sensitivity: st
     else:
         verdict = OUTCOME_VERDICT[top]
         reason = pick["why"]
-        if top == "refute" and (pick["value"] or pick["answer"]):
+        if top == "refute" and (pick["bound"] or pick["value"] or pick["answer"]):
             mine = _claim_value(claim)
-            reason += f"（根拠は「{pick['value'] or pick['answer']}」" + (f"、主張は「{mine}」" if mine else "") + "）"
+            reason += f"（根拠は「{pick['bound'] or pick['value'] or pick['answer']}」" + (f"、主張は「{mine}」" if mine else "") + "）"
         if flip:
             reason += f"（{len(votes)} 回のうち {detail}）"
     evidence = []
     if pick["src"] >= 0:
         p = passages[pick["src"]]
         evidence.append({"label": p.get("label", ""), "url": p.get("url", ""), "loc": p.get("loc", ""),
-                         "quote": pick["quote"], "answer": pick["answer"], "page": p.get("page")})
+                         "quote": pick["quote"], "answer": pick["answer"], "page": p.get("page"),
+                         "value": pick["bound"], "hit": pick["hit"]})
     return {"verdict": verdict, "reason": reason + ("。" + "。".join(notes) if notes else ""), "votes": votes,
             "flip": flip, "evidence": evidence, "passages": len(passages)}

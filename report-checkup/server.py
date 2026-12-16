@@ -175,13 +175,15 @@ class Handler(BaseHTTPRequestHandler):
             doc_id, rest = p[1], p[2:]
             if not rest:
                 if m == "GET":
-                    doc = store.get(doc_id)             # plan: この資料の区分で使える接続（主のモデルの候補・別モデル）
-                    return self._json(doc | {"plan": config.plan(cfg, doc["meta"].get("sensitivity", "internal"))})
+                    doc = store.get(doc_id)     # plan: 本体と根拠の資料のいちばん厳しい区分で、使える接続・使わない接続
+                    return self._json(doc | {"plan": config.plan(cfg, doc["effective"]["sensitivity"])})
                 if m == "DELETE":
                     store.delete(doc_id)
                     return self._json({"ok": True})
             if rest == ["sources"] and m == "POST":
                 return self._json({"meta": store.add_source(doc_id, (q.get("name") or ["source"])[0], self._body())})
+            if len(rest) == 3 and rest[0] == "sources" and rest[2] == "meta" and m == "POST":
+                return self._json({"meta": store.set_source(doc_id, rest[1], **self._data())})
             if len(rest) == 2 and rest[0] == "sources" and m == "DELETE":
                 return self._json({"meta": store.remove_source(doc_id, rest[1])})
             if rest == ["run"] and m == "POST":

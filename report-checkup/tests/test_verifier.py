@@ -72,7 +72,9 @@ class Layers(unittest.TestCase):
         r = V.verify(self.llm, c, units, STD, sensitivity="internal")
         self.assertEqual(r["verdict"], "weak")
         self.assertIn("別の時点", r["reason"])
-        r = V.verify(self.llm, dict(c, time="2024年度"), units, STD, sensitivity="internal")
+        # 同じ時点の、違う値は反証（0.4.0: 時点は主張の文そのものから読むので、文も 2024年度 にする）
+        same = dict(claim("市場規模は2024年度に640億円であった。", "市場規模（2024年度）はいくつですか", "640億円"), time="2024年度")
+        r = V.verify(self.llm, same, units, STD, sensitivity="internal")
         self.assertEqual(r["verdict"], "refute")
 
     def test_not_in_evidence_is_weak(self):

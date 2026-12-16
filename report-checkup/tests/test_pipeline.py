@@ -53,9 +53,12 @@ class Base(unittest.TestCase):
         self.tmp.cleanup()
 
     def check(self, *, source=False, cfg=None, sensitivity="internal", **params):
+        """source: True = 根拠の資料を足す（入れたときのまま = 社外秘）/ "public" = 足して公開に切り替える。"""
         meta = self.store.create(*samples.sample_report(site(self.wport)), sensitivity)
         if source:
-            self.store.add_source(meta["id"], *samples.sample_source())
+            got = self.store.add_source(meta["id"], *samples.sample_source())
+            if source == "public":
+                self.store.set_source(meta["id"], got["sources"][0]["id"], sensitivity="public")
         self.store.start(meta["id"], cfg or self.cfg, params)
         run = wait(self.store, meta["id"])
         self.assertEqual(run.state, "done", run.error)
@@ -173,7 +176,8 @@ class Sample(Base):
         """公開の資料: 主のモデル（ローカル）が繰り返し、別モデル（alt と Claude の形の接続）も 1 回ずつ判定する。"""
         cfg = make_cfg(self.llm.server_address[1], self.wport, alt=True)
         prof(cfg, "alt")["location"] = "cloud"
-        res, _ = self.check(cfg=cfg, sensitivity="public", depth="deep", repeats=2, repeat_scope="all", web=False, source=True)
+        # 0.4.0 から、根拠の資料は入れたとき社外秘。クラウドの接続を使うには、根拠の資料も公開に切り替える
+        res, _ = self.check(cfg=cfg, sensitivity="public", depth="deep", repeats=2, repeat_scope="all", web=False, source="public")
         judged = [f for f in res["findings"] if f["check"] == "C" and f.get("votes")]
         self.assertTrue(judged)
         self.assertTrue(all([v["model"] for v in f["votes"]] == ["main", "main", "alt"] for f in judged))
@@ -201,15 +205,15 @@ class Sample(Base):
     def test_claude_as_main_and_as_judge(self):
         cfg = make_cfg(self.llm.server_address[1], self.wport)
         claude(cfg, self.llm.server_address[1])
-        res, _ = self.check(cfg=cfg, sensitivity="public", depth="deep", repeats=2, repeat_scope="all", web=False, source=True)
+        res, _ = self.check(cfg=cfg, sensitivity="public", depth="deep", repeats=2, repeat_scope="all", web=False, source="public")
         judged = [f for f in res["findings"] if f["check"] == "C" and f.get("votes")]
         self.assertTrue(judged)
         self.assertTrue(all([v["model"] for v in f["votes"]] == ["main", "main", "Claude"] for f in judged))
         self.assertTrue(any(r["path"] == "/v1/messages" for r in mock_llm.REQUESTS))
         mock_llm.reset()
-        res2, _ = self.check(cfg=cfg, sensitivity="public", web=False, source=True, main="claude")   # Claude が主のモデル
+        res2, _ = self.check(cfg=cfg, sensitivity="public", web=False, source="public", main="claude")   # Claude が主のモデル
         self.assertEqual({r["path"] for r in mock_llm.REQUESTS}, {"/v1/messages"})
-        self.assertEqual(res2["summary"]["verdicts"], self.check(cfg=cfg, sensitivity="public", web=False, source=True)[0]["summary"]["verdicts"])
+        self.assertEqual(res2["summary"]["verdicts"], self.check(cfg=cfg, sensitivity="public", web=False, source="public")[0]["summary"]["verdicts"])
 
     @unittest.skipUnless(HAS_CLAUDE_SDK, "anthropic（公式 SDK）が要ります")
     def test_refused_claim_does_not_stop_the_run(self):
@@ -221,7 +225,7 @@ class Sample(Base):
             mock_llm.CLAUDE_STOP[0] = "refusal" if "2.8年" in claim["quote"] else "end_turn"
             return real(llm, claim, *a, **kw)
         with mock.patch.object(pipeline.verifier, "verify", flaky):
-            res, _ = self.check(cfg=cfg, sensitivity="public", web=False, source=True, main="claude")
+            res, _ = self.check(cfg=cfg, sensitivity="public", web=False, source="public", main="claude")
         got = [f for f in res["findings"] if f["check"] == "C"]
         self.assertTrue(any(f["verdict"] == "unknown" and "断りました" in f["reason"] for f in got), got)
         self.assertTrue(any(f["verdict"] in ("support", "refute") for f in got))      # ほかの主張は照合を続ける
@@ -373,6 +377,9 @@ class Api(unittest.TestCase):
         self.assertEqual(self.call(f"/api/docs/{doc}")[1]["plan"],
                          {"main": "main", "judges": [], "usable": ["main"], "skipped": ["cloud"], "asked": ""})
         self.call(f"/api/docs/{doc}/meta", data={"sensitivity": "public"})
+        got = self.call(f"/api/docs/{doc}")[1]
+        self.assertEqual(got["plan"]["skipped"], ["cloud"])            # 0.4.0: 根拠の資料が社外秘のあいだは、クラウドは使わない
+        self.call(f"/api/docs/{doc}/sources/{got['meta']['sources'][0]['id']}/meta", data={"sensitivity": "public"})
         plan = self.call(f"/api/docs/{doc}")[1]["plan"]
         self.assertEqual((plan["usable"], plan["judges"], plan["skipped"]), (["main", "cloud"], ["cloud"], []))
         code, got = self.call(f"/api/docs/{doc}/run", data={"main": "cloud", "web": False})

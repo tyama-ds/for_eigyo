@@ -28,6 +28,7 @@ NEI_MODELS: set[str] = set()     # 目隠しの判定で「根拠に無い」と
 STRICT_MODELS: set[str] = set()  # max_tokens と温度の指定を受け付けないモデル名（新しい OpenAI のモデルの形）
 CLAUDE_STOP = ["end_turn"]       # Claude の答えの終わり方（refusal・max_tokens にすると本文は空）
 CLAUDE_NO_FALLBACK = [False]     # Claude: fallbacks の指定を HTTP 400 で断る
+OVERRIDE: dict = {}              # テストが答えを決める: {"rc_blind": lambda prompt, model: dict か str か None（None なら既定の答え）}
 _blind = [0]
 SYNONYMS = {"投資回収期間": "payback period"}
 OPINION = re.compile(r"考えられる|見込み|べき|期待|だろう|と思われる|提案")
@@ -53,14 +54,44 @@ def _sentences(text: str) -> list[str]:
     return out
 
 
+def _is_year(n: dict) -> bool:
+    return n["unit"] == "年" and 1900 <= n["value"] <= 2100
+
+
 def _value(sentence: str) -> tuple[str, str]:
-    """(値, 時点)。「2024年度」のような年は時点とし、それ以外の最後の数値を値にする。"""
-    nums = N.find_numbers(N.nfkc(sentence))
-    times = [n for n in nums if n["unit"] == "年" and 1900 <= n["value"] <= 2100]
+    """(値, 時点)。「2024年度」のような年は時点とし、それ以外の最後の数値を値にする。時点は、値の手前でいちばん近い年。"""
+    nums = N.find_numbers(re.sub(r"\[\d+\]", lambda m: " " * len(m.group(0)), N.nfkc(sentence)))
+    times = [n for n in nums if _is_year(n)]
     rest = [n for n in nums if n not in times]
     if rest:
-        return rest[-1]["text"], (times[0]["text"] if times else "")
+        near = [t for t in times if t["start"] < rest[-1]["start"]] or times
+        return rest[-1]["text"], (near[-1]["text"] if near else "")
     return (times[-1]["text"], "") if times else ("", "")
+
+
+def _answer(topic: str, sentence: str, percent: bool) -> str:
+    """質問の項目・時点に当たる値（文に値がいくつもあるとき）。別の年が付いた値は除き、項目の言葉が手前にある値を選ぶ。"""
+    text = re.sub(r"\[\d+\]", lambda m: " " * len(m.group(0)), N.nfkc(sentence))      # 引用の印 [1] は数値ではない
+    nums = N.find_numbers(text)
+    rest = [n for n in nums if not _is_year(n) and (not percent or n["unit"] == "%")]
+    if percent and not rest:
+        return ""
+    if len(rest) < 2:
+        return _value(sentence)[0]
+    asked = set(re.findall(r"(?:19|20)\d{2}", N.nfkc(topic)))
+    item = re.sub(r"[（(][^）)]*[）)]", "", topic).rpartition("の")[2]
+    rows, prev = [], 0
+    for n in rest:
+        label = text[prev:n["start"]]
+        prev = n["end"]
+        years = set(re.findall(r"(?:19|20)\d{2}", label))
+        if asked and years and not asked & years:
+            continue
+        rows.append(((_overlap(item, label), bool(asked & years)), n))
+    if not rows:
+        return _value(sentence)[0]
+    top = max(sc for sc, _ in rows)
+    return [n for sc, n in rows if sc == top][-1]["text"]
 
 
 def extract(prompt: str) -> str:
@@ -83,7 +114,7 @@ def extract(prompt: str) -> str:
         subject, _, item = topic.rpartition("の")
         unit = N.find_numbers(N.nfkc(value))[0]["unit"]
         kind = "date" if unit == "年" and float(N.find_numbers(N.nfkc(value))[0]["value"]) > 1000 else "number"
-        tail = "いつですか" if kind == "date" else "いくつですか"
+        tail = "いつですか" if kind == "date" else "何%ですか" if unit == "%" else "いくつですか"
         claims.append({"quote": s, "kind": kind, "subject": subject or topic, "item": item or topic, "value": value,
                        "unit": unit, "time": when, "question": f"{topic}{'（' + when + '）' if when else ''}は{tail}"})
     if BAD_EXTRACT[0]:
@@ -104,16 +135,35 @@ def _best(prompt: str, question: str) -> tuple[str, float]:
 
 def blind(prompt: str, model: str) -> str:
     question = prompt.split("# 質問", 1)[-1].strip()
-    topic = re.sub(r"は(いくつ|いつ)ですか$", "", question)
-    best, score = _best(prompt, topic)
+    percent = question.endswith("何%ですか")
+    topic = re.sub(r"は(いくつ|いつ|何%)ですか$", "", question)
+    if percent:                                  # 割合を聞かれたら、割合の書かれた文から答える
+        block = prompt.split("# 根拠", 1)[-1].split("# 質問")[0]
+        with_pct = [x for x in _sentences(re.sub(r"^\[\d+\]\s*", "", block, flags=re.M)) if "%" in N.nfkc(x)]
+        item = re.sub(r"[（(][^）)]*[）)]", "", topic)
+        best, score = max(((x, _overlap(item, x)) for x in with_pct), key=lambda r: r[1], default=("", 0.0))
+    else:
+        best, score = _best(prompt, topic)
     _blind[0] += 1
     forced = (NEI_EVERY[0] and _blind[0] % NEI_EVERY[0] == 0) or (ALT_SAYS_NEI[0] and model == "alt-model") \
         or model in NEI_MODELS
-    if score < 0.5 or forced:
+    value = _answer(topic, best, percent) if best else ""
+    if score < 0.5 or forced or not value:
         return json.dumps({"found": False, "answer": "", "value": "", "quote": ""}, ensure_ascii=False)
-    value, _ = _value(best)
     quote = "根拠にはこのように書かれています（作った引用）。" if FAKE_QUOTE[0] else best
     return json.dumps({"found": True, "answer": best, "value": value, "quote": quote}, ensure_ascii=False)
+
+
+def same_item(prompt: str) -> str:
+    """主張の項目と、根拠の文の ■ が同じ対象・項目か（値は伏せられている）。"""
+    a = prompt.split("# 主張の項目", 1)[-1].split("# 根拠の文")[0].strip()
+    b = prompt.split("# 根拠の文", 1)[-1].strip()
+    topic = re.sub(r"[（(][^）)]*[）)]", "", a)
+    names = lambda x: set(re.findall(r"[A-Za-z]+社", N.nfkc(x)))  # noqa: E731
+    if names(topic) and names(b) and not names(topic) & names(b):
+        return json.dumps({"relation": "different"})
+    score = _overlap(topic, b)
+    return json.dumps({"relation": "same" if score >= 0.5 else "different" if score < 0.2 else "unclear"})
 
 
 def compare(prompt: str) -> str:
@@ -150,12 +200,18 @@ def naive(prompt: str) -> str:
 def respond(prompt: str, model: str = "") -> str:
     m = re.search(r"\[TASK:([a-z_]+)\]", prompt)
     task = m.group(1) if m else ""
+    if task in OVERRIDE:
+        got = OVERRIDE[task](prompt, model)
+        if got is not None:
+            return got if isinstance(got, str) else json.dumps(got, ensure_ascii=False)
     if task == "rc_extract":
         return extract(prompt)
     if task == "rc_blind":
         return blind(prompt, model)
     if task == "rc_compare":
         return compare(prompt)
+    if task == "rc_same":
+        return same_item(prompt)
     if task == "rc_naive":
         return naive(prompt)
     return "OK"
@@ -240,6 +296,7 @@ def reset() -> None:
     NAIVE_FAKE_QUOTE[0] = False
     NEI_MODELS.clear()
     STRICT_MODELS.clear()
+    OVERRIDE.clear()
     CLAUDE_STOP[0], CLAUDE_NO_FALLBACK[0] = "end_turn", False
 
 

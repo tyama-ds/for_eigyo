@@ -31,10 +31,54 @@ VERDICT_LABEL = {"support": "支持", "refute": "反証", "nosource": "出典が
 SUMMARY_RE = re.compile(r"要旨|概要|サマリー|まとめ|結論|総括|エグゼクティブ|ポイント|executive summary|abstract|"
                         r"key findings|summary|conclusion", re.I)
 MAX_UPLOAD = 60 * 1024 * 1024
+# 本文の「社外秘」などの記載（公開に切り替える前の確認と、既定が公開のときの取り違えを防ぐのに使う）
+MARK_RE = re.compile(r"社外秘|部外秘|極秘|機密|秘密情報|取扱注意|取り扱い注意|関係者限り|社内限り|社内限定|"
+                     r"confidential|internal use only|do not distribute|proprietary", re.I)
 
 
 class CheckupError(Exception):
     """画面に出す日本語の理由。"""
+
+
+def sens_of(x) -> str:
+    """区分。public だけが公開で、無い・知らない値は社外秘（古い保存データを含む）。"""
+    value = x.get("sensitivity") if isinstance(x, dict) else x
+    return "public" if value == "public" else "internal"
+
+
+def find_marks(texts) -> list[str]:
+    """本文にある「社外秘」などの記載（最初の 3 種類）。"""
+    out: list[str] = []
+    for t in texts:
+        for m in MARK_RE.finditer(t or ""):
+            word = m.group(0) if not m.group(0).isascii() else m.group(0).upper()
+            if word not in out:
+                out.append(word)
+            if len(out) >= 3:
+                return out
+    return out
+
+
+def effective(meta: dict) -> dict:
+    """点検 1 回の扱い = 資料の本体と、根拠の資料すべての中で、いちばん厳しい区分。
+
+    {sensitivity, why: 社外秘として扱う理由になった資料 [{kind: doc / source, id, name}]}
+    """
+    why = [] if sens_of(meta) == "public" else [{"kind": "doc", "id": meta.get("id", ""), "name": meta.get("name", "")}]
+    why += [{"kind": "source", "id": s.get("id", ""), "name": s.get("name", "")}
+            for s in meta.get("sources") or [] if sens_of(s) != "public"]
+    return {"sensitivity": "internal" if why else "public", "why": why}
+
+
+def tidy(meta: dict | None) -> dict | None:
+    """保存した meta を今の形にそろえる（区分の無い古いデータは社外秘）。"""
+    if not meta:
+        return meta
+    meta["sensitivity"] = sens_of(meta)
+    meta.setdefault("marked", [])
+    meta["sources"] = [dict(s, sensitivity=sens_of(s), marked=s.get("marked") or [])
+                       for s in meta.get("sources") or [] if isinstance(s, dict)]
+    return meta
 
 
 def to_pages(got: dict) -> list[dict]:
@@ -151,7 +195,7 @@ class Store:
     def list(self) -> list[dict]:
         out = []
         for d in self.docs.iterdir():
-            meta = self._read(d / "meta.json")
+            meta = tidy(self._read(d / "meta.json"))
             if meta:
                 run = self.runs.get(meta["id"])
                 meta["running"] = bool(run and run.state == "running")
@@ -182,16 +226,27 @@ class Store:
         have = {p["page"] for p in pages}
         total = int(got.get("pages") or len(pages))
         lost = [n for n in range(1, total + 1) if n not in have] if total >= len(pages) and total <= 2000 else []
+        marked = find_marks([name] + [p["text"] for p in pages])
         meta = {"id": doc_id, "name": name, "title": got.get("title") or name, "created": time.time(),
                 "pages": total, "read_pages": len(pages), "unread": lost[:200],
                 "chars": sum(len(p["text"]) for p in pages), "warnings": got.get("warnings") or [],
-                "sensitivity": sensitivity if sensitivity in ("internal", "public") else "internal",
+                # 本文に「社外秘」などの記載があれば、既定が公開でも社外秘として入れる（人が画面で切り替えられる）
+                "sensitivity": "internal" if marked else sens_of(sensitivity), "marked": marked,
                 "sources": [], "last_run": None}
         self._write(d / "pages.json", pages)
         self._write(d / "meta.json", meta)
         return meta
 
+    def _meta(self, d: Path) -> dict:
+        return tidy(self._read(d / "meta.json"))
+
+    def _busy(self, doc_id: str) -> None:
+        run = self.runs.get(doc_id)
+        if run and run.state == "running":
+            raise CheckupError("点検の途中は区分を変えられません（止めるか、終わってから変えてください）")
+
     def add_source(self, doc_id: str, name: str, data: bytes) -> dict:
+        """根拠の資料を足す。区分は社外秘から始める（公開にするのは、人が画面で切り替えたときだけ）。"""
         d = self._dir(doc_id)
         name = os.path.basename(name.replace("\\", "/"))[:160] or "source"
         got = self._extract(name, data)
@@ -200,26 +255,43 @@ class Store:
                  for s in got["sections"] if s["text"].strip()]
         self._write(d / "sources" / f"{sid}.json", {"id": sid, "name": name, "units": units})
         with self._lock:
-            meta = self._read(d / "meta.json")
-            meta["sources"].append({"id": sid, "name": name, "chars": sum(len(u["text"]) for u in units)})
+            meta = self._meta(d)
+            meta["sources"].append({"id": sid, "name": name, "chars": sum(len(u["text"]) for u in units),
+                                    "sensitivity": "internal", "marked": find_marks([name] + [u["text"] for u in units])})
             self._write(d / "meta.json", meta)
         return meta
 
     def remove_source(self, doc_id: str, sid: str) -> dict:
         d = self._dir(doc_id)
         with self._lock:
-            meta = self._read(d / "meta.json")
+            meta = self._meta(d)
             meta["sources"] = [s for s in meta["sources"] if s["id"] != sid]
             self._write(d / "meta.json", meta)
         if re.fullmatch(r"[0-9a-f]{8}", sid or ""):
             (d / "sources" / f"{sid}.json").unlink(missing_ok=True)
         return meta
 
+    def set_source(self, doc_id: str, sid: str, **kw) -> dict:
+        """根拠の資料の区分を変える（internal = 社外秘 / public = 公開）。"""
+        d = self._dir(doc_id)
+        if kw.get("sensitivity") not in ("internal", "public"):
+            raise CheckupError("区分が正しくありません（社外秘か公開）")
+        with self._lock:
+            self._busy(doc_id)
+            meta = self._meta(d)
+            hit = next((s for s in meta["sources"] if s["id"] == sid), None)
+            if not hit:
+                raise CheckupError("根拠の資料が見つかりません")
+            hit["sensitivity"] = kw["sensitivity"]
+            self._write(d / "meta.json", meta)
+        return meta
+
     def set_meta(self, doc_id: str, **kw) -> dict:
         d = self._dir(doc_id)
         with self._lock:
-            meta = self._read(d / "meta.json")
-            if kw.get("sensitivity") in ("internal", "public"):
+            meta = self._meta(d)
+            if kw.get("sensitivity") in ("internal", "public") and kw["sensitivity"] != meta["sensitivity"]:
+                self._busy(doc_id)
                 meta["sensitivity"] = kw["sensitivity"]
             self._write(d / "meta.json", meta)
         return meta
@@ -227,7 +299,8 @@ class Store:
     def get(self, doc_id: str) -> dict:
         d = self._dir(doc_id)
         run = self.runs.get(doc_id)
-        return {"meta": self._read(d / "meta.json"), "pages": self._read(d / "pages.json", []),
+        meta = self._meta(d)
+        return {"meta": meta, "pages": self._read(d / "pages.json", []), "effective": effective(meta),
                 "result": self._read(d / "result.json"), "run": run.public() if run else None}
 
     def delete(self, doc_id: str) -> None:
@@ -283,16 +356,15 @@ class Store:
         d = self.docs / doc_id
         web = None
         try:
-            meta = self._read(d / "meta.json")
-            pages = self._read(d / "pages.json", [])
-            result = run_check(meta, pages, self._companions(d), cfg, run)
+            meta, pages, companions = self._snapshot(d)
+            result = run_check(meta, pages, companions, cfg, run)
             web = result.pop("_web", None)
             state = "cancelled" if run.cancelled() else "done"
             if state == "cancelled":
                 result["summary"]["notes"].insert(0, "点検を途中で止めました（ここまでの結果です）")
             self._write(d / "result.json", result)
             with self._lock:
-                meta = self._read(d / "meta.json")
+                meta = self._meta(d)
                 meta["last_run"] = {"at": time.time(), "state": state, "verdicts": result["summary"]["verdicts"],
                                     "depth": run.params["depth"]}
                 self._write(d / "meta.json", meta)
@@ -306,24 +378,39 @@ class Store:
             if web is not None:
                 web.close()
 
-    def _companions(self, d: Path) -> list[dict]:
-        units = []
-        for f in sorted((d / "sources").glob("*.json")):
-            units += (self._read(f) or {}).get("units", [])
-        return units
+    def _snapshot(self, d: Path) -> tuple[dict, list[dict], list[dict]]:
+        """点検に使う資料を、同じ時点でまとめて読む（区分を決める一覧と、本文を読む一覧を同じものにする）。
+
+        根拠の資料は、meta の一覧に載っているものだけを読む。一覧に無いファイルや、後から足された資料は使わない。
+        """
+        with self._lock:
+            meta = self._meta(d)
+            pages = self._read(d / "pages.json", [])
+            companions = []
+            for s in meta["sources"]:
+                got = self._read(d / "sources" / f"{s['id']}.json") if re.fullmatch(r"[0-9a-f]{8}", s["id"]) else None
+                if not got:
+                    s["lost"] = True               # 一覧にはあるが読めない（区分は一覧のまま数える）
+                    continue
+                companions += [dict(u, origin="companion", source=s["id"]) for u in got.get("units", [])]
+        return meta, pages, companions
 
 
 def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, run: Run) -> dict:
     """点検の本体。{claims, findings, refs, sources, summary, _web}。"""
     p = run.params
-    sens = meta.get("sensitivity", "internal")
+    eff = effective(meta)
+    sens = eff["sensitivity"]       # 本体と根拠の資料のうち、いちばん厳しい区分。LLM への呼び出しは、すべてこの区分で行う
     scope = [pg for pg in pages if not p.get("pages") or pg["page"] in p["pages"]]
     notes: list[str] = []
     use = config.plan(cfg, sens, p.get("main", ""))
     llm = LLM(cfg, use["main"])
     names = lambda ids: "・".join(llm.label(i) for i in ids)  # noqa: E731
     if use["skipped"]:
-        notes.append(f"この資料は社外秘なので、公開の資料だけに使う接続（{names(use['skipped'])}）へは送っていません")
+        notes.append(f"{why_internal(eff)}ので、公開の資料だけに使う接続（{names(use['skipped'])}）へは送っていません")
+    lost = [s["name"] for s in meta.get("sources") or [] if s.get("lost")]
+    if lost:
+        notes.append("根拠の資料を読めませんでした（照合には使っていません）: " + "・".join(lost))
     if use["asked"] and use["main"]:
         notes.append(f"主のモデルに選んだ接続（{llm.label(use['asked'])}）はこの資料に使えないので、{llm.label()} を使いました")
     findings: list[dict] = []
@@ -460,6 +547,8 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
     summary = summarize(findings, claims, scope)
     summary.update(notes=notes, llm_calls=llm.calls, seconds=round(time.time() - run.started),
                    web=web.stats if web else None, extract=stats, params=p,
+                   sensitivity={"effective": sens, "doc": sens_of(meta), "why": eff["why"],
+                                "sources": [{"name": s["name"], "sensitivity": sens_of(s)} for s in meta.get("sources") or []]},
                    models={"main": config.title(llm.profile()) if use["main"] else "",
                            "judges": [config.title(llm.profile(j)) for j in params["judges"]] if p["depth"] == "deep" else [],
                            "skipped": [config.title(llm.profile(j)) for j in use["skipped"]]})
@@ -467,6 +556,17 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
             "sources": {k: {x: v[x] for x in ("status", "url", "title", "route", "note", "label", "downloaded")
                             if x in v} for k, v in src.items()},
             "summary": summary, "finished": time.time(), "_web": web}
+
+
+def why_internal(eff: dict) -> str:
+    """社外秘として扱う理由（画面と注意書きに出す 1 文の頭）。"""
+    doc = any(w["kind"] == "doc" for w in eff["why"])
+    src = [w["name"] for w in eff["why"] if w["kind"] == "source"]
+    if doc and src:
+        return f"この資料と、根拠の資料 {len(src)} 件が社外秘な"
+    if src:
+        return "根拠の資料（" + "・".join(src[:3]) + ("ほか" if len(src) > 3 else "") + "）が社外秘な"
+    return "この資料は社外秘な"
 
 
 def meta_locs(nums: list[int]) -> str:
