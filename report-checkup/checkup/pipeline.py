@@ -1,0 +1,450 @@
+"""点検の流れ（資料の保存・点検の実行・進み具合・結果の集計）。
+
+  取り込み ─▶ A 内部の整合（検算）─▶ 出典の読み取り（番号の対応）─▶ 主張の抜き出し（LLM）
+           ─▶ B 出典の実在（外部の確認）─▶ C 根拠との照合（4 層の検証役）─▶ D 出典の無い断定 ─▶ 集計
+
+判定（verdict）:
+  support 支持 / refute 反証（検算の不一致を含む）/ nosource 出典が実在しない / weak 根拠不足 /
+  review 要確認（判定が割れた・題名が合わない など）/ unknown 確かめられなかった
+
+資料は data/docs/<id>/ に置く（元のファイル・ページの本文・根拠の資料・結果）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from . import claims as C
+from . import config, extract, internal, refs, sources, verifier
+from .llm import LLM, LLMError
+from .web import Web
+
+VERDICTS = ("refute", "nosource", "review", "weak", "unknown", "support")       # 重い順
+VERDICT_LABEL = {"support": "支持", "refute": "反証", "nosource": "出典が実在しない", "weak": "根拠不足",
+                 "review": "要確認", "unknown": "確かめられなかった"}
+SUMMARY_RE = re.compile(r"要旨|概要|サマリー|まとめ|結論|総括|エグゼクティブ|ポイント|executive summary|abstract|"
+                        r"key findings|summary|conclusion", re.I)
+MAX_UPLOAD = 60 * 1024 * 1024
+
+
+class CheckupError(Exception):
+    """画面に出す日本語の理由。"""
+
+
+def to_pages(got: dict) -> list[dict]:
+    """extract の結果をページ（スライド）ごとにまとめる。ページの無い形式は節を順に 1, 2, … とする。"""
+    pages: dict[int, dict] = {}
+    for i, s in enumerate(got["sections"], 1):
+        no = s.get("page") or i
+        p = pages.setdefault(no, {"page": no, "locator": s.get("locator") or f"p.{no}",
+                                  "heading": s.get("heading") or "", "text": ""})
+        p["text"] = (p["text"] + "\n" + s["text"]).strip()
+    return [pages[k] for k in sorted(pages)]
+
+
+def is_summary(page: dict) -> bool:
+    head = (page.get("heading") or "") + "\n" + "\n".join(page["text"].split("\n")[:2])
+    return bool(SUMMARY_RE.search(head[:200]))
+
+
+def summarize(findings: list[dict], claims: list[dict], pages: list[dict]) -> dict:
+    counts = {v: 0 for v in VERDICTS}
+    by_check = {k: {v: 0 for v in VERDICTS} for k in "ABCD"}
+    per_page: dict[int, dict] = {}
+    for f in findings:
+        counts[f["verdict"]] += 1
+        by_check[f["check"]][f["verdict"]] += 1
+        pp = per_page.setdefault(f["page"], {v: 0 for v in VERDICTS})
+        pp[f["verdict"]] += 1
+    claim_f = [f for f in findings if f["check"] in ("C", "D")]
+    checkable = [c for c in claims if c["kind"] in C.CHECKABLE]
+    verified = [f for f in claim_f if f["check"] == "C" and f["verdict"] in ("support", "refute")]
+    page_rows = []
+    for p in pages:
+        pc = per_page.get(p["page"], {})
+        worst = next((v for v in VERDICTS if pc.get(v)), "")
+        page_rows.append({"page": p["page"], "locator": p["locator"], "worst": worst,
+                          "issues": sum(n for v, n in pc.items() if v != "support")})
+    return {"verdicts": counts, "by_check": by_check, "pages": page_rows,
+            "claims": {"total": len(claims), "checkable": len(checkable), "verified": len(verified),
+                       "coverage": round(len(verified) / len(checkable), 3) if checkable else None}}
+
+
+class Run:
+    """1 回の点検の進み具合（画面が数秒おきに読む）。"""
+
+    def __init__(self, params: dict):
+        self.params = params
+        self.state = "running"
+        self.step = "準備"
+        self.done = 0
+        self.total = 0
+        self.log: list[str] = []
+        self.started = time.time()
+        self.llm_calls = 0
+        self.error = ""
+        self._cancel = threading.Event()
+
+    def note(self, msg: str) -> None:
+        self.log.append(time.strftime("%H:%M:%S ") + msg)
+        del self.log[:-80]
+
+    def at(self, step: str, done: int = 0, total: int = 0) -> None:
+        self.step, self.done, self.total = step, done, total
+
+    def cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+    def public(self) -> dict:
+        return {"state": self.state, "step": self.step, "done": self.done, "total": self.total,
+                "log": self.log[-12:], "seconds": round(time.time() - self.started), "llm_calls": self.llm_calls,
+                "error": self.error, "params": self.params}
+
+
+class Store:
+    def __init__(self, data_dir: str | os.PathLike):
+        self.root = Path(data_dir)
+        self.docs = self.root / "docs"
+        self.docs.mkdir(parents=True, exist_ok=True)
+        self.runs: dict[str, Run] = {}
+        self._lock = threading.RLock()
+
+    # ------------------------------------------------------------ 保存
+
+    def _dir(self, doc_id: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{12}", doc_id or ""):
+            raise CheckupError("資料の ID が正しくありません")
+        d = self.docs / doc_id
+        if not d.is_dir():
+            raise CheckupError("資料が見つかりません（消された可能性があります）")
+        return d
+
+    @staticmethod
+    def _read(path: Path, default=None):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return default
+
+    @staticmethod
+    def _write(path: Path, obj) -> None:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def list(self) -> list[dict]:
+        out = []
+        for d in self.docs.iterdir():
+            meta = self._read(d / "meta.json")
+            if meta:
+                run = self.runs.get(meta["id"])
+                meta["running"] = bool(run and run.state == "running")
+                out.append(meta)
+        return sorted(out, key=lambda m: m.get("created", 0), reverse=True)
+
+    def _extract(self, name: str, data: bytes) -> dict:
+        if len(data) > MAX_UPLOAD:
+            raise CheckupError(f"ファイルが大きすぎます（{MAX_UPLOAD // 1024 // 1024} MB まで）")
+        try:
+            got = extract.extract(data, name)
+        except extract.ExtractError as e:
+            raise CheckupError(str(e)) from e
+        except Exception as e:  # noqa: BLE001 - 壊れたファイル
+            raise CheckupError(f"ファイルを読めませんでした: {e}") from e
+        if not got["sections"]:
+            raise CheckupError("文字を取れませんでした（スキャンした画像だけの資料は点検できません）")
+        return got
+
+    def create(self, name: str, data: bytes, sensitivity: str = "internal") -> dict:
+        name = os.path.basename(name.replace("\\", "/"))[:160] or "document"
+        got = self._extract(name, data)
+        pages = to_pages(got)
+        doc_id = uuid.uuid4().hex[:12]
+        d = self.docs / doc_id
+        (d / "sources").mkdir(parents=True)
+        (d / ("file" + os.path.splitext(name)[1].lower())).write_bytes(data)
+        have = {p["page"] for p in pages}
+        total = int(got.get("pages") or len(pages))
+        lost = [n for n in range(1, total + 1) if n not in have] if total >= len(pages) and total <= 2000 else []
+        meta = {"id": doc_id, "name": name, "title": got.get("title") or name, "created": time.time(),
+                "pages": total, "read_pages": len(pages), "unread": lost[:200],
+                "chars": sum(len(p["text"]) for p in pages), "warnings": got.get("warnings") or [],
+                "sensitivity": sensitivity if sensitivity in ("internal", "public") else "internal",
+                "sources": [], "last_run": None}
+        self._write(d / "pages.json", pages)
+        self._write(d / "meta.json", meta)
+        return meta
+
+    def add_source(self, doc_id: str, name: str, data: bytes) -> dict:
+        d = self._dir(doc_id)
+        name = os.path.basename(name.replace("\\", "/"))[:160] or "source"
+        got = self._extract(name, data)
+        sid = uuid.uuid4().hex[:8]
+        units = [{"loc": s.get("locator") or "", "text": s["text"], "label": f"根拠の資料: {name}"}
+                 for s in got["sections"] if s["text"].strip()]
+        self._write(d / "sources" / f"{sid}.json", {"id": sid, "name": name, "units": units})
+        with self._lock:
+            meta = self._read(d / "meta.json")
+            meta["sources"].append({"id": sid, "name": name, "chars": sum(len(u["text"]) for u in units)})
+            self._write(d / "meta.json", meta)
+        return meta
+
+    def remove_source(self, doc_id: str, sid: str) -> dict:
+        d = self._dir(doc_id)
+        with self._lock:
+            meta = self._read(d / "meta.json")
+            meta["sources"] = [s for s in meta["sources"] if s["id"] != sid]
+            self._write(d / "meta.json", meta)
+        if re.fullmatch(r"[0-9a-f]{8}", sid or ""):
+            (d / "sources" / f"{sid}.json").unlink(missing_ok=True)
+        return meta
+
+    def set_meta(self, doc_id: str, **kw) -> dict:
+        d = self._dir(doc_id)
+        with self._lock:
+            meta = self._read(d / "meta.json")
+            if kw.get("sensitivity") in ("internal", "public"):
+                meta["sensitivity"] = kw["sensitivity"]
+            self._write(d / "meta.json", meta)
+        return meta
+
+    def get(self, doc_id: str) -> dict:
+        d = self._dir(doc_id)
+        run = self.runs.get(doc_id)
+        return {"meta": self._read(d / "meta.json"), "pages": self._read(d / "pages.json", []),
+                "result": self._read(d / "result.json"), "run": run.public() if run else None}
+
+    def delete(self, doc_id: str) -> None:
+        d = self._dir(doc_id)
+        run = self.runs.pop(doc_id, None)
+        if run:
+            run._cancel.set()
+        shutil.rmtree(d, ignore_errors=True)
+
+    def mark(self, doc_id: str, finding_id: str, mark: str) -> dict:
+        """人の確かめ（wrong = 誤り / ok = 誤りではない / "" = 取り消し）。記録は基準の見直しに使う。"""
+        if mark not in ("wrong", "ok", ""):
+            raise CheckupError("印が正しくありません")
+        d = self._dir(doc_id)
+        with self._lock:
+            result = self._read(d / "result.json")
+            hit = next((f for f in (result or {}).get("findings", []) if f["id"] == finding_id), None)
+            if not hit:
+                raise CheckupError("指摘が見つかりません")
+            hit["mark"] = mark
+            self._write(d / "result.json", result)
+            with open(self.root / "marks.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps({"at": time.time(), "doc": doc_id, "finding": finding_id, "mark": mark,
+                                    "check": hit["check"], "kind": hit.get("kind"), "verdict": hit["verdict"],
+                                    "flip": hit.get("flip")}, ensure_ascii=False) + "\n")
+        return hit
+
+    # ------------------------------------------------------------ 点検
+
+    def start(self, doc_id: str, cfg: dict, params: dict | None = None) -> dict:
+        self._dir(doc_id)
+        with self._lock:
+            run = self.runs.get(doc_id)
+            if run and run.state == "running":
+                raise CheckupError("この資料は点検の途中です")
+            ck = config.clean({"check": {**cfg["check"], **{k: v for k, v in (params or {}).items()
+                                                              if k in cfg["check"]}}})["check"]
+            ck["web"] = bool((params or {}).get("web", cfg["web"]["enabled"]))
+            pages_only = (params or {}).get("pages")
+            ck["pages"] = sorted({int(x) for x in pages_only if str(x).isdigit()}) if isinstance(pages_only, list) else []
+            run = self.runs[doc_id] = Run(ck)
+        threading.Thread(target=self._run, args=(doc_id, cfg, run), daemon=True).start()
+        return run.public()
+
+    def cancel(self, doc_id: str) -> None:
+        run = self.runs.get(doc_id)
+        if run and run.state == "running":
+            run._cancel.set()
+            run.note("止める指示を受けました（いまの 1 件が終わったら止まります）")
+
+    def _run(self, doc_id: str, cfg: dict, run: Run) -> None:
+        d = self.docs / doc_id
+        web = None
+        try:
+            meta = self._read(d / "meta.json")
+            pages = self._read(d / "pages.json", [])
+            result = run_check(meta, pages, self._companions(d), cfg, run)
+            web = result.pop("_web", None)
+            if run.cancelled():
+                run.state = "cancelled"
+                result["summary"]["notes"].insert(0, "点検を途中で止めました（ここまでの結果です）")
+            else:
+                run.state = "done"
+            self._write(d / "result.json", result)
+            with self._lock:
+                meta = self._read(d / "meta.json")
+                meta["last_run"] = {"at": time.time(), "state": run.state, "verdicts": result["summary"]["verdicts"],
+                                    "depth": run.params["depth"]}
+                self._write(d / "meta.json", meta)
+            run.at("終わり")
+        except Exception as e:  # noqa: BLE001 - 画面に理由を出す
+            run.state = "error"
+            run.error = str(e) if isinstance(e, (CheckupError, LLMError)) else f"点検の途中で失敗しました: {e}"
+            run.note(run.error)
+        finally:
+            if web is not None:
+                web.close()
+
+    def _companions(self, d: Path) -> list[dict]:
+        units = []
+        for f in sorted((d / "sources").glob("*.json")):
+            units += (self._read(f) or {}).get("units", [])
+        return units
+
+
+def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, run: Run) -> dict:
+    """点検の本体。{claims, findings, refs, sources, summary, _web}。"""
+    p = run.params
+    sens = meta.get("sensitivity", "internal")
+    scope = [pg for pg in pages if not p.get("pages") or pg["page"] in p["pages"]]
+    notes: list[str] = []
+    llm = LLM(cfg)
+    findings: list[dict] = []
+
+    run.at("検算（表の合計・増減率）")
+    findings += internal.run(scope)
+    run.note(f"検算: {len(findings)} 件の指摘")
+
+    run.at("出典の読み取り")
+    parsed = refs.parse(pages)
+    in_scope = {pg["page"] for pg in scope}
+    findings += [f for f in refs.missing_numbers(parsed) if f["page"] in in_scope]
+    run.note(f"文献一覧 {len(parsed['refs'])} 件・本文の引用の印 {len(parsed['cites'])} か所・本文の URL {len(parsed['urls'])} 件")
+
+    claims: list[dict] = []
+    stats = {"calls": 0, "dropped": 0, "failed": 0, "leaked": 0, "truncated": False}
+    llm_ok = llm.ready("main")
+    if not llm_ok:
+        notes.append("LLM が設定されていないので、主張の抜き出しと根拠との照合は行っていません（検算と出典の確認だけです）")
+    else:
+        run.at("主張の抜き出し", 0, len(scope))
+
+        def prog(i, n, pg):
+            run.at("主張の抜き出し", i, n)
+            run.llm_calls = llm.calls
+        try:
+            claims, stats = C.extract(llm, scope, sensitivity=sens, per_page=p["per_page"], max_claims=p["max_claims"],
+                                      on_progress=prog, cancelled=run.cancelled)
+        except LLMError as e:
+            llm_ok = False
+            notes.append(f"主張の抜き出しの途中で LLM が止まりました（{e}）。検算と出典の確認だけの結果です")
+        run.llm_calls = llm.calls
+        run.note(f"主張 {len(claims)} 件（本文に無くて捨てた文 {stats['dropped']} 件）")
+        if stats["dropped"]:
+            notes.append(f"LLM が抜き出した文のうち {stats['dropped']} 件は本文に無かったので、主張にしていません")
+        if stats["failed"]:
+            notes.append(f"主張の抜き出しで LLM の答えを読めなかった回が {stats['failed']} 回あります")
+        if stats["truncated"]:
+            notes.append(f"主張が上限（{p['max_claims']} 件）に達したので、後ろのページは抜き出していません")
+        findings += internal.check_cross(claims)
+
+    web = None
+    src: dict[str, dict] = {}
+    if p["web"] and (parsed["refs"] or parsed["urls"]) and not run.cancelled():
+        web = Web(cfg, log=run.note)
+        run.at("出典の確認", 0, len(parsed["refs"]) + len(parsed["urls"]))
+        found, src = sources.verify(web, parsed, limit=cfg["web"]["max_sources"],
+                                    on_progress=lambda i, n, r: run.at("出典の確認", i, n), cancelled=run.cancelled)
+        findings += found
+        run.note(f"出典の確認: {len(found)} 件（HTTP {web.stats['http']} 回・ブラウザ {web.stats['browser']} 回・"
+                 f"ダウンロード {web.stats['download']} 件）")
+    elif not p["web"] and (parsed["refs"] or parsed["urls"]):
+        notes.append("外部の確認を切っているので、出典が実在するか・出典に書かれているかは確かめていません")
+
+    by_num = {r["num"]: r["id"] for r in parsed["refs"] if r["num"] is not None}
+    by_url = {s.get("ref_url"): sid for sid, s in src.items() if s.get("ref_url")}
+    body_units = [{"label": f"この資料 {pg['locator']}", "loc": pg["locator"], "page": pg["page"], "text": t}
+                  for pg in pages if not is_summary(pg) for t in _split(pg["text"])]
+    summary_pages = {pg["page"] for pg in pages if is_summary(pg)}
+    params = {k: p[k] for k in ("depth", "repeats", "repeat_scope", "use_alt", "flip_limit", "repeat_temperature")}
+    todo = [c for c in claims if c["kind"] in C.CHECKABLE]
+    run.at("根拠との照合", 0, len(todo))
+    for i, c in enumerate(todo):
+        if run.cancelled():
+            break
+        run.at("根拠との照合", i, len(todo))
+        ids = [by_num[n] for n in c["cites"] if n in by_num] + [by_url[u] for u in c.get("urls", []) if u in by_url]
+        lost = [n for n in c["cites"] if n not in by_num] if parsed["has_list"] else []
+        statuses = [src.get(sid, {}).get("status") for sid in ids]
+        base = {"check": "C", "kind": c["kind"], "page": c["page"], "start": c["start"], "end": c["end"],
+                "quote": c["quote"], "claim": c["id"], "detail": {"question": c["question"]}}
+        if "missing" in statuses or lost:           # 実在しない出典を引いた主張は、ほかの根拠で照合する前にそう示す
+            what = "・".join(f"[{n}]" for n in (lost or [k for k in c["cites"]
+                                                        if src.get(by_num.get(k), {}).get("status") == "missing"]))
+            findings.append(base | {"check": "D", "verdict": "nosource",
+                                    "reason": f"引用している出典 {what} が実在しません" if not lost
+                                    else f"引用している {what} が文献一覧にありません"})
+            continue
+        cited = [u for sid in ids for u in src.get(sid, {}).get("units", [])]
+        own = body_units if c["page"] in summary_pages else []
+        units = cited + companions + own
+        origin = "・".join(x for x, on in (("出典", cited), ("根拠の資料", companions), ("この資料の本文", own)) if on)
+        base["detail"]["origin"] = origin
+        if units and llm_ok and c["question"]:
+            try:
+                r = verifier.verify(llm, c, units, params, sensitivity=sens, cancelled=run.cancelled)
+            except LLMError as e:
+                llm_ok = False
+                notes.append(f"根拠との照合の途中で LLM が止まりました（{e}）。残りの主張は照合していません")
+                r = None
+            run.llm_calls = llm.calls
+            if r:
+                findings.append(base | {"verdict": r["verdict"], "reason": f"{origin}と照合: {r['reason']}",
+                                        "evidence": r["evidence"], "votes": r["votes"], "flip": r["flip"]})
+                continue
+        if ids or c["cites"]:
+            why = "外部の確認を切っています" if not p["web"] else \
+                "LLM が使えません" if not llm_ok else \
+                "質問を作れませんでした" if not c["question"] and any(src.get(s, {}).get("units") for s in ids) else \
+                "出典の本文を取れませんでした"
+            findings.append(base | {"check": "D", "verdict": "unknown",
+                                    "reason": f"出典は示されていますが、確かめられませんでした（{why}）"})
+        elif c["kind"] in ("number", "date", "name"):
+            findings.append(base | {"check": "D", "verdict": "weak",
+                                    "reason": "出典が示されていません（数値・日付・固有名詞を含む断定）"})
+
+    # 文献一覧に無い番号は、その番号を引いている主張の指摘にまとめる（同じ場所に 2 つ出さない）
+    covered = [(f["page"], f["start"], f["end"] + 14) for f in findings if f["check"] == "D" and f["verdict"] == "nosource"]
+    findings = [f for f in findings if not (f.get("kind") == "cite_missing" and any(
+        pg == f["page"] and a <= f["start"] <= b for pg, a, b in covered))]
+    findings.sort(key=lambda f: (f["page"], f["start"], VERDICTS.index(f["verdict"])))
+    for i, f in enumerate(findings, 1):
+        f.update(id=f"F{i}", mark="")
+        f.setdefault("evidence", [])
+        f.setdefault("detail", {})
+    unread = meta.get("unread") or []
+    if unread:
+        notes.append(f"{len(unread)} ページは文字を取れませんでした（{meta_locs(unread)}。スキャン・画像の可能性）。点検していません")
+    notes += [w for w in meta.get("warnings", []) if "文字が取れません" not in w]
+    lone = refs.uncited(parsed)
+    if lone:
+        notes.append("文献一覧にあるのに本文で引用されていない文献: " + "・".join(f"[{r['num']}]" for r in lone[:20]))
+    summary = summarize(findings, claims, scope)
+    summary.update(notes=notes, llm_calls=llm.calls, seconds=round(time.time() - run.started),
+                   web=web.stats if web else None, extract=stats, params=p,
+                   models={"main": llm.label("main") if llm.ready("main") else "",
+                           "alt": llm.label("alt") if llm.ready("alt") else ""})
+    return {"claims": claims, "findings": findings, "refs": parsed["refs"],
+            "sources": {k: {x: v[x] for x in ("status", "url", "title", "route", "note", "label", "downloaded")
+                            if x in v} for k, v in src.items()},
+            "summary": summary, "finished": time.time(), "_web": web}
+
+
+def meta_locs(nums: list[int]) -> str:
+    return "p." + ", ".join(str(n) for n in nums[:12]) + ("…" if len(nums) > 12 else "")
+
+
+def _split(text: str, size: int = 500) -> list[str]:
+    from .web import _paragraphs
+    return _paragraphs(text.replace("\n", "\n\n"), size)

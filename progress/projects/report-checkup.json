@@ -1,0 +1,103 @@
+{
+  "slug": "report-checkup",
+  "name": "Report Checkup",
+  "path": "report-checkup/",
+  "summary": "受け取った資料（PDF・PowerPoint・Word）のハルシネーション診断。表の合計・増減率の検算、出典（URL・DOI）の実在の確認、主張と根拠の照合を行い、誤りの疑いがある箇所を理由つきで示す。検証役の LLM の作り話は、引用の文字列照合・目隠しの判定・繰り返しと別モデル（回数は画面で指定）で抑える。出典は HTTP で確かめ、届かなければ Selenium で検索サイトを通って開き、ダウンロードのリンクは中身を読む。社外秘はローカル LLM だけで処理。",
+  "status": "active",
+  "phase": "初版（サンプルとモックで確認。実際の LLM・資料での確認はこれから）",
+  "progress": 55,
+  "started": "2026-12-16",
+  "updated": "2026-12-16",
+  "ports": [
+    8770
+  ],
+  "ci": true,
+  "portal": true,
+  "stack": [
+    "Python 標準ライブラリ",
+    "pypdf（任意）",
+    "Selenium（任意）",
+    "ローカルLLM / OpenAI 互換 / Azure OpenAI"
+  ],
+  "milestones": [
+    {
+      "title": "A 検算（表の合計・構成比・増減率・倍率・資料内の食い違い）",
+      "state": "done",
+      "date": "2026-12-16"
+    },
+    {
+      "title": "B 出典の実在（URL・DOI・arXiv・題名検索。HTTP → Selenium の切り替え、ダウンロードの中身の確認）",
+      "state": "done",
+      "date": "2026-12-16"
+    },
+    {
+      "title": "C 根拠との照合（引用の照合・反証にも引用・目隠し・繰り返しと別モデルの 4 層。判定の回数は画面で指定）",
+      "state": "done",
+      "date": "2026-12-16"
+    },
+    {
+      "title": "D 出典の無い断定・実在しない出典の引用",
+      "state": "done",
+      "date": "2026-12-16"
+    },
+    {
+      "title": "画面（判定ごとの件数・照合できた割合・本文のハイライト・指摘カード・人の確かめ）と設定",
+      "state": "done",
+      "date": "2026-12-16"
+    },
+    {
+      "title": "誤りを埋め込んだデータで 4 条件を比べる実験ツール（tools/experiment.py）",
+      "state": "done",
+      "date": "2026-12-16"
+    },
+    {
+      "title": "実際の LLM と実物の資料での確認（偽の支持率・フリップ率の実測、プロンプトの調整）",
+      "state": "todo"
+    },
+    {
+      "title": "実機での通信の確認（Windows・Edge・社内プロキシ、実物の Google / Yahoo! を Selenium で通る経路）",
+      "state": "todo"
+    },
+    {
+      "title": "診断書の書き出し（PDF・Word）と、複数の資料の一括の点検",
+      "state": "todo"
+    },
+    {
+      "title": "日付の前後・期間の矛盾、単位の換算、PowerPoint のグラフの数値の検算",
+      "state": "todo"
+    }
+  ],
+  "next": [
+    "手元の LLM と実物の報告書で点検し、tools/experiment.py で 4 条件の数字を取る（150 段落・450 件が目安）",
+    "Windows・Edge・社内プロキシで、HTTP → Selenium の切り替えとダウンロードを確かめる",
+    "診断書の書き出しと、Claude（Anthropic API）への直接の接続"
+  ],
+  "risks": [
+    "LLM を使う部分（主張の抜き出し・目隠しの判定）はモック LLM でしか確かめていない。実際の LLM での精度は未測定",
+    "Selenium の経路は代役の検索サイトとヘッドレスの Chromium で確かめた。実物の Google・Yahoo! は自動のアクセスを断ることがあり、その場合は「確かめられなかった」になる（突破はしない）",
+    "DuckDuckGo と Google は HTTP の検索を断る（2026-12-16 に確認）。HTTP の検索は実質 Yahoo! JAPAN だけが通る",
+    "引用は実在するが主張を裏づけていない誤りは残る（フリップ率の高い順に人が見る前提）",
+    "スキャンの PDF・画像の中の文字・グラフの数値は読めない"
+  ],
+  "log": [
+    {
+      "date": "2026-12-16",
+      "summary": "初版を作成。4 つの検査（検算・出典の実在・根拠との照合・出典の無い断定）、4 層の検証役（判定の回数は画面で指定）、HTTP → Selenium の通信とダウンロードの中身の確認、画面、実験ツール、テスト 101 件、App Portal への登録"
+    }
+  ],
+  "version": "0.1.0",
+  "images": [
+    {
+      "file": "images/report-checkup/2026-12-16-findings.jpg",
+      "kind": "gui",
+      "caption": "指摘の確認: 出典の Word をダウンロードして読み、本文の値（2.8年）と出典の値（3.4年）の食い違いを示す",
+      "date": "2026-12-16"
+    },
+    {
+      "file": "images/report-checkup/2026-12-16-main.jpg",
+      "kind": "gui",
+      "caption": "点検の結果: 判定ごとの件数、照合できた割合、本文のハイライト、指摘（検算の式・根拠の引用）",
+      "date": "2026-12-16"
+    }
+  ]
+}
