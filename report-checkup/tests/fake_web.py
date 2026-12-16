@@ -18,6 +18,7 @@ from __future__ import annotations
 import html
 import io
 import json
+import socket
 import sys
 import threading
 import urllib.parse
@@ -140,9 +141,35 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(_page("404 Not Found", ["ページが見つかりません"]), status=404)
 
 
+class _V6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+    daemon_threads = True
+
+
+class _Pair(ThreadingHTTPServer):
+    """127.0.0.1 で待ち受け、同じ番号の ::1 でも待ち受ける（Windows は localhost を先に ::1 へつなぎに行き、
+    待ち受けが無いと 1 回の接続ごとに約 2 秒待つため）。"""
+    daemon_threads = True
+    twin = None
+
+    def shutdown(self):
+        if self.twin:
+            self.twin.shutdown()
+        super().shutdown()
+
+    def server_close(self):
+        if self.twin:
+            self.twin.server_close()
+        super().server_close()
+
+
 def start(port: int = 0) -> ThreadingHTTPServer:
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    srv.daemon_threads = True
+    srv = _Pair(("127.0.0.1", port), Handler)
+    try:
+        srv.twin = _V6(("::1", srv.server_address[1]), Handler)
+        threading.Thread(target=srv.twin.serve_forever, daemon=True).start()
+    except OSError:
+        srv.twin = None                     # IPv6 が無い・その番号が使われている
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 

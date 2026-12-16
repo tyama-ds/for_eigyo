@@ -49,4 +49,4 @@ jobs:
       - name: Browser tests
         env:
           REPORT_CHECKUP_TEST_BROWSER: "1"
-        run: python -m unittest -v tests.test_web tests.test_pipeline
+        run: python -m unittest discover -s tests -v

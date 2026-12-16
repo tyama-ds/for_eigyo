@@ -10,6 +10,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from helpers import BROWSER, BROWSER_WHY, fake_web, make_cfg, mock_llm, site
 from checkup import config, pipeline, samples
@@ -164,6 +165,20 @@ class Sample(Base):
         res, _ = self.check(cfg=cfg)
         self.assertEqual(mock_llm.REQUESTS, [])                                      # 本文は 1 文字も送っていない
         self.assertTrue(any("社外秘" in n or "クラウド" in n for n in res["summary"]["notes"]), res["summary"]["notes"])
+
+    def test_done_only_after_result_is_saved(self):
+        real, seen = pipeline.Store._write, []
+
+        def slow(path, obj):
+            if path.name == "result.json":
+                time.sleep(0.2)
+                seen.append([r.state for r in self.store.runs.values()])
+            real(path, obj)
+
+        with mock.patch.object(pipeline.Store, "_write", staticmethod(slow)):
+            res, _ = self.check(web=False)
+        self.assertEqual(seen, [["running"]])               # 結果を書いている間は、まだ「終わり」にしない
+        self.assertTrue(res["findings"])
 
     def test_marks_are_kept(self):
         res, got = self.check(web=False)

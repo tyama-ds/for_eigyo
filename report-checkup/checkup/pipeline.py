@@ -127,15 +127,25 @@ class Store:
 
     @staticmethod
     def _read(path: Path, default=None):
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return default
+        for wait in (0.02, 0.05, 0.1, 0):          # Windows では、書き換えの最中に開けないことがある
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return default
+            except (OSError, ValueError):
+                time.sleep(wait)
+        return default
 
     @staticmethod
     def _write(path: Path, obj) -> None:
-        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp = path.with_suffix(path.suffix + f".{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        for wait in (0.02, 0.05, 0.1, 0.2, 0.4):   # Windows では、誰かが読んでいる間は置き換えられない
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                time.sleep(wait)
         os.replace(tmp, path)
 
     def list(self) -> list[dict]:
@@ -276,18 +286,17 @@ class Store:
             pages = self._read(d / "pages.json", [])
             result = run_check(meta, pages, self._companions(d), cfg, run)
             web = result.pop("_web", None)
-            if run.cancelled():
-                run.state = "cancelled"
+            state = "cancelled" if run.cancelled() else "done"
+            if state == "cancelled":
                 result["summary"]["notes"].insert(0, "点検を途中で止めました（ここまでの結果です）")
-            else:
-                run.state = "done"
             self._write(d / "result.json", result)
             with self._lock:
                 meta = self._read(d / "meta.json")
-                meta["last_run"] = {"at": time.time(), "state": run.state, "verdicts": result["summary"]["verdicts"],
+                meta["last_run"] = {"at": time.time(), "state": state, "verdicts": result["summary"]["verdicts"],
                                     "depth": run.params["depth"]}
                 self._write(d / "meta.json", meta)
             run.at("終わり")
+            run.state = state                      # 結果を保存してから「終わり」にする（画面は状態を見て結果を読む）
         except Exception as e:  # noqa: BLE001 - 画面に理由を出す
             run.state = "error"
             run.error = str(e) if isinstance(e, (CheckupError, LLMError)) else f"点検の途中で失敗しました: {e}"
