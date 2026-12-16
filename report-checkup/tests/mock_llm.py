@@ -1,4 +1,4 @@
-"""テスト・デモ用のモック LLM（OpenAI 互換 /chat/completions）。
+"""テスト・デモ用のモック LLM（OpenAI 互換 /chat/completions、Azure OpenAI の形、Claude の /v1/messages）。
 
 プロンプトの [TASK:...] を見て、決まった規則で答える。実際の LLM なしで、主張の抜き出し →
 目隠しの判定 → 突き合わせを通しで確かめられる。
@@ -24,6 +24,10 @@ FAKE_QUOTE = [False]             # 目隠しの判定で、根拠に無い引用
 BAD_EXTRACT = [False]            # 主張の抜き出しに、本文に無い文を 1 つ混ぜる
 NAIVE_FAKE_QUOTE = [False]       # 素の判定で、根拠に無い引用を返す
 ALT_SAYS_NEI = [False]           # モデル名が alt-model のとき、目隠しの判定で「根拠に無い」と答える
+NEI_MODELS: set[str] = set()     # 目隠しの判定で「根拠に無い」と答えるモデル名
+STRICT_MODELS: set[str] = set()  # max_tokens と温度の指定を受け付けないモデル名（新しい OpenAI のモデルの形）
+CLAUDE_STOP = ["end_turn"]       # Claude の答えの終わり方（refusal・max_tokens にすると本文は空）
+CLAUDE_NO_FALLBACK = [False]     # Claude: fallbacks の指定を HTTP 400 で断る
 _blind = [0]
 SYNONYMS = {"投資回収期間": "payback period"}
 OPINION = re.compile(r"考えられる|見込み|べき|期待|だろう|と思われる|提案")
@@ -103,7 +107,8 @@ def blind(prompt: str, model: str) -> str:
     topic = re.sub(r"は(いくつ|いつ)ですか$", "", question)
     best, score = _best(prompt, topic)
     _blind[0] += 1
-    forced = (NEI_EVERY[0] and _blind[0] % NEI_EVERY[0] == 0) or (ALT_SAYS_NEI[0] and model == "alt-model")
+    forced = (NEI_EVERY[0] and _blind[0] % NEI_EVERY[0] == 0) or (ALT_SAYS_NEI[0] and model == "alt-model") \
+        or model in NEI_MODELS
     if score < 0.5 or forced:
         return json.dumps({"found": False, "answer": "", "value": "", "quote": ""}, ensure_ascii=False)
     value, _ = _value(best)
@@ -156,23 +161,70 @@ def respond(prompt: str, model: str = "") -> str:
     return "OK"
 
 
+def _sse(events: list[dict]) -> bytes:
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events).encode("utf-8")
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):  # noqa: D401
         pass
 
-    def do_POST(self):  # noqa: N802
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-        prompt = "\n".join(str(m.get("content") or "") for m in body.get("messages", []))
-        REQUESTS.append({"path": self.path, "model": body.get("model"), "temperature": body.get("temperature"),
-                         "prompt": prompt})
-        text = respond(prompt, str(body.get("model") or ""))
-        out = json.dumps({"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]},
-                         ensure_ascii=False).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+    def _send(self, out: bytes, status: int = 200, ctype: str = "application/json") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(out)))
         self.end_headers()
         self.wfile.write(out)
+
+    def do_POST(self):  # noqa: N802
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        path = self.path.split("?")[0]
+        m = re.search(r"/deployments/([^/]+)/", path)                  # Azure はモデル（デプロイ名）が URL にある
+        model = str(body.get("model") or (m.group(1) if m else ""))
+        parts = [body["system"]] if isinstance(body.get("system"), str) else []
+        parts += [str(x.get("content") or "") for x in body.get("messages", [])]
+        prompt = "\n".join(parts)
+        REQUESTS.append({"path": self.path, "model": model, "temperature": body.get("temperature"), "prompt": prompt,
+                         "body": {k: v for k, v in body.items() if k not in ("messages", "system")},
+                         "headers": {k.lower(): v for k, v in self.headers.items()}})
+        if path.endswith("/messages"):
+            return self._claude(body, model, prompt)
+        if model in STRICT_MODELS:
+            bad = "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead." \
+                if "max_tokens" in body else \
+                "Unsupported value: 'temperature' does not support 0 with this model. Only the default (1) value is supported." \
+                if "temperature" in body else ""
+            if bad:
+                return self._send(json.dumps({"error": {"message": bad, "type": "invalid_request_error"}}).encode(), 400)
+        text = respond(prompt, model)
+        self._send(json.dumps({"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]},
+                              ensure_ascii=False).encode("utf-8"))
+
+    def _claude(self, body: dict, model: str, prompt: str) -> None:
+        """Claude の /v1/messages（stream なら SSE）。思考のブロックの後ろに本文のブロックを返す。"""
+        bad = "temperature: this model does not accept sampling parameters" if "temperature" in body else \
+            "fallbacks: Extra inputs are not permitted" if "fallbacks" in body and CLAUDE_NO_FALLBACK[0] else ""
+        if bad:
+            return self._send(json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": bad}}).encode(), 400)
+        stop = CLAUDE_STOP[0]
+        text = respond(prompt, model) if stop == "end_turn" else ""
+        think = {"type": "thinking", "thinking": "", "signature": "sig"}
+        msg = {"id": "msg_mock", "type": "message", "role": "assistant", "model": model, "stop_sequence": None,
+               "usage": {"input_tokens": 10, "output_tokens": 10}}
+        if not body.get("stream"):
+            return self._send(json.dumps(msg | {"content": [think] + ([{"type": "text", "text": text}] if text else []),
+                                                "stop_reason": stop}, ensure_ascii=False).encode("utf-8"))
+        events = [{"type": "message_start", "message": msg | {"content": [], "stop_reason": None}},
+                  {"type": "content_block_start", "index": 0, "content_block": think},
+                  {"type": "content_block_stop", "index": 0}]
+        if text:
+            half = len(text) // 2
+            events += [{"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}] + [
+                {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": t}}
+                for t in (text[:half], text[half:]) if t] + [{"type": "content_block_stop", "index": 1}]
+        events += [{"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 10}},
+                   {"type": "message_stop"}]
+        self._send(_sse(events), ctype="text/event-stream")
 
 
 def start(port: int = 0) -> ThreadingHTTPServer:
@@ -186,6 +238,9 @@ def reset() -> None:
     REQUESTS.clear()
     NEI_EVERY[0], FAKE_QUOTE[0], BAD_EXTRACT[0], ALT_SAYS_NEI[0], _blind[0] = 0, False, False, False, 0
     NAIVE_FAKE_QUOTE[0] = False
+    NEI_MODELS.clear()
+    STRICT_MODELS.clear()
+    CLAUDE_STOP[0], CLAUDE_NO_FALLBACK[0] = "end_turn", False
 
 
 if __name__ == "__main__":

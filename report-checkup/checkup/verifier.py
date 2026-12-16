@@ -17,6 +17,7 @@ import math
 import random
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 
 from . import numbers as N
 from . import quotes
@@ -218,7 +219,9 @@ def tally(votes: list[dict]) -> tuple[str, float | None, str]:
 def verify(llm, claim: dict, units: list[dict], params: dict, *, sensitivity: str, cancelled=None) -> dict:
     """主張 1 件を根拠と照合する。{verdict, reason, votes, flip, evidence, passages}。
 
-    params: depth（standard / deep）・repeats・repeat_scope（support / all）・use_alt・flip_limit・repeat_temperature
+    params: depth（standard / deep）・repeats・repeat_scope（support / all）・judges（別モデルにする接続の id）・
+            flip_limit・repeat_temperature
+    念入りでは、主のモデルが判定を繰り返すあいだに、別モデルもそれぞれ 1 回ずつ同時に判定する。
     """
     passages = retrieve(claim["quote"] + " " + claim.get("question", ""), units)
     if not passages:
@@ -229,16 +232,19 @@ def verify(llm, claim: dict, units: list[dict], params: dict, *, sensitivity: st
     notes = []
     if deep:
         rng = random.Random(claim.get("id", ""))
-        for _ in range(max(1, int(params.get("repeats", 5))) - 1):
-            if cancelled and cancelled():
-                break
-            votes.append(judge(llm, claim, passages, sensitivity=sensitivity, rng=rng,
-                               temperature=float(params.get("repeat_temperature", 0.7))))
-        if params.get("use_alt") and llm.ready("alt"):
-            try:
-                votes.append(judge(llm, claim, passages, sensitivity=sensitivity, name="alt"))
-            except Exception as e:  # noqa: BLE001 - 別モデルが止まっていても、主のモデルの判定は使う
-                notes.append(f"別モデルの判定は取れませんでした（{str(e)[:80]}）")
+        others = [j for j in params.get("judges") or [] if llm.ready(j)]
+        with ThreadPoolExecutor(max_workers=max(1, len(others))) as pool:
+            waiting = [(j, pool.submit(judge, llm, claim, passages, sensitivity=sensitivity, name=j)) for j in others]
+            for _ in range(max(1, int(params.get("repeats", 5))) - 1):
+                if cancelled and cancelled():
+                    break
+                votes.append(judge(llm, claim, passages, sensitivity=sensitivity, rng=rng,
+                                   temperature=float(params.get("repeat_temperature", 0.7))))
+            for j, job in waiting:
+                try:
+                    votes.append(job.result())
+                except Exception as e:  # noqa: BLE001 - 別モデルが止まっていても、ほかの判定は使う
+                    notes.append(f"別モデル（{llm.label(j)}）の判定は取れませんでした（{str(e)[:80]}）")
     top, flip, detail = tally(votes)
     pick = next(v for v in votes if v["outcome"] == top)
     if flip is not None and flip > float(params.get("flip_limit", 0.2)) + 1e-9:

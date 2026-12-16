@@ -49,7 +49,7 @@ rem PDF を読むには pypdf が要る。入っていなければ、入れる�
 if not errorlevel 1 goto deps_ok
 echo.
 echo PDF を読むのに使う pypdf が入っていません（Word・Excel・PowerPoint は無くても読めます）。
-echo pip で requirements.txt の pypdf と selenium（ブラウザでの出典の確認）を入れられます。
+echo pip で requirements.txt の pypdf・selenium（ブラウザでの出典の確認）・anthropic（Claude の接続）を入れられます。
 choice /c YN /t 60 /d N /m "いまインストールしますか"
 if errorlevel 2 goto deps_ok
 %PYCMD% -m pip install -r "%~dp0requirements.txt"

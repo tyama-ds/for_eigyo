@@ -1,10 +1,11 @@
 """設定（LLM の接続・点検の既定・外部の確認）。
 
-LLM は 2 つ登録できる:
-  - main: 主張の抜き出しと判定に使う
-  - alt : 念入りの点検で「別モデル」として判定を取る（入れていなければ使わない）
-どちらも location（local = 社内・ローカル / cloud = クラウド）を持つ。受け取った資料は既定で社外秘として扱い、
-社外秘の資料を cloud の接続へ送ろうとすると llm.PolicyError で止まる。
+LLM の接続は、いくつでも登録できる（llm.profiles）。1 回の点検の中で、同時に使う:
+  - 主のモデル（llm.primary、点検のたびに選べる）: 主張の抜き出しと判定
+  - 別モデル（judge を付けた、主のモデルのほかの接続すべて）: 念入りの点検で、それぞれ 1 回ずつ判定する
+接続の種類は openai（OpenAI 互換: Ollama / LM Studio / vLLM のローカル LLM、OpenAI）・azure（Azure OpenAI）・
+anthropic（Claude。公式 SDK）。どの接続も location（local = 社外秘の資料を送ってよい / cloud = 公開の資料だけ）を持つ。
+受け取った資料は既定で社外秘として扱い、社外秘の資料の点検には location が local の接続だけを使う（plan）。
 
 設定ファイルは api_key を含むためリポジトリに入れない（.gitignore 済み）。
 保存先はアプリ直下の checkup.config.json（--config または環境変数 REPORT_CHECKUP_CONFIG で変えられる）。
@@ -14,13 +15,16 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import threading
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
 CONFIG_FILE = BASE / "checkup.config.json"
 SECRET_KEYS = ("api_key",)
-PROVIDERS = ("openai", "azure")
+PROVIDERS = ("openai", "azure", "anthropic")
+EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
+MAX_PROFILES = 12
 DEPTHS = ("standard", "deep")
 SCOPES = ("support", "all")
 HTTP_ENGINES = ("duckduckgo", "google", "yahoo")
@@ -28,28 +32,44 @@ BROWSER_ENGINES = ("google", "yahoo", "duckduckgo")
 BROWSERS = ("auto", "edge", "chrome")
 
 DEFAULT_PROFILE: dict = {
-    "provider": "openai",        # openai（OpenAI 互換: Ollama / LM Studio / vLLM / OpenAI など）/ azure（Azure OpenAI）
-    "base_url": "",              # openai: …/v1、azure: https://<res>.openai.azure.com
-    "api_key": "",
+    "id": "",                    # 接続を区別する名前（英数字。自動で付く）
+    "name": "",                  # 画面に出す名前
+    "provider": "openai",        # openai（OpenAI 互換）/ azure（Azure OpenAI）/ anthropic（Claude）
+    "base_url": "",              # openai: …/v1、azure: https://<res>.openai.azure.com、anthropic: 空でよい
+    "api_key": "",               # anthropic は空なら環境変数（ANTHROPIC_API_KEY）や ant auth login の資格情報
     "model": "",                 # azure はデプロイ名
     "api_version": "2024-10-21",  # azure のみ
-    "max_tokens": 2048,
+    "max_tokens": 2048,          # anthropic は思考にも使うので、16000 より小さい値は 16000 として送る
     "timeout": 180.0,
+    "effort": "",                # anthropic のみ: 考える深さ（空 = モデルの既定）
     "location": "local",         # local = 社外秘の資料を送ってよい / cloud = 公開の資料だけ
     "use_proxy": False,          # False なら環境変数のプロキシも使わず直結
     "proxy_url": "",
+    "enabled": False,            # 点検に使う
+    "judge": True,               # 念入りの点検で、別モデルとして判定に加える
 }
+
+# 初めて起動したときに並べるひな形（必要なものだけ埋めて「使う」を入れる。要らないものは消してよい）
+TEMPLATES: tuple[dict, ...] = (
+    {"id": "local", "name": "ローカル LLM（Qwen など）", "provider": "openai",
+     "base_url": "http://127.0.0.1:11434/v1", "location": "local", "enabled": True},
+    {"id": "azure", "name": "Azure OpenAI", "provider": "azure", "location": "cloud", "use_proxy": True},
+    {"id": "openai", "name": "OpenAI", "provider": "openai", "base_url": "https://api.openai.com/v1",
+     "location": "cloud", "use_proxy": True},
+    {"id": "anthropic", "name": "Claude（Anthropic）", "provider": "anthropic", "model": "claude-opus-5-5",
+     "max_tokens": 16000, "timeout": 300.0, "location": "cloud", "use_proxy": True},
+)
 
 DEFAULT_CONFIG: dict = {
     "llm": {
-        "main": {**DEFAULT_PROFILE, "base_url": "http://127.0.0.1:11434/v1"},
-        "alt": {**DEFAULT_PROFILE},
+        "primary": "local",           # 主のモデルにする接続の id（点検のたびに画面で変えられる）
+        "profiles": [],               # 接続の一覧（clean で DEFAULT_PROFILE の形に整える。無ければ TEMPLATES）
     },
     "check": {
         "depth": "standard",          # standard = 層 1〜3 / deep = 層 1〜4（判定を繰り返す）
         "repeats": 5,                 # 念入り: 同じ主張の判定を取る回数（1 回目を含む。1〜15）
         "repeat_scope": "support",    # support = 1 回目が「支持」の主張だけ繰り返す / all = すべて
-        "use_alt": True,              # 念入り: 別モデル（llm.alt）にも 1 回判定させる
+        "use_alt": True,              # 念入り: 別モデル（judge を付けたほかの接続）にも 1 回ずつ判定させる
         "flip_limit": 0.2,            # フリップ率がこれを超えたら「要確認」（0 なら少しでも割れたら要確認）
         "repeat_temperature": 0.7,    # 2 回目以降の温度（0 だと同じ答えが返りやすく、割れ方が見えない）
         "max_claims": 200,            # 1 つの資料から抜き出す主張の上限
@@ -114,18 +134,58 @@ def _pick(values, allowed, fallback) -> list[str]:
     return list(dict.fromkeys(got)) or list(fallback)
 
 
+def _profile(item: dict) -> dict:
+    p = _merge(DEFAULT_PROFILE, item)
+    if p["provider"] not in PROVIDERS:
+        p["provider"] = "openai"
+    if p["location"] not in ("local", "cloud"):
+        p["location"] = "local"
+    if p["effort"] not in EFFORTS:
+        p["effort"] = ""
+    p["max_tokens"] = max(256, min(64000, p["max_tokens"]))
+    p["timeout"] = max(5.0, min(1800.0, p["timeout"]))
+    p["base_url"] = p["base_url"].strip().rstrip("/")
+    p["model"] = p["model"].strip()
+    p["name"] = p["name"].strip()[:40]
+    p["id"] = re.sub(r"[^a-z0-9_-]", "", p["id"].lower())[:24]
+    return p
+
+
+def _llm(raw) -> dict:
+    """接続の一覧を整える。古い形（main / alt の 2 つ）は接続の一覧へ移す。"""
+    raw = raw if isinstance(raw, dict) else {}
+    items = raw.get("profiles")
+    primary = raw.get("primary") if isinstance(raw.get("primary"), str) else ""
+    if not isinstance(items, list):
+        items = [dict(t) for t in TEMPLATES]
+        primary = primary or "local"
+        old = raw.get("main")
+        if isinstance(old, dict):                 # 0.1 の設定ファイル
+            items = [{**old, "id": "main", "name": "主のモデル", "enabled": True}]
+            alt = raw.get("alt")
+            if isinstance(alt, dict) and (alt.get("base_url") or alt.get("model")):
+                items.append({**alt, "id": "alt", "name": "別モデル", "enabled": True})
+            items += [dict(t) for t in TEMPLATES if t["id"] != "local"]
+            primary = "main"
+    out: list[dict] = []
+    for item in [x for x in items if isinstance(x, dict)][:MAX_PROFILES]:
+        p = _profile(item)
+        taken = {x["id"] for x in out}
+        if not p["id"] or p["id"] in taken:
+            p["id"] = next(f"c{n}" for n in range(1, MAX_PROFILES + 2) if f"c{n}" not in taken)
+        p["name"] = p["name"] or p["model"] or p["id"]
+        out.append(p)
+    ids = [p["id"] for p in out]
+    if primary not in ids:
+        primary = next((p["id"] for p in out if p["enabled"]), ids[0] if ids else "")
+    return {"primary": primary, "profiles": out}
+
+
 def clean(cfg: dict) -> dict:
     """値の範囲を整える。"""
-    c = _merge(DEFAULT_CONFIG, cfg)
-    for name in ("main", "alt"):
-        p = c["llm"][name]
-        if p["provider"] not in PROVIDERS:
-            p["provider"] = "openai"
-        if p["location"] not in ("local", "cloud"):
-            p["location"] = "local"
-        p["max_tokens"] = max(256, min(32768, p["max_tokens"]))
-        p["timeout"] = max(5.0, min(1800.0, p["timeout"]))
-        p["base_url"] = p["base_url"].strip().rstrip("/")
+    cfg = cfg if isinstance(cfg, dict) else {}
+    c = _merge(DEFAULT_CONFIG, {k: v for k, v in cfg.items() if k != "llm"})
+    c["llm"] = _llm(cfg.get("llm"))
     ck = c["check"]
     if ck["depth"] not in DEPTHS:
         ck["depth"] = "standard"
@@ -179,31 +239,91 @@ def save(cfg: dict) -> dict:
 def public(cfg: dict) -> dict:
     """画面へ返す形（api_key は伏せ、入っているかだけを返す）。"""
     c = copy.deepcopy(cfg)
-    for p in c["llm"].values():
+    for p in c["llm"]["profiles"]:
         for k in SECRET_KEYS:
             p[k + "_set"] = bool(p.get(k))
             p[k] = ""
+        p["ready"] = ready(p)
     c["web"].pop("allow_private", None)
     return c
 
 
 def update(cfg: dict, patch: dict) -> dict:
-    """画面からの変更を重ねて保存する。空の api_key は「変えない」。allow_private は画面から変えられない。"""
+    """画面からの変更を重ねて保存する。
+
+    llm.profiles は一覧ごと置き換える（無くなった接続は消える）。同じ id の接続の、空の api_key は「変えない」。
+    allow_private・engine_urls は画面から変えられない。
+    """
     patch = copy.deepcopy(patch) if isinstance(patch, dict) else {}
-    for name, p in (patch.get("llm") or {}).items():
-        if isinstance(p, dict) and name in cfg["llm"]:
-            for k in SECRET_KEYS:
-                if not p.get(k) and not p.pop(k + "_clear", False):
-                    p[k] = cfg["llm"][name].get(k, "")
+    new = patch.pop("llm", None)
+    llm = copy.deepcopy(cfg["llm"])
+    if isinstance(new, dict):
+        if isinstance(new.get("profiles"), list):
+            old = {p["id"]: p for p in cfg["llm"]["profiles"]}
+            for p in new["profiles"]:
+                if not isinstance(p, dict):
+                    continue
+                for k in SECRET_KEYS:
+                    if not p.get(k) and not p.pop(k + "_clear", False):
+                        p[k] = old.get(str(p.get("id") or ""), {}).get(k, "")
+            llm["profiles"] = new["profiles"]
+        if isinstance(new.get("primary"), str):
+            llm["primary"] = new["primary"]
     if isinstance(patch.get("web"), dict):
         patch["web"].pop("allow_private", None)
         patch["web"].pop("engine_urls", None)
     merged = _merge(cfg, patch)
+    merged["llm"] = llm
     merged["web"]["allow_private"] = cfg["web"].get("allow_private", False)
     merged["web"]["engine_urls"] = cfg["web"].get("engine_urls", {})
     return save(merged)
 
 
-def llm_ready(cfg: dict, name: str = "main") -> bool:
-    p = cfg["llm"].get(name) or {}
-    return bool(p.get("base_url") and p.get("model"))
+# ------------------------------------------------------------ 接続の選び方
+
+def configured(p: dict) -> bool:
+    """呼び出せるだけの中身が入っている（Claude は URL が空でよい）。"""
+    return bool(p and p.get("model") and (p.get("base_url") or p.get("provider") == "anthropic"))
+
+
+def ready(p: dict) -> bool:
+    """点検に使える（「使う」が入っていて、中身も入っている）。"""
+    return bool(p and p.get("enabled")) and configured(p)
+
+
+def allowed(p: dict, sensitivity: str) -> bool:
+    """この区分の資料を送ってよい接続か（社外秘は local だけ）。"""
+    return sensitivity == "public" or p.get("location") != "cloud"
+
+
+def profile(cfg: dict, pid: str) -> dict:
+    return next((p for p in cfg["llm"]["profiles"] if p["id"] == pid), {})
+
+
+def title(p: dict) -> str:
+    """画面・記録に出す名前（名前 / モデル）。"""
+    name, model = p.get("name") or "", p.get("model") or ""
+    return f"{name} / {model}" if name and model and model not in name else name or model or p.get("id", "")
+
+
+def plan(cfg: dict, sensitivity: str = "internal", main: str = "") -> dict:
+    """この区分の資料の点検で、どの接続を使うか。
+
+    {main: 主のモデルの id（無ければ ""）, judges: 別モデルの id, usable: 使える接続の id,
+     skipped: 資料が社外秘なので使わない接続の id, asked: 指定された主のモデルが使えなかったときの id}
+    """
+    on = [p for p in cfg["llm"]["profiles"] if ready(p)]
+    ok = [p for p in on if allowed(p, sensitivity)]
+    ids = [p["id"] for p in ok]
+    want = main or cfg["llm"].get("primary") or ""
+    pick = want if want in ids else (ids[0] if ids else "")
+    return {"main": pick,
+            "judges": [p["id"] for p in ok if p["id"] != pick and p["judge"]],
+            "usable": ids,
+            "skipped": [p["id"] for p in on if not allowed(p, sensitivity)],
+            "asked": main if main and main != pick else ""}
+
+
+def llm_ready(cfg: dict, sensitivity: str = "public") -> bool:
+    """点検に使える接続が 1 つでもあるか。"""
+    return bool(plan(cfg, sensitivity)["main"])

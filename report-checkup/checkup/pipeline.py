@@ -266,6 +266,7 @@ class Store:
             ck = config.clean({"check": {**cfg["check"], **{k: v for k, v in (params or {}).items()
                                                               if k in cfg["check"]}}})["check"]
             ck["web"] = bool((params or {}).get("web", cfg["web"]["enabled"]))
+            ck["main"] = str((params or {}).get("main") or "")[:24]     # 主のモデルにする接続（空なら設定の primary）
             pages_only = (params or {}).get("pages")
             ck["pages"] = sorted({int(x) for x in pages_only if str(x).isdigit()}) if isinstance(pages_only, list) else []
             run = self.runs[doc_id] = Run(ck)
@@ -318,7 +319,13 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
     sens = meta.get("sensitivity", "internal")
     scope = [pg for pg in pages if not p.get("pages") or pg["page"] in p["pages"]]
     notes: list[str] = []
-    llm = LLM(cfg)
+    use = config.plan(cfg, sens, p.get("main", ""))
+    llm = LLM(cfg, use["main"])
+    names = lambda ids: "・".join(llm.label(i) for i in ids)  # noqa: E731
+    if use["skipped"]:
+        notes.append(f"この資料は社外秘なので、公開の資料だけに使う接続（{names(use['skipped'])}）へは送っていません")
+    if use["asked"] and use["main"]:
+        notes.append(f"主のモデルに選んだ接続（{llm.label(use['asked'])}）はこの資料に使えないので、{llm.label()} を使いました")
     findings: list[dict] = []
 
     run.at("検算（表の合計・増減率）")
@@ -333,9 +340,10 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
 
     claims: list[dict] = []
     stats = {"calls": 0, "dropped": 0, "failed": 0, "leaked": 0, "truncated": False}
-    llm_ok = llm.ready("main")
+    llm_ok = bool(use["main"])
     if not llm_ok:
-        notes.append("LLM が設定されていないので、主張の抜き出しと根拠との照合は行っていません（検算と出典の確認だけです）")
+        notes.append(("社外秘の資料に使える LLM の接続が無い" if use["skipped"] else "LLM が設定されていない") +
+                     "ので、主張の抜き出しと根拠との照合は行っていません（検算と出典の確認だけです）")
     else:
         run.at("主張の抜き出し", 0, len(scope))
 
@@ -376,7 +384,9 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
     body_units = [{"label": f"この資料 {pg['locator']}", "loc": pg["locator"], "page": pg["page"], "text": t}
                   for pg in pages if not is_summary(pg) for t in _split(pg["text"])]
     summary_pages = {pg["page"] for pg in pages if is_summary(pg)}
-    params = {k: p[k] for k in ("depth", "repeats", "repeat_scope", "use_alt", "flip_limit", "repeat_temperature")}
+    params = {k: p[k] for k in ("depth", "repeats", "repeat_scope", "flip_limit", "repeat_temperature")}
+    params["judges"] = use["judges"] if p["use_alt"] else []
+    refused = 0
     todo = [c for c in claims if c["kind"] in C.CHECKABLE]
     run.at("根拠との照合", 0, len(todo))
     for i, c in enumerate(todo):
@@ -404,9 +414,15 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
             try:
                 r = verifier.verify(llm, c, units, params, sensitivity=sens, cancelled=run.cancelled)
             except LLMError as e:
+                r = None
+                if e.skip:                              # この 1 件だけ答えが得られなかった: 残りは続ける
+                    refused += 1
+                    findings.append(base | {"verdict": "unknown",
+                                            "reason": f"{origin}と照合できませんでした（{e}）"})
+                    run.llm_calls = llm.calls
+                    continue
                 llm_ok = False
                 notes.append(f"根拠との照合の途中で LLM が止まりました（{e}）。残りの主張は照合していません")
-                r = None
             run.llm_calls = llm.calls
             if r:
                 findings.append(base | {"verdict": r["verdict"], "reason": f"{origin}と照合: {r['reason']}",
@@ -432,6 +448,8 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
         f.update(id=f"F{i}", mark="")
         f.setdefault("evidence", [])
         f.setdefault("detail", {})
+    if refused:
+        notes.append(f"LLM が答えなかった主張が {refused} 件あります（「分からない」にしています）")
     unread = meta.get("unread") or []
     if unread:
         notes.append(f"{len(unread)} ページは文字を取れませんでした（{meta_locs(unread)}。スキャン・画像の可能性）。点検していません")
@@ -442,8 +460,9 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
     summary = summarize(findings, claims, scope)
     summary.update(notes=notes, llm_calls=llm.calls, seconds=round(time.time() - run.started),
                    web=web.stats if web else None, extract=stats, params=p,
-                   models={"main": llm.label("main") if llm.ready("main") else "",
-                           "alt": llm.label("alt") if llm.ready("alt") else ""})
+                   models={"main": config.title(llm.profile()) if use["main"] else "",
+                           "judges": [config.title(llm.profile(j)) for j in params["judges"]] if p["depth"] == "deep" else [],
+                           "skipped": [config.title(llm.profile(j)) for j in use["skipped"]]})
     return {"claims": claims, "findings": findings, "refs": parsed["refs"],
             "sources": {k: {x: v[x] for x in ("status", "url", "title", "route", "note", "label", "downloaded")
                             if x in v} for k, v in src.items()},

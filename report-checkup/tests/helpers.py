@@ -21,11 +21,11 @@ BROWSER_WHY = "REPORT_CHECKUP_TEST_BROWSER=1 と selenium・Chrome が要りま�
 
 
 def make_cfg(llm_port: int = 0, web_port: int = 0, *, browser: bool = False, alt: bool = False) -> dict:
-    cfg = config.clean({})
-    if llm_port:
-        cfg["llm"]["main"].update(base_url=f"http://127.0.0.1:{llm_port}/v1", model="mock", use_proxy=False)
-        if alt:
-            cfg["llm"]["alt"].update(base_url=f"http://127.0.0.1:{llm_port}/v1", model="alt-model", use_proxy=False)
+    """接続は main（モデル mock）と、alt=True なら alt（モデル alt-model）の 2 つ。どちらもモックへ向ける。"""
+    url = f"http://127.0.0.1:{llm_port}/v1"
+    one = lambda pid, model: {"id": pid, "name": pid, "base_url": url, "model": model, "enabled": True}  # noqa: E731
+    cfg = config.clean({"llm": {"primary": "main", "profiles":
+                                ([one("main", "mock")] + ([one("alt", "alt-model")] if alt else [])) if llm_port else []}})
     cfg["web"].update(use_proxy=False, delay=0.0, timeout=10)
     if web_port:
         cfg["web"].update(allow_private=True, engine_urls=fake_web.engine_urls(f"http://127.0.0.1:{web_port}"))
@@ -35,9 +35,25 @@ def make_cfg(llm_port: int = 0, web_port: int = 0, *, browser: bool = False, alt
     return cfg
 
 
+def prof(cfg: dict, pid: str = "main") -> dict:
+    """設定の中の接続（書き換えられる）。"""
+    return config.profile(cfg, pid)
+
+
+def claude(cfg: dict, llm_port: int, pid: str = "claude", **kw) -> dict:
+    """モックの /v1/messages へ向けた Claude の接続を足す。"""
+    cfg["llm"]["profiles"].append(config._profile({"id": pid, "name": "Claude", "provider": "anthropic",
+                                                   "base_url": f"http://127.0.0.1:{llm_port}", "api_key": "sk-ant-test",
+                                                   "model": "claude-opus-5-5", "location": "cloud", "enabled": True} | kw))
+    return prof(cfg, pid)
+
+
+HAS_CLAUDE_SDK = importlib.util.find_spec("anthropic") is not None
+
+
 def site(web_port: int) -> str:
     """出典のページの置き場所（検索サイト = 127.0.0.1 と別のホスト名にする）。"""
     return f"http://localhost:{web_port}"
 
 
-__all__ = ["BROWSER", "BROWSER_WHY", "ROOT", "fake_web", "make_cfg", "mock_llm", "site"]
+__all__ = ["BROWSER", "BROWSER_WHY", "HAS_CLAUDE_SDK", "ROOT", "claude", "fake_web", "make_cfg", "mock_llm", "prof", "site"]

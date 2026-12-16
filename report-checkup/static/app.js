@@ -45,11 +45,19 @@ const ico = (v, ch) => el("span", { class: "ico " + v, "aria-hidden": "true", te
 async function loadState() {
   S.state = await api("state");
   $("ver").textContent = "v" + S.state.version;
-  const pill = $("llmPill");
-  pill.textContent = S.state.llm_ready ? "LLM: " + S.state.config.llm.main.model : "LLM 未設定（検算と出典の確認だけ動きます）";
-  pill.className = "pill" + (S.state.llm_ready ? " ok" : "");
+  const pill = $("llmPill"), on = profiles().filter((x) => x.ready);
+  const first = on.find((x) => x.id === S.state.config.llm.primary) || on[0];
+  pill.textContent = first ? "LLM: " + (first.name || first.model) + (on.length > 1 ? ` ほか ${on.length - 1}` : "") : "LLM 未設定（検算と出典の確認だけ動きます）";
+  pill.title = on.map(nameOf).join("\n");
+  pill.className = "pill" + (first ? " ok" : "");
   renderDocs();
 }
+
+/* 接続（設定の llm.profiles）。nameOf = 画面に出す名前（名前 / モデル）。 */
+const profiles = () => S.state.config.llm.profiles;
+const profileOf = (id) => profiles().find((x) => x.id === id);
+const nameOf = (x) => !x ? "" : x.name && x.model && !x.name.includes(x.model) ? `${x.name} / ${x.model}` : x.name || x.model || x.id;
+const names = (ids) => ids.map((id) => (profileOf(id) || { name: id }).name).join("・");
 
 function renderDocs() {
   const ul = $("docs");
@@ -131,6 +139,7 @@ function renderDoc() {
   document.querySelectorAll('input[name="depth"]').forEach((r) => { r.checked = r.value === p.depth; });
   $("repeats").value = p.repeats; $("scope").value = p.repeat_scope; $("useAlt").checked = !!p.use_alt;
   $("useWeb").checked = p.web === undefined ? S.state.config.web.enabled : !!p.web;
+  fillMain(p.main);
   syncRunBar();
   renderProgress();
   renderResult();
@@ -139,19 +148,39 @@ function renderDoc() {
   renderCards();
 }
 
+/* 主のモデルの候補 = この資料の区分で使える接続。want（無ければ今の選択）が使えなければ、設定の主のモデル。 */
+function fillMain(want) {
+  const use = S.doc.plan, sel = $("mainModel"), keep = want || sel.value;
+  sel.replaceChildren(...use.usable.map((id) => el("option", { value: id, text: nameOf(profileOf(id)) })));
+  sel.value = use.usable.includes(keep) ? keep : use.main;
+}
+
+/* 区分・設定が変わったとき: 開いている資料の「使える接続」だけを読み直す（実行バーのほかの選択は変えない）。 */
+async function reloadPlan() {
+  if (!S.docId) return;
+  S.doc = await api("docs/" + S.docId);
+  fillMain(); syncRunBar();
+}
+
 function syncRunBar() {
   const deep = document.querySelector('input[name="depth"]:checked')?.value === "deep";
+  const use = S.doc.plan, main = $("mainModel").value;
+  const others = use.usable.filter((id) => id !== main && profileOf(id).judge);   // 念入りで同時に判定する別モデル
+  $("fldMain").hidden = !use.usable.length;
   for (const id of ["fldRepeats", "fldScope", "fldAlt"]) $(id).hidden = !deep;
-  $("useAlt").disabled = !S.state.alt_ready;
+  $("useAlt").disabled = !others.length;
+  $("altCount").textContent = others.length ? `（${others.length}）` : "";
   const n = Number($("repeats").value) || 1;
-  const alt = S.state.alt_ready && $("useAlt").checked ? 1 : 0;
   const who = $("scope").value === "all" ? "すべての主張" : "1 回目が「支持」の主張";
-  $("runHint").textContent = !S.state.llm_ready
-    ? "LLM が未設定です。検算（A）と出典の確認（B）だけを行います。主張の照合には「設定」で LLM を入れてください。"
-    : deep
-      ? `念入り: ${who}について、判定を ${n} 回${alt ? "＋別モデル 1 回" : ""}取り、割れ方（フリップ率）を見ます。` +
-        (S.state.alt_ready ? "" : "別モデルは未設定です（設定の「別モデル」）。")
-      : "標準: 引用の照合と目隠しの判定を 1 回ずつ行います（主張 1 件につき LLM 1〜2 回）。";
+  const left = use.skipped.length ? `この資料は社外秘なので、公開の資料だけに使う接続（${names(use.skipped)}）へは送りません。` : "";
+  $("runHint").textContent = !use.usable.length
+    ? (use.skipped.length ? left + "使える LLM が無いので、" : "LLM が未設定です。") +
+      "検算（A）と出典の確認（B）だけを行います。主張の照合には「設定」で" + (use.skipped.length ? "社外秘を送ってよい接続" : " LLM の接続") + "を入れてください。"
+    : (deep
+      ? `念入り: ${who}について、${names([main])} が判定を ${n} 回取り、` +
+        (others.length && $("useAlt").checked ? `別モデル（${names(others)}）も 1 回ずつ同時に判定して、` : "") + "割れ方（フリップ率）を見ます。" +
+        (others.length ? "" : "別モデルにできる接続はありません（「設定」で 2 つ以上の接続に「使う」を入れます）。")
+      : `標準: ${names([main])} で、引用の照合と目隠しの判定を 1 回ずつ行います（主張 1 件につき LLM 1〜2 回）。`) + left;
 }
 
 function renderProgress() {
@@ -192,7 +221,9 @@ function renderResult() {
       p.worst && p.worst !== "support" ? ico(p.worst) : null, el("span", { text: `p.${p.page}` }),
       p.issues ? el("b", { text: `${p.issues} 件` }) : null)));
   const took = `所要 ${s.seconds} 秒・LLM ${s.llm_calls} 回` + (s.web ? `・通信 HTTP ${s.web.http} 回／ブラウザ ${s.web.browser} 回／ダウンロード ${s.web.download} 件` : "");
-  $("notes").replaceChildren(...[took, ...s.notes].map((n) => el("li", { text: n })));
+  const m = s.models || {};
+  const by = m.main ? `使ったモデル — 主: ${m.main}` + ((m.judges || []).length ? `。別モデル: ${m.judges.join("、")}` : "") : "";
+  $("notes").replaceChildren(...[took, by, ...s.notes].filter(Boolean).map((n) => el("li", { text: n })));
 }
 
 function renderSources() {
@@ -267,6 +298,10 @@ function card(f) {
     kids.push(el("div", { class: "votes" }, el("span", { text: `判定 ${f.votes.length} 回` }),
       el("span", { class: "dots" }, ...f.votes.map((v) => el("i", { class: "ico " + OUTCOME_V[v.outcome], title: `${OUTCOME[v.outcome]}（${v.model}）${v.why ? ": " + v.why : ""}`, text: ICON[OUTCOME_V[v.outcome]] }))),
       el("span", { text: `フリップ率 ${Math.round((f.flip || 0) * 100)}%` })));
+    const by = new Map();                              // 複数のモデルが判定したときは、モデルごとの内訳も出す
+    for (const v of f.votes) { const m = by.get(v.model) || {}; m[v.outcome] = (m[v.outcome] || 0) + 1; by.set(v.model, m); }
+    if (by.size > 1) kids.push(el("div", { class: "route", text: "モデルごと: " + [...by].map(([m, c]) =>
+      `${m} ${Object.entries(c).map(([o, n]) => `${OUTCOME[o]} ${n}`).join("・")}`).join("／") }));
   }
   if (d.tried && d.tried.length) {
     kids.push(el("div", { class: "route", text: "通信: " + way(d.tried) }));
@@ -286,26 +321,111 @@ function select(id, go) {
 
 /* ------------------------------------------------------------ 設定 */
 
+const KIND = { openai: "OpenAI 互換", azure: "Azure OpenAI", anthropic: "Claude" };
 const PROFILE = [
-  ["provider", "接続の種類", "select", [["openai", "OpenAI 互換（Ollama・LM Studio・vLLM・OpenAI など）"], ["azure", "Azure OpenAI"]]],
-  ["location", "接続先の場所", "select", [["local", "社内・ローカル（社外秘の資料を送ってよい）"], ["cloud", "クラウド（公開の資料だけ）"]]],
-  ["base_url", "URL", "text", "例: http://127.0.0.1:11434/v1"], ["model", "モデル（Azure はデプロイ名）", "text"],
-  ["api_key", "API キー", "password"], ["api_version", "API のバージョン（Azure だけ）", "text"],
+  ["enabled", "点検に使う", "bool"], ["judge", "念入りの点検で、別モデルとして判定に加える", "bool"],
+  ["name", "名前（画面に出ます）", "text"],
+  ["provider", "接続の種類", "select", [["openai", "OpenAI 互換（Ollama・LM Studio・vLLM のローカル LLM、OpenAI）"], ["azure", "Azure OpenAI"], ["anthropic", "Claude（Anthropic）"]]],
+  ["location", "送ってよい資料", "select", [["local", "社外秘も送ってよい（社内・ローカル、会社が認めた接続）"], ["cloud", "公開の資料だけ（クラウド）"]]],
+  ["model", "モデル", "text"], ["base_url", "URL", "text"],
+  ["api_key", "API キー", "password"], ["api_version", "API のバージョン", "text"],
+  ["effort", "考える深さ", "select", [["", "モデルの既定"], ["low", "low（速い）"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max（遅い）"]]],
   ["max_tokens", "Max Tokens", "number"], ["timeout", "待つ秒数", "number"],
   ["use_proxy", "プロキシを通す", "bool"], ["proxy_url", "プロキシの URL（空なら環境変数・システムの設定）", "text"],
 ];
+const BLANK = { id: "", name: "", provider: "openai", location: "cloud", model: "", base_url: "", api_key_set: false, api_version: "2024-10-21",
+  effort: "", max_tokens: 2048, timeout: 180, use_proxy: false, proxy_url: "", enabled: true, judge: true, ready: false };
+const HINT = {
+  openai: { url: "例: http://127.0.0.1:11434/v1（Ollama）・https://api.openai.com/v1（OpenAI）", model: "例: qwen3:32b・gpt-5", note: "" },
+  azure: { url: "例: https://<リソース名>.openai.azure.com", model: "デプロイ名", note: "" },
+  anthropic: { url: "空でよい（社内の中継サーバーを通すときだけ入れる）", model: "例: claude-opus-5-5",
+    note: "API キーが空なら、環境変数 ANTHROPIC_API_KEY を使います。温度は送りません。Max Tokens は 16000 より小さくしません（思考にも使うため）。" +
+      "安全上の理由で断られたときは、Anthropic の側で別の Claude が答えます。" },
+};
+
+/* URL が社内・手元のサーバーか（127.x・10.x・192.168.x・172.16〜31.x・localhost・ドットの無い名前・.local）。 */
+function inHouse(url) {
+  let host = "";
+  try { host = new URL(url).hostname.replace(/^\[|\]$/g, ""); } catch { return false; }
+  return host === "localhost" || host === "::1" || !host.includes(".") || host.endsWith(".local") ||
+    /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host);
+}
+
+/* 接続 1 つ分の入力欄（開閉できるカード）。入力欄は data-f で名前を持つ。 */
+function connCard(x, open) {
+  const f = (name) => card.querySelector(`[data-f="${name}"]`);
+  const grid = el("div", { class: "grid" }, PROFILE.map(([name, text, type, extra]) => {
+    const v = x[name];
+    if (type === "bool") return el("label", { class: "row" }, el("input", { type: "checkbox", "data-f": name, checked: !!v }), text);
+    if (type === "select") return el("label", {}, text, el("select", { "data-f": name }, extra.map(([val, t]) => el("option", { value: val, selected: v === val, text: t }))));
+    return el("label", { class: name.includes("url") ? "wide" : "" }, text, el("input", { "data-f": name, type, value: type === "password" ? "" : v,
+      placeholder: type === "password" && x.api_key_set ? "（保存済み。変えるときだけ入れる）" : null }));
+  }));
+  const state = el("span", { class: "st" }), kind = el("span", { class: "kd" }), nm = el("span", { class: "nm" });
+  const note = el("p", { class: "desc" }), warn = el("p", { class: "desc warn", role: "status" }), out = el("div", { class: "testOut", hidden: true });
+  const sync = () => {
+    const pv = f("provider").value, h = HINT[pv];
+    f("api_version").closest("label").hidden = pv !== "azure";
+    f("effort").closest("label").hidden = pv !== "anthropic";
+    f("base_url").placeholder = h.url; f("model").placeholder = h.model;
+    const outside = f("location").value === "local" && !inHouse(f("base_url").value.trim()) && (pv === "anthropic" || f("base_url").value.trim());
+    warn.textContent = outside ? "注意: 社外のサーバーへ、社外秘の資料も送る設定です。会社が認めている接続であることを確かめてください。" : "";
+    warn.hidden = !outside;
+    note.textContent = h.note + (pv === "anthropic" && !S.state.caps.anthropic ? "公式 SDK が入っていません（pip install anthropic）。" : "");
+    note.hidden = !note.textContent;
+    const filled = f("model").value.trim() && (f("base_url").value.trim() || pv === "anthropic");
+    nm.textContent = f("name").value.trim() || f("model").value.trim() || "（名前なし）";
+    kind.textContent = `${KIND[pv]}・${f("location").value === "local" ? "社外秘も可" : "公開の資料だけ"}`;
+    state.textContent = !f("enabled").checked ? "使わない" : filled ? "使う" : "未入力";
+    state.className = "st" + (f("enabled").checked && filled ? " on" : "");
+  };
+  const card = el("details", { class: "conn", open, "data-id": x.id || "c" + Date.now().toString(36) },
+    el("summary", {}, nm, kind, state), grid, warn, note,
+    el("div", { class: "acts" },
+      el("button", { type: "button", class: "ghost", text: "接続を試す", onclick: guard(async () => {
+        await saveSettings(true); out.hidden = false; out.textContent = "試しています…";
+        const r = await api("test/llm", { json: { id: card.dataset.id } });
+        out.textContent = r.ok ? `つながりました（${r.sec} 秒・${r.model}）: ${r.text}` : "つながりません: " + r.error;
+      }) }),
+      el("button", { type: "button", class: "ghost danger", text: "この接続を消す", onclick: () => {
+        if (!confirm(`接続「${nm.textContent}」を消します（保存するまでは元に戻せます）。よろしいですか？`)) return;
+        card.remove(); syncPrimary();
+      } })), out);
+  card.addEventListener("input", () => { sync(); syncPrimary(); });
+  sync();
+  return card;
+}
+
+/* 主のモデルの選択肢を、いま画面にある接続に合わせる。 */
+function syncPrimary() {
+  const sel = $("f_llm_primary"), keep = sel.value;
+  sel.replaceChildren(...[...document.querySelectorAll(".conn")].map((c) =>
+    el("option", { value: c.dataset.id, text: c.querySelector(".nm").textContent })));
+  if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
+}
+
+function llmSection() {
+  const list = el("div", { id: "connList" }, profiles().map((x) => connCard(x, false)));
+  const primary = el("select", { id: "f_llm_primary" });
+  return el("section", {}, el("h2", { text: "LLM の接続" }),
+    el("p", { class: "desc", text: "いくつでも登録でき、1 回の点検の中で同時に使います。主のモデルが主張の抜き出しと判定を行い、" +
+      "念入りの点検では、ほかの接続も別モデルとして 1 回ずつ判定します。社外秘の資料には「社外秘も送ってよい」接続だけを使います。" }),
+    el("div", { class: "grid" }, el("label", {}, "主のモデル（点検を始めるときにも選べます）", primary)), list,
+    el("div", { class: "acts" }, el("button", { type: "button", class: "ghost", text: "＋ 接続を足す", onclick: () => {
+      const c = connCard(BLANK, true); list.append(c); syncPrimary(); c.querySelector('[data-f="name"]').focus();
+    } })));
+}
+
 const SECTIONS = [
-  { key: "llm.main", title: "LLM（主）", desc: "主張の抜き出しと判定に使います。", fields: PROFILE, test: "llm:main" },
-  { key: "llm.alt", title: "LLM（別モデル）", desc: "念入りの点検で、主とは別のモデルにも 1 回判定させます。入れなければ使いません。", fields: PROFILE, test: "llm:alt" },
   { key: "check", title: "点検の既定", desc: "資料ごとに、点検を始めるときに変えられます。", fields: [
     ["depth", "点検の深さ", "select", [["standard", "標準（層 1〜3）"], ["deep", "念入り（層 1〜4）"]]],
     ["repeats", "念入り: 判定の回数（1〜15。1 回目を含む）", "number"],
     ["repeat_scope", "念入り: 繰り返す対象", "select", [["support", "1 回目が「支持」の主張だけ"], ["all", "すべての主張"]]],
-    ["use_alt", "念入り: 別モデルでも判定する", "bool"],
+    ["use_alt", "念入り: 別モデル（主のモデルのほかの接続）でも判定する", "bool"],
     ["flip_limit", "フリップ率の上限（これを超えたら「要確認」。0〜0.49）", "number", "0.01"],
     ["repeat_temperature", "2 回目以降の温度（0 だと同じ答えが返りやすい）", "number", "0.1"],
     ["max_claims", "1 つの資料から抜き出す主張の上限", "number"], ["per_page", "1 ページから抜き出す主張の上限", "number"],
-    ["sensitivity", "新しい資料の区分", "select", [["internal", "社外秘（ローカルの LLM だけ）"], ["public", "公開"]]],
+    ["sensitivity", "新しい資料の区分", "select", [["internal", "社外秘（社外秘も送ってよい接続だけを使う）"], ["public", "公開（どの接続も使える）"]]],
   ] },
   { key: "web", title: "外部の確認（通信）", desc: "外へ出るのは、出典の URL・DOI・文献の題名だけです。資料の本文や主張は送りません。", fields: [
     ["enabled", "出典の確認で外へ通信する", "bool"], ["use_proxy", "プロキシを通す", "bool"],
@@ -326,7 +446,7 @@ const pick = (obj, path) => path.split(".").reduce((o, k) => o[k], obj);
 
 function renderSettings() {
   const cfg = S.state.config, form = $("settingsForm");
-  form.replaceChildren(...SECTIONS.map((sec) => {
+  form.replaceChildren(llmSection(), ...SECTIONS.map((sec) => {
     const cur = pick(cfg, sec.key);
     const grid = el("div", { class: "grid" }, sec.fields.map(([name, text, type, extra]) => {
       const id = "f_" + sec.key.replace(".", "_") + "_" + name, v = cur[name];
@@ -339,13 +459,6 @@ function renderSettings() {
     }));
     const out = el("div", { class: "testOut", hidden: true });
     const acts = [];
-    if (sec.test && sec.test.startsWith("llm")) {
-      acts.push(el("button", { type: "button", class: "ghost", text: "接続を試す", onclick: guard(async () => {
-        await saveSettings(true); out.hidden = false; out.textContent = "試しています…";
-        const r = await api("test/llm", { json: { name: sec.test.split(":")[1] } });
-        out.textContent = r.ok ? `つながりました（${r.sec} 秒）: ${r.text}` : "つながりません: " + r.error;
-      }) }));
-    }
     if (sec.test === "web") {
       const url = el("input", { type: "text", id: "testUrl", placeholder: "試す URL（例: https://www.meti.go.jp/）" });
       const q = el("input", { type: "text", id: "testQuery", placeholder: "試す検索語（例: ものづくり白書）" });
@@ -362,11 +475,20 @@ function renderSettings() {
     return el("section", {}, el("h2", { text: sec.title }), el("p", { class: "desc", text: sec.desc }), grid,
       acts.length ? el("div", { class: "acts" }, acts) : null, out);
   }), el("div", { class: "saveBar" }, el("button", { type: "submit", class: "primary", text: "保存する" }),
-    el("span", { class: "hint", text: `PDF: ${S.state.caps.pdf ? "読めます" : "pypdf が要ります（pip install pypdf）"}・Selenium: ${S.state.caps.selenium ? "入っています" : "入っていません（pip install selenium）"}` })));
+    el("span", { class: "hint", text: `PDF: ${S.state.caps.pdf ? "読めます" : "pypdf が要ります（pip install pypdf）"}・Selenium: ${S.state.caps.selenium ? "入っています" : "入っていません（pip install selenium）"}・Claude の SDK: ${S.state.caps.anthropic ? "入っています" : "入っていません（pip install anthropic）"}` })));
+  syncPrimary();
+  $("f_llm_primary").value = cfg.llm.primary;
 }
 
 async function saveSettings(quiet = false) {
-  const patch = {};
+  const patch = { llm: { primary: $("f_llm_primary").value, profiles: [...document.querySelectorAll(".conn")].map((c) => {
+    const x = { id: c.dataset.id };
+    for (const [name, , type] of PROFILE) {
+      const e = c.querySelector(`[data-f="${name}"]`);
+      x[name] = type === "bool" ? e.checked : type === "number" ? Number(e.value) : e.value.trim();
+    }
+    return x;
+  }) } };
   for (const sec of SECTIONS) {
     const target = sec.key.split(".").reduce((o, k) => (o[k] = o[k] || {}), patch);
     for (const [name, , type] of sec.fields) {
@@ -378,6 +500,7 @@ async function saveSettings(quiet = false) {
   }
   S.state.config = (await api("config", { json: patch })).config;
   await loadState();
+  await reloadPlan();
   if (!quiet) { renderSettings(); toast("保存しました"); }
 }
 
@@ -405,11 +528,13 @@ function wire() {
     if (!confirm(`「${S.doc.meta.name}」と点検の結果を消します。よろしいですか？`)) return;
     await api("docs/" + S.docId, { method: "DELETE" }); S.docId = null; S.doc = null; await loadState(); renderDoc();
   });
-  $("docSens").onchange = guard(async (e) => { await api(`docs/${S.docId}/meta`, { json: { sensitivity: e.target.value } }); S.doc.meta.sensitivity = e.target.value; });
+  $("docSens").onchange = guard(async (e) => {       // 区分が変わると、使える接続も変わる
+    await api(`docs/${S.docId}/meta`, { json: { sensitivity: e.target.value } }); await reloadPlan();
+  });
   $("btnRun").onclick = guard(async () => {
     const depth = document.querySelector('input[name="depth"]:checked')?.value || "standard";
     const { run } = await api(`docs/${S.docId}/run`, { json: { depth, repeats: Number($("repeats").value) || 1, repeat_scope: $("scope").value,
-      use_alt: $("useAlt").checked, web: $("useWeb").checked } });
+      use_alt: $("useAlt").checked, web: $("useWeb").checked, main: $("mainModel").value } });
     S.doc.run = run; renderProgress(); schedule();
   });
   $("btnCancel").onclick = guard(async () => { await api(`docs/${S.docId}/cancel`, { json: {} }); toast("止めています…"); });

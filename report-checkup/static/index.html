@@ -61,13 +61,16 @@
           <label><input type="radio" name="depth" value="standard"> 標準 <small>層 1〜3</small></label>
           <label><input type="radio" name="depth" value="deep"> 念入り <small>層 1〜4</small></label>
         </fieldset>
+        <label class="fld" id="fldMain">主のモデル
+          <select id="mainModel"></select>
+        </label>
         <label class="fld" id="fldRepeats">判定の回数
           <input type="number" id="repeats" min="1" max="15" step="1">
         </label>
         <label class="fld" id="fldScope">繰り返す対象
           <select id="scope"><option value="support">「支持」の主張だけ</option><option value="all">すべての主張</option></select>
         </label>
-        <label class="chk" id="fldAlt"><input type="checkbox" id="useAlt"> 別モデルでも判定</label>
+        <label class="chk" id="fldAlt"><input type="checkbox" id="useAlt"> 別モデルでも判定<span id="altCount"></span></label>
         <label class="chk"><input type="checkbox" id="useWeb"> 外部の確認</label>
         <span class="grow"></span>
         <button class="primary" id="btnRun">点検する</button>

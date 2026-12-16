@@ -2,10 +2,10 @@
   "slug": "report-checkup",
   "name": "Report Checkup",
   "path": "report-checkup/",
-  "summary": "受け取った資料（PDF・PowerPoint・Word）のハルシネーション診断。表の合計・増減率の検算、出典（URL・DOI）の実在の確認、主張と根拠の照合を行い、誤りの疑いがある箇所を理由つきで示す。検証役の LLM の作り話は、引用の文字列照合・目隠しの判定・繰り返しと別モデル（回数は画面で指定）で抑える。出典は HTTP で確かめ、届かなければ Selenium で検索サイトを通って開き、ダウンロードのリンクは中身を読む。社外秘はローカル LLM だけで処理。",
+  "summary": "受け取った資料（PDF・PowerPoint・Word）のハルシネーション診断。表の合計・増減率の検算、出典（URL・DOI）の実在の確認、主張と根拠の照合を行い、誤りの疑いがある箇所を理由つきで示す。検証役の LLM の作り話は、引用の文字列照合・目隠しの判定・繰り返しと別モデル（回数は画面で指定）で抑える。出典は HTTP で確かめ、届かなければ Selenium で検索サイトを通って開き、ダウンロードのリンクは中身を読む。LLM の接続（ローカル LLM・Azure OpenAI・OpenAI・Claude）はいくつでも登録でき、主のモデルと別モデルとして 1 回の点検で同時に使う。社外秘の資料は「社外秘も送ってよい」接続だけで処理。",
   "status": "active",
-  "phase": "初版（サンプルとモックで確認。実際の LLM・資料での確認はこれから）",
-  "progress": 55,
+  "phase": "0.2: LLM の接続を複数登録して同時に使える（ローカル LLM・Azure OpenAI・OpenAI・Claude）。確認はサンプルとモックまで。実際の LLM・資料での確認はこれから",
+  "progress": 60,
   "started": "2026-12-16",
   "updated": "2026-12-16",
   "ports": [
@@ -17,7 +17,8 @@
     "Python 標準ライブラリ",
     "pypdf（任意）",
     "Selenium（任意）",
-    "ローカルLLM / OpenAI 互換 / Azure OpenAI"
+    "anthropic SDK（任意）",
+    "ローカルLLM / OpenAI 互換 / Azure OpenAI / Claude"
   ],
   "milestones": [
     {
@@ -51,6 +52,11 @@
       "date": "2026-12-16"
     },
     {
+      "title": "LLM の接続を複数登録して同時に使う（ローカル LLM・Azure OpenAI・OpenAI・Claude。主のモデルは点検ごとに選び、ほかの接続は別モデルとして判定。社外秘の資料はクラウドの接続を外す）",
+      "state": "done",
+      "date": "2026-12-16"
+    },
+    {
       "title": "実際の LLM と実物の資料での確認（偽の支持率・フリップ率の実測、プロンプトの調整）",
       "state": "todo"
     },
@@ -68,18 +74,23 @@
     }
   ],
   "next": [
-    "手元の LLM と実物の報告書で点検し、tools/experiment.py で 4 条件の数字を取る（150 段落・450 件が目安）",
-    "Windows・Edge・社内プロキシで、HTTP → Selenium の切り替えとダウンロードを確かめる",
-    "診断書の書き出しと、Claude（Anthropic API）への直接の接続"
+    "手元の LLM（Qwen・Azure OpenAI・OpenAI・Claude）につないで「接続を試す」と点検を行い、tools/experiment.py で 4 条件の数字を取る（150 段落・450 件が目安）",
+    "Windows・Edge・社内プロキシで、HTTP → Selenium の切り替えとダウンロード、クラウドの LLM へのプロキシ越しの接続を確かめる",
+    "診断書の書き出し（PDF・Word）"
   ],
   "risks": [
     "LLM を使う部分（主張の抜き出し・目隠しの判定）はモック LLM でしか確かめていない。実際の LLM での精度は未測定",
+    "Azure OpenAI・OpenAI・Claude への接続は、同じ形で答えるモックと公式 SDK（anthropic 2.21）で確かめた。実物の API・社内プロキシ越しでは未確認（API キーが無いため）",
     "Selenium の経路は代役の検索サイトとヘッドレスの Chromium で確かめた。実物の Google・Yahoo! は自動のアクセスを断ることがあり、その場合は「確かめられなかった」になる（突破はしない）",
     "DuckDuckGo と Google は HTTP の検索を断る（2026-12-16 に確認）。HTTP の検索は実質 Yahoo! JAPAN だけが通る",
     "引用は実在するが主張を裏づけていない誤りは残る（フリップ率の高い順に人が見る前提）",
     "スキャンの PDF・画像の中の文字・グラフの数値は読めない"
   ],
   "log": [
+    {
+      "date": "2026-12-16",
+      "summary": "LLM の接続を「主・別モデルの 2 つ」から、いくつでも登録して同時に使える形に変更（0.2.0）。Claude（Anthropic の公式 SDK）を追加し、ローカル LLM（Qwen など）・Azure OpenAI・OpenAI・Claude のひな形を用意。主のモデルは点検ごとに選び、念入りではほかの接続すべてが別モデルとして同時に 1 回ずつ判定する。社外秘の資料では「公開の資料だけ」の接続を自動で外す。新しい OpenAI のモデルが受け付けない指定（max_tokens・温度）は外して送り直す。テスト 128 件"
+    },
     {
       "date": "2026-12-16",
       "summary": "点検の状態を、結果を保存してから「終わり」にするよう修正（保存の前に「終わり」が見え、画面に結果が出ないことがあった。Windows の CI で発見）。結果ファイルの置き換えを Windows で読み手がいても通るようにした。日本語を出せないコンソールでも起動・実験ツールが落ちないようにした"
@@ -89,18 +100,30 @@
       "summary": "初版を作成。4 つの検査（検算・出典の実在・根拠との照合・出典の無い断定）、4 層の検証役（判定の回数は画面で指定）、HTTP → Selenium の通信とダウンロードの中身の確認、画面、実験ツール、テスト 101 件、App Portal への登録"
     }
   ],
-  "version": "0.1.0",
+  "version": "0.2.0",
   "images": [
     {
-      "file": "images/report-checkup/2026-12-16-findings.jpg",
-      "kind": "gui",
-      "caption": "指摘の確認: 出典の Word をダウンロードして読み、本文の値（2.8年）と出典の値（3.4年）の食い違いを示す",
+      "file": "images/report-checkup/2026-12-16-connections.jpg",
+      "kind": "change",
+      "caption": "設定: LLM の接続をいくつでも登録（ローカル LLM・Azure OpenAI・OpenAI・Claude）。接続ごとに、送ってよい資料・プロキシ・別モデルに加えるかを決める",
+      "date": "2026-12-16"
+    },
+    {
+      "file": "images/report-checkup/2026-12-16-run-models.jpg",
+      "kind": "change",
+      "caption": "実行バーに「主のモデル」の選択と別モデルの数を追加。結果に、使ったモデルを表示",
       "date": "2026-12-16"
     },
     {
       "file": "images/report-checkup/2026-12-16-main.jpg",
       "kind": "gui",
-      "caption": "点検の結果: 判定ごとの件数、照合できた割合、本文のハイライト、指摘（検算の式・根拠の引用）",
+      "caption": "点検の結果: 主のモデルを選び、念入りでは登録したほかの接続（Azure OpenAI・OpenAI・Claude）も別モデルとして同時に判定する（モック LLM での表示）",
+      "date": "2026-12-16"
+    },
+    {
+      "file": "images/report-checkup/2026-12-16-findings.jpg",
+      "kind": "gui",
+      "caption": "指摘の確認: 出典の Word をダウンロードして読み、本文の値（2.8年）と出典の値（3.4年）の食い違いを示す",
       "date": "2026-12-16"
     }
   ]

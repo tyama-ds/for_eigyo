@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-from helpers import make_cfg, mock_llm
+from helpers import make_cfg, mock_llm, prof
 from checkup import claims as C, verifier as V
 from checkup.llm import LLM, PolicyError
 
@@ -21,6 +21,7 @@ OK = claim("2024年度の国内出荷台数は12,400台である。", "国内出
 BAD = claim("導入企業の平均の投資回収期間は2.8年である。", "導入企業の平均の投資回収期間はいくつですか", "2.8年", "C2")
 NONE = claim("中小企業の導入率は2024年に18%に達した。", "中小企業の導入率（2024年）はいくつですか", "18%", "C3")
 STD = {"depth": "standard", "repeats": 5, "repeat_scope": "support", "use_alt": True, "flip_limit": 0.2}
+# テストでは use_alt=True を「別モデルは alt」、False を「別モデルなし」と読み替える（verify が見るのは judges）
 
 
 class Layers(unittest.TestCase):
@@ -39,7 +40,9 @@ class Layers(unittest.TestCase):
         self.llm = LLM(make_cfg(self.port, alt=True))
 
     def verify(self, c, **params):
-        return V.verify(self.llm, c, UNITS, {**STD, **params}, sensitivity="internal")
+        p = {**STD, **params}
+        p.setdefault("judges", ["alt"] if p.pop("use_alt") else [])
+        return V.verify(self.llm, c, UNITS, p, sensitivity="internal")
 
     def blind_calls(self):
         return [r for r in mock_llm.REQUESTS if "[TASK:rc_blind]" in r["prompt"]]
@@ -104,8 +107,22 @@ class Layers(unittest.TestCase):
     def test_alt_model_adds_one_vote(self):
         r = self.verify(OK, depth="deep", repeats=3, use_alt=True)
         self.assertEqual(len(r["votes"]), 4)
-        self.assertEqual([c["model"] for c in self.blind_calls()], ["mock", "mock", "mock", "alt-model"])
+        self.assertEqual(sorted(c["model"] for c in self.blind_calls()), ["alt-model", "mock", "mock", "mock"])
         self.assertEqual(r["votes"][-1]["model"], self.llm.label("alt"))
+
+    def test_every_other_connection_votes_once(self):
+        """別モデルは何個でも: それぞれ 1 回ずつ、主のモデルの繰り返しと同時に判定する。"""
+        cfg = make_cfg(self.port, alt=True)
+        for pid in ("third", "off"):
+            cfg["llm"]["profiles"].append(dict(prof(cfg, "alt"), id=pid, name=pid, model=pid + "-model"))
+        prof(cfg, "off")["enabled"] = False
+        mock_llm.NEI_MODELS.add("third-model")
+        r = V.verify(LLM(cfg), OK, UNITS, {**STD, "depth": "deep", "repeats": 3, "judges": ["alt", "third", "off", "gone"]},
+                     sensitivity="internal")
+        self.assertEqual(sorted(c["model"] for c in self.blind_calls()), ["alt-model", "mock", "mock", "mock", "third-model"])
+        self.assertEqual([v["model"] for v in r["votes"]], ["main", "main", "main", "alt", "third"])
+        self.assertEqual([v["outcome"] for v in r["votes"]], ["support"] * 4 + ["nei"])
+        self.assertEqual((r["verdict"], r["flip"]), ("support", 0.2))
 
     def test_only_supports_are_repeated_by_default(self):
         r = self.verify(BAD, depth="deep", repeats=5)
@@ -138,11 +155,10 @@ class Layers(unittest.TestCase):
 
     def test_alt_failure_keeps_main_votes(self):
         cfg = make_cfg(self.port, alt=True)
-        cfg["llm"]["alt"]["base_url"] = "http://127.0.0.1:9/v1"
-        cfg["llm"]["alt"]["timeout"] = 2
-        r = V.verify(LLM(cfg), OK, UNITS, {**STD, "depth": "deep", "repeats": 2}, sensitivity="internal")
+        prof(cfg, "alt").update(base_url="http://127.0.0.1:9/v1", timeout=2)
+        r = V.verify(LLM(cfg), OK, UNITS, {**STD, "depth": "deep", "repeats": 2, "judges": ["alt"]}, sensitivity="internal")
         self.assertEqual((r["verdict"], len(r["votes"])), ("support", 2))
-        self.assertIn("別モデルの判定は取れませんでした", r["reason"])
+        self.assertIn("別モデル（alt）の判定は取れませんでした", r["reason"])
 
     def test_tally(self):
         votes = [{"outcome": o} for o in ("support", "support", "support", "nei", "refute")]
@@ -160,7 +176,7 @@ class Layers(unittest.TestCase):
 
     def test_internal_text_never_goes_to_cloud(self):
         cfg = make_cfg(self.port)
-        cfg["llm"]["main"]["location"] = "cloud"
+        prof(cfg)["location"] = "cloud"
         with self.assertRaises(PolicyError):
             LLM(cfg).chat("社外秘の本文", sensitivity="internal")
         self.assertEqual(mock_llm.REQUESTS, [])

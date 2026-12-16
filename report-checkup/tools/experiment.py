@@ -167,6 +167,7 @@ def main(argv=None) -> int:
     ap.add_argument("--limit", type=int, default=150, help="使う段落の数（既定 150 = 450 件）")
     ap.add_argument("--repeats", type=int, default=5, help="条件 4 で判定を取る回数")
     ap.add_argument("--no-alt", action="store_true", help="条件 4 で別モデルを使わない")
+    ap.add_argument("--main", default="", help="主のモデルにする接続の id（既定: 設定の主のモデル）")
     ap.add_argument("--sensitivity", default="internal", choices=("internal", "public"))
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", help="結果を書く JSON")
@@ -175,13 +176,15 @@ def main(argv=None) -> int:
         sys.path.insert(0, str(ROOT / "tests"))
         import mock_llm
         srv = mock_llm.start()
-        cfg = config.clean({})
-        cfg["llm"]["main"].update(base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1", model="mock", use_proxy=False)
+        cfg = config.clean({"llm": {"primary": "mock", "profiles": [
+            {"id": "mock", "name": "mock", "base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1", "model": "mock",
+             "enabled": True}]}})
         paragraphs = SAMPLE
     elif args.input:
         cfg, paragraphs = config.load(), load_paragraphs(args.input)
-        if not config.llm_ready(cfg):
-            print("[エラー] LLM が未設定です（アプリの「設定」で入れてください）")
+        if not config.plan(cfg, args.sensitivity, args.main)["main"]:
+            print("[エラー] 使える LLM の接続がありません（アプリの「設定」で入れてください。社外秘の段落には"
+                  "「社外秘も送ってよい」接続が要ります。公開の段落なら --sensitivity public）")
             return 2
     else:
         ap.print_help()
@@ -190,8 +193,9 @@ def main(argv=None) -> int:
     if not items:
         print("[エラー] 数値を含む文のある段落がありません")
         return 2
-    llm = LLM(cfg)
-    params = {"repeats": args.repeats, "repeat_scope": "all", "use_alt": not args.no_alt,
+    use = config.plan(cfg, args.sensitivity, args.main)      # 段落の区分で使える接続（主のモデルと別モデル）
+    llm = LLM(cfg, use["main"])
+    params = {"repeats": args.repeats, "repeat_scope": "all", "judges": [] if args.no_alt else use["judges"],
               "flip_limit": cfg["check"]["flip_limit"], "repeat_temperature": cfg["check"]["repeat_temperature"]}
     results = []
     for i, it in enumerate(items, 1):
@@ -201,7 +205,7 @@ def main(argv=None) -> int:
     table = score(items, results)
     print(show(table, len(items)))
     if args.out:
-        Path(args.out).write_text(json.dumps({"params": params, "model": llm.label("main"), "table": table,
+        Path(args.out).write_text(json.dumps({"params": params, "model": llm.label("main"), "judges": [llm.label(j) for j in params["judges"]], "table": table,
                                               "items": [dict(it, result=r) for it, r in zip(items, results)]},
                                              ensure_ascii=False, indent=1), encoding="utf-8")
     return 0

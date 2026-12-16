@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from helpers import BROWSER, BROWSER_WHY, fake_web, make_cfg, mock_llm, site
+from helpers import BROWSER, BROWSER_WHY, HAS_CLAUDE_SDK, claude, fake_web, make_cfg, mock_llm, prof, site
 from checkup import config, pipeline, samples
 import server
 
@@ -52,8 +52,8 @@ class Base(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def check(self, *, source=False, cfg=None, **params):
-        meta = self.store.create(*samples.sample_report(site(self.wport)))
+    def check(self, *, source=False, cfg=None, sensitivity="internal", **params):
+        meta = self.store.create(*samples.sample_report(site(self.wport)), sensitivity)
         if source:
             self.store.add_source(meta["id"], *samples.sample_source())
         self.store.start(meta["id"], cfg or self.cfg, params)
@@ -161,10 +161,71 @@ class Sample(Base):
 
     def test_cloud_llm_refuses_internal_document(self):
         cfg = make_cfg(self.llm.server_address[1], self.wport)
-        cfg["llm"]["main"]["location"] = "cloud"
+        prof(cfg)["location"] = "cloud"
         res, _ = self.check(cfg=cfg)
         self.assertEqual(mock_llm.REQUESTS, [])                                      # 本文は 1 文字も送っていない
-        self.assertTrue(any("社外秘" in n or "クラウド" in n for n in res["summary"]["notes"]), res["summary"]["notes"])
+        notes = res["summary"]["notes"]
+        self.assertTrue(any("社外秘" in n and "送っていません" in n for n in notes), notes)
+        self.assertTrue(any("使える LLM の接続が無い" in n for n in notes), notes)
+        self.assertEqual({f["check"] for f in res["findings"]}, {"A", "B"})
+
+    def test_connections_are_used_together(self):
+        """公開の資料: 主のモデル（ローカル）が繰り返し、別モデル（alt と Claude の形の接続）も 1 回ずつ判定する。"""
+        cfg = make_cfg(self.llm.server_address[1], self.wport, alt=True)
+        prof(cfg, "alt")["location"] = "cloud"
+        res, _ = self.check(cfg=cfg, sensitivity="public", depth="deep", repeats=2, repeat_scope="all", web=False, source=True)
+        judged = [f for f in res["findings"] if f["check"] == "C" and f.get("votes")]
+        self.assertTrue(judged)
+        self.assertTrue(all([v["model"] for v in f["votes"]] == ["main", "main", "alt"] for f in judged))
+        self.assertEqual(res["summary"]["models"], {"main": "main / mock", "judges": ["alt / alt-model"], "skipped": []})
+
+    def test_internal_document_skips_cloud_connections(self):
+        """社外秘の資料: クラウドの接続は別モデルにも使わない。主のモデルに選ばれていても、使える接続に替える。"""
+        cfg = make_cfg(self.llm.server_address[1], self.wport, alt=True)
+        prof(cfg, "alt")["location"] = "cloud"
+        res, _ = self.check(cfg=cfg, depth="deep", repeats=2, repeat_scope="all", web=False, source=True, main="alt")
+        self.assertEqual({r["model"] for r in mock_llm.REQUESTS}, {"mock"})          # alt-model へは 1 回も送っていない
+        notes = res["summary"]["notes"]
+        self.assertTrue(any("社外秘" in n and "alt" in n and "送っていません" in n for n in notes), notes)
+        self.assertTrue(any("主のモデルに選んだ接続（alt）" in n for n in notes), notes)
+        self.assertEqual(res["summary"]["models"]["skipped"], ["alt / alt-model"])
+        self.assertTrue(all(len(f["votes"]) == 2 for f in res["findings"] if f["check"] == "C" and f.get("votes")))
+
+    def test_main_model_can_be_chosen_per_run(self):
+        cfg = make_cfg(self.llm.server_address[1], self.wport, alt=True)
+        res, _ = self.check(cfg=cfg, web=False, source=True, main="alt")
+        self.assertEqual({r["model"] for r in mock_llm.REQUESTS}, {"alt-model"})
+        self.assertEqual(res["summary"]["models"]["main"], "alt / alt-model")
+
+    @unittest.skipUnless(HAS_CLAUDE_SDK, "anthropic（公式 SDK）が要ります")
+    def test_claude_as_main_and_as_judge(self):
+        cfg = make_cfg(self.llm.server_address[1], self.wport)
+        claude(cfg, self.llm.server_address[1])
+        res, _ = self.check(cfg=cfg, sensitivity="public", depth="deep", repeats=2, repeat_scope="all", web=False, source=True)
+        judged = [f for f in res["findings"] if f["check"] == "C" and f.get("votes")]
+        self.assertTrue(judged)
+        self.assertTrue(all([v["model"] for v in f["votes"]] == ["main", "main", "Claude"] for f in judged))
+        self.assertTrue(any(r["path"] == "/v1/messages" for r in mock_llm.REQUESTS))
+        mock_llm.reset()
+        res2, _ = self.check(cfg=cfg, sensitivity="public", web=False, source=True, main="claude")   # Claude が主のモデル
+        self.assertEqual({r["path"] for r in mock_llm.REQUESTS}, {"/v1/messages"})
+        self.assertEqual(res2["summary"]["verdicts"], self.check(cfg=cfg, sensitivity="public", web=False, source=True)[0]["summary"]["verdicts"])
+
+    @unittest.skipUnless(HAS_CLAUDE_SDK, "anthropic（公式 SDK）が要ります")
+    def test_refused_claim_does_not_stop_the_run(self):
+        cfg = make_cfg(self.llm.server_address[1], self.wport)
+        claude(cfg, self.llm.server_address[1])
+        real = pipeline.verifier.verify
+
+        def flaky(llm, claim, *a, **kw):
+            mock_llm.CLAUDE_STOP[0] = "refusal" if "2.8年" in claim["quote"] else "end_turn"
+            return real(llm, claim, *a, **kw)
+        with mock.patch.object(pipeline.verifier, "verify", flaky):
+            res, _ = self.check(cfg=cfg, sensitivity="public", web=False, source=True, main="claude")
+        got = [f for f in res["findings"] if f["check"] == "C"]
+        self.assertTrue(any(f["verdict"] == "unknown" and "断りました" in f["reason"] for f in got), got)
+        self.assertTrue(any(f["verdict"] in ("support", "refute") for f in got))      # ほかの主張は照合を続ける
+        self.assertTrue(any("LLM が答えなかった主張が 1 件" in n for n in res["summary"]["notes"]))
 
     def test_done_only_after_result_is_saved(self):
         real, seen = pipeline.Store._write, []
@@ -291,17 +352,44 @@ class Api(unittest.TestCase):
         self.call(f"/api/docs/{got['meta']['id']}", method="DELETE")
 
     def test_config_roundtrip(self):
-        code, got = self.call("/api/config", data={"check": {"repeats": 7, "depth": "deep"}, "llm": {"main": {"api_key": "sk-secret"}},
+        code, got = self.call("/api/config", data={"check": {"repeats": 7, "depth": "deep"}, "llm": {"profiles": [{"id": "main", "name": "main", "api_key": "sk-secret", "model": "mock", "enabled": True,
+                                 "base_url": config.profile(config.load(), "main")["base_url"]}]},
                                                     "web": {"allow_private": True}})
         self.assertEqual((code, got["config"]["check"]["repeats"], got["config"]["check"]["depth"]), (200, 7, "deep"))
-        self.assertEqual(got["config"]["llm"]["main"]["api_key"], "")
-        self.assertTrue(got["config"]["llm"]["main"]["api_key_set"])
+        self.assertEqual(got["config"]["llm"]["profiles"][0]["api_key"], "")
+        self.assertTrue(got["config"]["llm"]["profiles"][0]["api_key_set"])
         self.assertFalse(config.load()["web"]["allow_private"])
         self.call("/api/config", data={"check": {"repeats": 5, "depth": "standard"}})
 
+    def test_document_carries_the_plan(self):
+        """資料を開くと、その区分で使える接続（主のモデルの候補・別モデル）が返る。区分を変えると変わる。"""
+        cfg = config.load()
+        saved = [dict(p) for p in cfg["llm"]["profiles"]]
+        cfg["llm"]["profiles"].append(dict(saved[0], id="cloud", name="cloud", model="alt-model", location="cloud"))
+        config.save(cfg)
+        self.addCleanup(lambda: config.save(config.load() | {"llm": {"primary": "main", "profiles": saved}}))
+        doc = self.call("/api/sample", data={})[1]["meta"]["id"]
+        self.addCleanup(lambda: self.call(f"/api/docs/{doc}", method="DELETE"))
+        self.assertEqual(self.call(f"/api/docs/{doc}")[1]["plan"],
+                         {"main": "main", "judges": [], "usable": ["main"], "skipped": ["cloud"], "asked": ""})
+        self.call(f"/api/docs/{doc}/meta", data={"sensitivity": "public"})
+        plan = self.call(f"/api/docs/{doc}")[1]["plan"]
+        self.assertEqual((plan["usable"], plan["judges"], plan["skipped"]), (["main", "cloud"], ["cloud"], []))
+        code, got = self.call(f"/api/docs/{doc}/run", data={"main": "cloud", "web": False})
+        self.assertEqual((code, got["run"]["params"]["main"]), (200, "cloud"))
+        for _ in range(600):
+            state = self.call(f"/api/docs/{doc}")[1]
+            if state["run"]["state"] != "running":
+                break
+            time.sleep(0.05)
+        self.assertEqual(state["result"]["summary"]["models"]["main"], "cloud / alt-model")
+        st = self.call("/api/state")[1]
+        self.assertEqual([p["ready"] for p in st["config"]["llm"]["profiles"]], [True, True])
+        self.assertIn("anthropic", st["caps"])
+
     def test_llm_test_button(self):
-        self.assertTrue(self.call("/api/test/llm", data={"name": "main"})[1]["ok"])
-        self.assertFalse(self.call("/api/test/llm", data={"name": "alt"})[1]["ok"])
+        self.assertTrue(self.call("/api/test/llm", data={"id": "main"})[1]["ok"])
+        self.assertFalse(self.call("/api/test/llm", data={"id": "nothing"})[1]["ok"])
 
     def test_other_sites_are_refused(self):
         self.assertEqual(self.call("/api/sample", data={}, headers={"Origin": "http://evil.example"})[0], 403)

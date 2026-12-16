@@ -183,6 +183,17 @@ mark.sel, .card.sel { outline: 2px solid var(--accent); outline-offset: 1px; }
 .grid input[type="text"], .grid input[type="password"], .grid input[type="number"], .grid select { width: 100%;
   font-size: 14px; color: var(--ink); }
 .grid small { color: var(--ink2); }
+.conn { border: 1px solid var(--line); border-radius: var(--radius); margin-top: 10px; }
+.conn > summary { display: flex; gap: 12px; align-items: baseline; padding: 8px 12px; cursor: pointer; flex-wrap: wrap; }
+.conn > summary .nm { font-weight: 600; }
+.conn > summary .kd { color: var(--ink2); font-size: 12.5px; }
+.conn > summary .st { margin-left: auto; font-size: 12px; padding: 0 10px; border-radius: 99px; border: 1px solid var(--line2);
+  color: var(--ink2); }
+.conn > summary .st.on { border-color: var(--support); color: #006c10; }
+.conn[open] > summary { border-bottom: 1px solid var(--line); }
+.conn > .grid, .conn > .acts, .conn > .desc, .conn > .testOut { margin: 12px; }
+.conn > .desc.warn { color: #8a4b00; background: #fff6e0; border: 1px solid var(--review); border-radius: 6px; padding: 6px 10px; }
+.fld select { max-width: 340px; }
 .acts { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
 .testOut { font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); border-radius: 6px;
   padding: 8px 10px; margin-top: 8px; }

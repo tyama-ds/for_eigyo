@@ -3,7 +3,8 @@
     python report-checkup/server.py            # http://127.0.0.1:8770
     python report-checkup/server.py --open     # 起動後にブラウザを開く
 
-標準ライブラリだけで起動する。PDF を読むには pypdf、Selenium での確認には selenium を入れる（どちらも任意）。
+標準ライブラリだけで起動する。PDF を読むには pypdf、Selenium での確認には selenium、
+Claude（Anthropic）を使うには anthropic を入れる（どれも任意）。
 """
 from __future__ import annotations
 
@@ -36,7 +37,8 @@ STORE: pipeline.Store | None = None
 def caps() -> dict:
     """入っている任意の部品（画面の案内に使う）。"""
     has = lambda m: importlib.util.find_spec(m) is not None  # noqa: E731
-    return {"pdf": has("fitz") or has("pypdf"), "selenium": has("selenium"), "z3": has("z3")}
+    return {"pdf": has("fitz") or has("pypdf"), "selenium": has("selenium"), "z3": has("z3"),
+            "anthropic": has("anthropic")}
 
 
 def test_web(cfg: dict, url: str, query: str) -> dict:
@@ -150,12 +152,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"app": APP_ID, "name": APP_NAME, "version": __version__})
         if p == ["state"] and m == "GET":
             return self._json({"version": __version__, "config": config.public(cfg), "docs": store.list(),
-                               "caps": caps(), "llm_ready": config.llm_ready(cfg), "alt_ready": config.llm_ready(cfg, "alt"),
+                               "caps": caps(), "llm_ready": config.llm_ready(cfg),
                                "labels": pipeline.VERDICT_LABEL, "order": list(pipeline.VERDICTS)})
         if p == ["config"] and m == "POST":
             return self._json({"config": config.public(config.update(cfg, self._data()))})
         if p == ["test", "llm"] and m == "POST":
-            return self._json(llm.test(cfg, str(self._data().get("name") or "main")))
+            return self._json(llm.test(cfg, str(self._data().get("id") or "")))
         if p == ["test", "web"] and m == "POST":
             d = self._data()
             return self._json(test_web(cfg, str(d.get("url") or "").strip(), str(d.get("query") or "").strip()))
@@ -173,7 +175,8 @@ class Handler(BaseHTTPRequestHandler):
             doc_id, rest = p[1], p[2:]
             if not rest:
                 if m == "GET":
-                    return self._json(store.get(doc_id))
+                    doc = store.get(doc_id)             # plan: この資料の区分で使える接続（主のモデルの候補・別モデル）
+                    return self._json(doc | {"plan": config.plan(cfg, doc["meta"].get("sensitivity", "internal"))})
                 if m == "DELETE":
                     store.delete(doc_id)
                     return self._json({"ok": True})

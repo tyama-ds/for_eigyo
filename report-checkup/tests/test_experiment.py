@@ -58,7 +58,7 @@ class Run(unittest.TestCase):
         self.addCleanup(mock_llm.reset)
         llm = LLM(make_cfg(srv.server_address[1]))
         items = E.build(E.SAMPLE[:2], seed=0)
-        params = {"repeats": 3, "repeat_scope": "all", "use_alt": False, "flip_limit": 0.2}
+        params = {"repeats": 3, "repeat_scope": "all", "judges": [], "flip_limit": 0.2}
         results = [E.run_item(llm, it, params, "internal") for it in items]
         self.assertTrue(all(set(r) == set(E.CONDITIONS) for r in results))
         table = E.score(items, results)

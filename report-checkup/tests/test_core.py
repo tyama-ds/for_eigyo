@@ -165,6 +165,52 @@ class Config(unittest.TestCase):
         self.assertEqual(cfg["web"]["engines"], ["duckduckgo", "google", "yahoo"])
         self.assertEqual(cfg["web"]["browser"]["engines"], ["google", "yahoo"])
         self.assertFalse(config.llm_ready(cfg))
+        got = {p["id"]: p for p in cfg["llm"]["profiles"]}                      # ひな形: ローカル・Azure・OpenAI・Claude
+        self.assertEqual(list(got), ["local", "azure", "openai", "anthropic"])
+        self.assertEqual([got[k]["provider"] for k in got], ["openai", "azure", "openai", "anthropic"])
+        self.assertEqual([got[k]["location"] for k in got], ["local", "cloud", "cloud", "cloud"])
+        self.assertEqual((cfg["llm"]["primary"], got["anthropic"]["model"]), ("local", "claude-opus-5-5"))
+
+    def test_old_two_slot_file_is_migrated(self):
+        cfg = config.clean({"llm": {"main": {"base_url": "http://a/v1", "model": "qwen", "api_key": "k1"},
+                                    "alt": {"base_url": "http://b/v1", "model": "other", "location": "cloud"}}})
+        ids = [p["id"] for p in cfg["llm"]["profiles"]]
+        self.assertEqual(ids[:2], ["main", "alt"])
+        self.assertEqual(cfg["llm"]["primary"], "main")
+        self.assertEqual(config.profile(cfg, "main")["api_key"], "k1")
+        self.assertEqual(config.plan(cfg, "internal"), {"main": "main", "judges": [], "usable": ["main"],
+                                                         "skipped": ["alt"], "asked": ""})
+        self.assertEqual(config.plan(cfg, "public")["judges"], ["alt"])
+        alone = config.clean({"llm": {"main": {"base_url": "http://a/v1", "model": "qwen"}, "alt": {}}})
+        self.assertNotIn("alt", [p["id"] for p in alone["llm"]["profiles"]])       # 空の別モデルは移さない
+
+    def test_plan_picks_connections_by_sensitivity(self):
+        one = lambda pid, **kw: {"id": pid, "base_url": "http://x/v1", "model": pid, "enabled": True} | kw  # noqa: E731
+        cfg = config.clean({"llm": {"primary": "cloud1", "profiles": [
+            one("cloud1", location="cloud"), one("local1"), one("local2", judge=False), one("off", enabled=False),
+            one("empty", model=""), {"id": "claude", "provider": "anthropic", "model": "claude-opus-5-5",
+                                     "location": "cloud", "enabled": True}]}})
+        pub = config.plan(cfg, "public")
+        self.assertEqual((pub["main"], pub["judges"], pub["skipped"]), ("cloud1", ["local1", "claude"], []))
+        self.assertEqual(pub["usable"], ["cloud1", "local1", "local2", "claude"])     # Claude は URL が空でも使える
+        own = config.plan(cfg, "internal")                                            # 社外秘: クラウドの接続は外す
+        self.assertEqual((own["main"], own["judges"], own["skipped"]), ("local1", [], ["cloud1", "claude"]))
+        asked = config.plan(cfg, "internal", "claude")
+        self.assertEqual((asked["main"], asked["asked"]), ("local1", "claude"))
+        self.assertEqual(config.plan(cfg, "public", "local2")["main"], "local2")
+        self.assertEqual(config.plan(config.clean({}), "public")["main"], "")
+
+    def test_profiles_are_cleaned(self):
+        cfg = config.clean({"llm": {"primary": "zz", "profiles": [
+            {"id": "A b!", "provider": "x", "location": "moon", "max_tokens": 5, "effort": "huge", "base_url": " http://h/v1/ "},
+            {"id": "ab"}, "junk", {"id": ""}] + [{"id": f"p{i}"} for i in range(20)]}})
+        ps = cfg["llm"]["profiles"]
+        self.assertEqual(len(ps), config.MAX_PROFILES)
+        self.assertEqual(len({p["id"] for p in ps}), len(ps))                         # id は重ならない
+        self.assertEqual((ps[0]["id"], ps[0]["provider"], ps[0]["location"], ps[0]["max_tokens"], ps[0]["effort"],
+                          ps[0]["base_url"]), ("ab", "openai", "local", 256, "", "http://h/v1"))
+        self.assertEqual(cfg["llm"]["primary"], ps[0]["id"])
+        self.assertEqual(config.clean({"llm": {"profiles": []}})["llm"], {"primary": "", "profiles": []})
 
     def test_repeats_are_clamped(self):
         for given, want in ((0, 1), (3, 3), (99, 15), ("x", 5)):
@@ -172,17 +218,27 @@ class Config(unittest.TestCase):
         self.assertLessEqual(config.clean({"check": {"flip_limit": 0.9}})["check"]["flip_limit"], 0.49)
 
     def test_update_keeps_secret_and_locked_keys(self):
-        cfg = config.update(config.load(), {"llm": {"main": {"api_key": "sk-test", "model": "m", "base_url": "http://x/v1"}}})
+        one = {"id": "a", "name": "A", "api_key": "sk-test", "model": "m", "base_url": "http://x/v1", "enabled": True}
+        two = {"id": "b", "name": "B", "api_key": "sk-two", "model": "m2", "base_url": "http://y/v1", "enabled": True}
+        cfg = config.update(config.load(), {"llm": {"primary": "b", "profiles": [one, two]}})
         self.assertTrue(config.llm_ready(cfg))
-        pub = config.public(cfg)
-        self.assertEqual(pub["llm"]["main"]["api_key"], "")
-        self.assertTrue(pub["llm"]["main"]["api_key_set"])
-        cfg = config.update(cfg, {"llm": {"main": {"api_key": ""}}, "web": {"allow_private": True,
-                                                                             "engine_urls": {"google": {"search": "http://evil/"}}}})
-        self.assertEqual(cfg["llm"]["main"]["api_key"], "sk-test")
+        self.assertEqual((cfg["llm"]["primary"], [p["id"] for p in cfg["llm"]["profiles"]]), ("b", ["a", "b"]))
+        pub = config.public(cfg)["llm"]["profiles"]
+        self.assertEqual([(p["api_key"], p["api_key_set"], p["ready"]) for p in pub], [("", True, True)] * 2)
+        # 画面からの保存: 空の api_key は「変えない」。一覧に無い接続は消える。新しい接続は足される
+        cfg = config.update(cfg, {"llm": {"profiles": [{**one, "api_key": "", "model": "m9"},
+                                                       {"id": "c", "model": "new", "base_url": "http://z/v1"}]},
+                                  "web": {"allow_private": True, "engine_urls": {"google": {"search": "http://evil/"}}}})
+        self.assertEqual([(p["id"], p["api_key"], p["model"]) for p in cfg["llm"]["profiles"]],
+                         [("a", "sk-test", "m9"), ("c", "", "new")])
+        self.assertEqual(cfg["llm"]["primary"], "a")                                   # 消えた接続は主のモデルにしない
         self.assertFalse(cfg["web"]["allow_private"])
         self.assertEqual(cfg["web"]["engine_urls"], {})
-        self.assertEqual(config.load()["llm"]["main"]["api_key"], "sk-test")
+        self.assertEqual(config.profile(config.load(), "a")["api_key"], "sk-test")
+        cfg = config.update(cfg, {"llm": {"profiles": [{**one, "api_key": "", "api_key_clear": True}]}})
+        self.assertEqual(config.profile(cfg, "a")["api_key"], "")
+        cfg = config.update(cfg, {"check": {"repeats": 3}})                            # llm を送らなければ接続はそのまま
+        self.assertEqual([p["id"] for p in cfg["llm"]["profiles"]], ["a"])
 
 
 if __name__ == "__main__":
