@@ -1,0 +1,5 @@
+# Report Checkup は標準ライブラリだけで起動する。以下は用途に応じて入れる任意の依存。
+pypdf>=4.0          # PDF を読む（純 Python）。PDF を点検するなら必須
+anthropic>=1.0      # LLM の接続に Claude（Anthropic）を使う場合（確かめた版: 2.21）
+selenium>=4.11      # 出典の確認で、HTTP で届かないページをブラウザ（Edge / Chrome）で開く。ドライバーは Selenium が自動で用意する
+# pymupdf           # PDF の抽出をより高精度・高速に（入っていれば pypdf より優先。AGPL ライセンスに注意）

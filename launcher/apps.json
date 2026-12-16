@@ -167,6 +167,21 @@
       "wait_port": 8760
     },
     {
+      "id": "report-checkup",
+      "name": "Report Checkup",
+      "description": "受け取った資料（PDF/PowerPoint/Word）のハルシネーション診断。表の合計・増減率の検算、出典（URL・DOI）の実在の確認、主張と根拠の照合を行い、誤りの疑いがある箇所を理由つきで示す。検証役の LLM の作り話は、引用の文字列照合・目隠しの判定・繰り返しと別モデルで抑える。出典は HTTP で確かめ、届かなければブラウザ（Selenium）に切り替える。社外秘はローカルLLMだけで処理",
+      "icon": "docs",
+      "cwd": "../report-checkup",
+      "command": [
+        "{python}",
+        "server.py",
+        "--port",
+        "8770"
+      ],
+      "url": "http://127.0.0.1:8770",
+      "wait_port": 8770
+    },
+    {
       "id": "fermiscope",
       "name": "FermiScope",
       "description": "証拠に基づくフェルミ推定。問いを分解→Web検索で各パラメータの出典を収集・採点→敵対的検証→モンテカルロで弱気/基準/強気と感度分析。数値はローカルPythonで決定論計算。HTML/PDF/Word/Excel/PowerPointを取得し、出典・仮定・監査ログつきで表示",
