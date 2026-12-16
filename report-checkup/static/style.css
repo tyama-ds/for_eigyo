@@ -119,9 +119,7 @@ select:hover, input:hover { border-color: var(--ink2); }
 /* ------------------------------------------------------------ はじめの画面 */
 .work { padding: 20px 26px 60px; min-width: 0; }
 .hero { max-width: 880px; margin: 3vh auto 0; display: grid; gap: 18px; justify-items: center; text-align: center; }
-.eyebrow { font-size: 12.5px; font-weight: 700; letter-spacing: .08em; color: var(--accent); background: var(--accent-soft);
-  padding: 3px 14px; border-radius: 99px; }
-.hero h2 { font-size: 28px; line-height: 1.4; letter-spacing: .01em; }
+.hero h2 { font-size: 24px; line-height: 1.4; letter-spacing: .01em; }
 .lead { color: var(--ink2); max-width: 640px; font-size: 15px; }
 .flow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px; width: 100%; margin-top: 6px; }
 .flow li { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px 14px 16px;
