@@ -4,8 +4,10 @@
            ─▶ B 出典の実在（外部の確認）─▶ C 根拠との照合（4 層の検証役）─▶ D 出典の無い断定 ─▶ 集計
 
 判定（verdict）:
-  support 支持 / refute 反証（検算の不一致を含む）/ nosource 出典が実在しない / weak 根拠不足 /
+  support 支持 / refute 反証（検算の不一致を含む）/ nosource 出典に問題 / weak 根拠不足 /
   review 要確認（判定が割れた・題名が合わない など）/ unknown 確かめられなかった
+判定の内訳（sub）は SUBS。根拠の由来（basis）は external 外部の出典 / companion 根拠の資料 / self この資料の本文。
+「この資料の本文と合っている」だけの主張は support・sub=self（資料内で整合）とし、外部の根拠で確かめた件数には入れない。
 
 資料は data/docs/<id>/ に置く（元のファイル・ページの本文・根拠の資料・結果）。
 """
@@ -26,8 +28,54 @@ from .llm import LLM, LLMError
 from .web import Web
 
 VERDICTS = ("refute", "nosource", "review", "weak", "unknown", "support")       # 重い順
-VERDICT_LABEL = {"support": "支持", "refute": "反証", "nosource": "出典が実在しない", "weak": "根拠不足",
+VERDICT_LABEL = {"support": "支持", "refute": "反証", "nosource": "出典に問題", "weak": "根拠不足",
                  "review": "要確認", "unknown": "確かめられなかった"}
+# 判定の内訳: {判定: {内訳: (ラベル, 説明)}}。画面は、タイルを開いたときにこの順で件数を出し、説明を「i」で見せる
+SUBS = {
+    "support": {
+        "ext": ("外部の出典で支持", "アプリが取ってきた出典（Web のページ・ファイル）に、主張と同じ内容が書かれていた"),
+        "comp": ("根拠の資料で支持", "あなたが足した根拠の資料に、主張と同じ内容が書かれていた"),
+        "self": ("資料内で整合", "この資料の別のページと合っているだけ。外部の根拠では確かめていないので、資料ごと誤っていれば誤りのまま"),
+        "source_ok": ("出典を確認", "文献一覧の出典が開けて、題名も合っていた（主張の中身の確認とは別）"),
+    },
+    "refute": {
+        "ext": ("外部の出典と食い違い", "アプリが取ってきた出典には、主張と違う内容が書かれていた"),
+        "comp": ("根拠の資料と食い違い", "あなたが足した根拠の資料には、主張と違う内容が書かれていた"),
+        "self": ("資料内で食い違い", "この資料の別のページと食い違っている（どちらが正しいかは分からない）"),
+        "calc": ("検算が合わない", "表の合計・増減率などを計算し直すと、書かれた値と合わない（LLM は使っていない）"),
+    },
+    "nosource": {
+        "dead": ("リンク切れ", "出典の URL を開くと「ページがありません」（HTTP 404・410）と返ってきた"),
+        "unconfirmed": ("Crossref で未確認", "DOI が Crossref に登録されておらず、リンク先も開けなかった。実在しないとは限らない"),
+        "uncited": ("文献一覧に無い番号", "本文で引用している番号が、文献一覧に無い"),
+    },
+    "review": {
+        "conflict": ("支持と反証が併存", "引用の確かめを通った「支持」と「反証」の両方が出た（モデルの間、または根拠の間で食い違い）"),
+        "split": ("判定が揺れた", "同じモデルに繰り返し聞くと、判定が入れ替わった（設定した割合を超えた）"),
+        "ambiguous": ("同じ内容か決められない", "根拠に近い記述はあるが、主張と同じ対象・項目・時点のものか、プログラムと LLM で決められなかった"),
+        "unsure": ("抜き出しがあいまい", "LLM が抜き出した主張の値が本文と合わず、どの値の主張かを決められなかったので、照合していない"),
+        "title": ("出典の題名が合わない", "出典は開けたが、文献一覧に書かれた題名と違う"),
+        "notfound": ("出典が見つからない", "URL も DOI も無い文献を題名で探したが、見つからなかった（無いことの証明ではない）"),
+        "calc": ("検算で要確認", "構成比の合計などが 100% にならない（丸めの可能性もある）"),
+    },
+    "weak": {
+        "nocite": ("出典が示されていない", "数値・日付・固有名詞を含む断定なのに、出典も根拠の資料も無い"),
+        "notin": ("根拠に書かれていない", "出典・根拠の資料を読んだが、この主張に当たる記述が見つからなかった"),
+        "other": ("別の対象・時点の値しかない", "根拠にあるのは、別の年度・別の項目・別の条件（連結と単体など）の値だった"),
+        "badquote": ("引用が根拠に無い", "LLM が示した引用が根拠の文と一致しなかったので、その判定を採用していない"),
+    },
+    "unknown": {
+        "source_issue": ("出典に問題があった", "引用している出典がリンク切れ・未確認・取得不能で、主張を確かめられなかった"),
+        "blocked": ("出典に断られた", "出典のサイトがアクセスを断った（偽装や突破はしない）"),
+        "error": ("出典を開けなかった", "出典に届かない・読めない形式だった"),
+        "skipped": ("手がかりが無い・上限", "URL・DOI・題名が無い、または出典の数が上限を超えた"),
+        "off": ("外部の確認を切っている", "外部の確認を切って点検したので、出典を開いていない"),
+        "nollm": ("LLM が使えない", "使える LLM の接続が無い・途中で止まった・質問を作れなかった"),
+        "refused": ("LLM が答えなかった", "この 1 件について、LLM が答えを返さなかった"),
+    },
+}
+BASIS_SUB = {"external": "ext", "companion": "comp", "self": "self"}
+BASIS_LABEL = {"external": "出典", "companion": "根拠の資料", "self": "この資料の本文"}
 SUMMARY_RE = re.compile(r"要旨|概要|サマリー|まとめ|結論|総括|エグゼクティブ|ポイント|executive summary|abstract|"
                         r"key findings|summary|conclusion", re.I)
 MAX_UPLOAD = 60 * 1024 * 1024
@@ -97,27 +145,48 @@ def is_summary(page: dict) -> bool:
     return bool(SUMMARY_RE.search(head[:200]))
 
 
-def summarize(findings: list[dict], claims: list[dict], pages: list[dict]) -> dict:
+def summarize(findings: list[dict], claims: list[dict], pages: list[dict], limits: dict | None = None) -> dict:
+    """集計。照合できた割合は、分母 = 抜き出せた主張のうち照合の対象（checkable）、
+    分子 = 外部の出典か根拠の資料で「支持」「反証」が決まった主張（verified）。この資料の本文と合っただけの主張は入れない。"""
     counts = {v: 0 for v in VERDICTS}
+    subs = {v: {} for v in VERDICTS}
     by_check = {k: {v: 0 for v in VERDICTS} for k in "ABCD"}
     per_page: dict[int, dict] = {}
     for f in findings:
         counts[f["verdict"]] += 1
+        subs[f["verdict"]][f.get("sub", "")] = subs[f["verdict"]].get(f.get("sub", ""), 0) + 1
         by_check[f["check"]][f["verdict"]] += 1
         pp = per_page.setdefault(f["page"], {v: 0 for v in VERDICTS})
         pp[f["verdict"]] += 1
-    claim_f = [f for f in findings if f["check"] in ("C", "D")]
     checkable = [c for c in claims if c["kind"] in C.CHECKABLE]
-    verified = [f for f in claim_f if f["check"] == "C" and f["verdict"] in ("support", "refute")]
+    decided = [f for f in findings if f["check"] == "C" and f["verdict"] in ("support", "refute")]
+    by_basis = {b: len([f for f in decided if f.get("basis") == b]) for b in ("external", "companion", "self")}
+    by_basis["none"] = max(0, len(checkable) - sum(by_basis.values()))
+    verified = by_basis["external"] + by_basis["companion"]
     page_rows = []
     for p in pages:
         pc = per_page.get(p["page"], {})
         worst = next((v for v in VERDICTS if pc.get(v)), "")
         page_rows.append({"page": p["page"], "locator": p["locator"], "worst": worst,
                           "issues": sum(n for v, n in pc.items() if v != "support")})
-    return {"verdicts": counts, "by_check": by_check, "pages": page_rows,
-            "claims": {"total": len(claims), "checkable": len(checkable), "verified": len(verified),
-                       "coverage": round(len(verified) / len(checkable), 3) if checkable else None}}
+    return {"verdicts": counts, "subs": subs, "by_check": by_check, "pages": page_rows,
+            "claims": {"total": len(claims), "checkable": len(checkable), "verified": verified,
+                       "coverage": round(verified / len(checkable), 3) if checkable else None,
+                       "by_basis": by_basis, "limits": limits or {}}}
+
+
+def upgrade(result: dict | None) -> dict | None:
+    """古い結果を今の形で読めるようにする。内訳・由来の記録が無い指摘は「記録なし」のままにし、外部で確かめたとは見なさない。"""
+    if not result:
+        return result
+    for f in result.get("findings") or []:
+        f.setdefault("sub", "")
+        f.setdefault("basis", "")
+    claims = (result.get("summary") or {}).get("claims")
+    if isinstance(claims, dict):
+        claims.setdefault("by_basis", None)
+        claims.setdefault("limits", None)
+    return result
 
 
 class Run:
@@ -301,7 +370,7 @@ class Store:
         run = self.runs.get(doc_id)
         meta = self._meta(d)
         return {"meta": meta, "pages": self._read(d / "pages.json", []), "effective": effective(meta),
-                "result": self._read(d / "result.json"), "run": run.public() if run else None}
+                "result": upgrade(self._read(d / "result.json")), "run": run.public() if run else None}
 
     def delete(self, doc_id: str) -> None:
         d = self._dir(doc_id)
@@ -426,7 +495,7 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
     run.note(f"文献一覧 {len(parsed['refs'])} 件・本文の引用の印 {len(parsed['cites'])} か所・本文の URL {len(parsed['urls'])} 件")
 
     claims: list[dict] = []
-    stats = {"calls": 0, "dropped": 0, "failed": 0, "leaked": 0, "truncated": False}
+    stats = {"calls": 0, "dropped": 0, "failed": 0, "leaked": 0, "fixed": 0, "unsure": 0, "merged": 0, "truncated": False}
     llm_ok = bool(use["main"])
     if not llm_ok:
         notes.append(("社外秘の資料に使える LLM の接続が無い" if use["skipped"] else "LLM が設定されていない") +
@@ -451,6 +520,10 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
             notes.append(f"主張の抜き出しで LLM の答えを読めなかった回が {stats['failed']} 回あります")
         if stats["truncated"]:
             notes.append(f"主張が上限（{p['max_claims']} 件）に達したので、後ろのページは抜き出していません")
+        if stats.get("unsure"):
+            notes.append(f"抜き出しがあいまいな主張が {stats['unsure']} 件あります（LLM の抜き出した値が本文と合わないので、照合していません）")
+        if stats.get("fixed"):
+            notes.append(f"LLM の抜き出した値・時点が本文と違っていた主張が {stats['fixed']} 件あります（本文の値に直して照合しました）")
         findings += internal.check_cross(claims)
 
     web = None
@@ -468,63 +541,102 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
 
     by_num = {r["num"]: r["id"] for r in parsed["refs"] if r["num"] is not None}
     by_url = {s.get("ref_url"): sid for sid, s in src.items() if s.get("ref_url")}
-    body_units = [{"label": f"この資料 {pg['locator']}", "loc": pg["locator"], "page": pg["page"], "text": t}
+    body_units = [{"label": f"この資料 {pg['locator']}", "loc": pg["locator"], "page": pg["page"], "text": t, "origin": "self"}
                   for pg in pages if not is_summary(pg) for t in _split(pg["text"])]
     summary_pages = {pg["page"] for pg in pages if is_summary(pg)}
     params = {k: p[k] for k in ("depth", "repeats", "repeat_scope", "flip_limit", "repeat_temperature")}
     params["judges"] = use["judges"] if p["use_alt"] else []
-    refused = 0
+    state = {"llm_ok": llm_ok, "refused": 0}
+
+    def ask(c: dict, units: list[dict]) -> dict | None:
+        """主張 1 件を根拠と照合する。LLM がこの 1 件だけ答えなかったときは unknown、止まったときは None。"""
+        try:
+            return verifier.verify(llm, c, units, params, sensitivity=sens, cancelled=run.cancelled)
+        except LLMError as e:
+            if e.skip:                                  # この 1 件だけ答えが得られなかった: 残りは続ける
+                state["refused"] += 1
+                return {"verdict": "unknown", "code": "refused", "reason": f"照合できませんでした（{e}）",
+                        "evidence": [], "votes": [], "flip": None}
+            state["llm_ok"] = False
+            notes.append(f"根拠との照合の途中で LLM が止まりました（{e}）。残りの主張は照合していません")
+            return None
+        finally:
+            run.llm_calls = llm.calls
+
     todo = [c for c in claims if c["kind"] in C.CHECKABLE]
     run.at("根拠との照合", 0, len(todo))
     for i, c in enumerate(todo):
         if run.cancelled():
             break
         run.at("根拠との照合", i, len(todo))
+        base = {"check": "C", "kind": c["kind"], "page": c["page"], "start": c["start"], "end": c["end"],
+                "quote": c["quote"], "claim": c["id"], "basis": "", "detail": {"question": c["question"]}}
+        if c.get("fixed"):
+            base["detail"]["fixed"] = c["fixed"]
+        if c.get("unsure"):                             # 誤った値のまま根拠に当てない
+            findings.append(base | {"verdict": "review", "sub": "unsure",
+                                    "reason": f"主張の抜き出しがあいまいなので、照合していません（{c['unsure']}）"})
+            continue
         ids = [by_num[n] for n in c["cites"] if n in by_num] + [by_url[u] for u in c.get("urls", []) if u in by_url]
         lost = [n for n in c["cites"] if n not in by_num] if parsed["has_list"] else []
-        statuses = [src.get(sid, {}).get("status") for sid in ids]
-        base = {"check": "C", "kind": c["kind"], "page": c["page"], "start": c["start"], "end": c["end"],
-                "quote": c["quote"], "claim": c["id"], "detail": {"question": c["question"]}}
-        if "missing" in statuses or lost:           # 実在しない出典を引いた主張は、ほかの根拠で照合する前にそう示す
-            what = "・".join(f"[{n}]" for n in (lost or [k for k in c["cites"]
-                                                        if src.get(by_num.get(k), {}).get("status") == "missing"]))
-            findings.append(base | {"check": "D", "verdict": "nosource",
-                                    "reason": f"引用している出典 {what} が実在しません" if not lost
-                                    else f"引用している {what} が文献一覧にありません"})
-            continue
+        issues = _issues(ids, lost, src)
+        if issues:
+            base["detail"]["source_issues"] = issues
         cited = [u for sid in ids for u in src.get(sid, {}).get("units", [])]
-        own = body_units if c["page"] in summary_pages else []
-        units = cited + companions + own
-        origin = "・".join(x for x, on in (("出典", cited), ("根拠の資料", companions), ("この資料の本文", own)) if on)
-        base["detail"]["origin"] = origin
-        if units and llm_ok and c["question"]:
-            try:
-                r = verifier.verify(llm, c, units, params, sensitivity=sens, cancelled=run.cancelled)
-            except LLMError as e:
-                r = None
-                if e.skip:                              # この 1 件だけ答えが得られなかった: 残りは続ける
-                    refused += 1
-                    findings.append(base | {"verdict": "unknown",
-                                            "reason": f"{origin}と照合できませんでした（{e}）"})
-                    run.llm_calls = llm.calls
-                    continue
-                llm_ok = False
-                notes.append(f"根拠との照合の途中で LLM が止まりました（{e}）。残りの主張は照合していません")
-            run.llm_calls = llm.calls
-            if r:
-                findings.append(base | {"verdict": r["verdict"], "reason": f"{origin}と照合: {r['reason']}",
-                                        "evidence": r["evidence"], "votes": r["votes"], "flip": r["flip"]})
-                continue
-        if ids or c["cites"]:
-            why = "外部の確認を切っています" if not p["web"] else \
-                "LLM が使えません" if not llm_ok else \
-                "質問を作れませんでした" if not c["question"] and any(src.get(s, {}).get("units") for s in ids) else \
-                "出典の本文を取れませんでした"
-            findings.append(base | {"check": "D", "verdict": "unknown",
-                                    "reason": f"出典は示されていますが、確かめられませんでした（{why}）"})
+        outside = cited + companions                    # 外の根拠（アプリが取った出典と、人が足した根拠の資料）
+        own = body_units if c["page"] in summary_pages else []      # 要旨の主張は、この資料の本文とも比べる
+        cited_any = bool(ids or c["cites"])
+        can = bool(c["question"])
+        trouble = f"（引用している {_issue_text(issues)}）" if issues else ""
+
+        r = ask(c, outside) if outside and can and state["llm_ok"] else None
+        final, inside = None, ""
+        if r and r["verdict"] in ("support", "refute", "review", "unknown"):
+            final = r                                   # 外の根拠で決まった（本文の繰り返しでは打ち消さない）
+        elif own and can and state["llm_ok"]:
+            r2 = ask(c, own)                            # 外の根拠では決まらない: この資料の本文と比べる（資料内の整合）
+            if r2 and r2["verdict"] == "support" and cited_any:
+                inside = "。この資料の本文には同じ記述がありますが、引用している出典では確かめられていません"
+            elif r2 and (r2["verdict"] in ("support", "refute", "unknown") or (r2["verdict"] == "review" and not cited_any)):
+                final = r2
+            elif r2 and r is None and not cited_any:
+                r = r2                                  # 本文にも見当たらない（要旨にだけある主張）
+        if final:
+            basis = (final["evidence"][0].get("origin") or "") if final["evidence"] and final["verdict"] in ("support", "refute") else ""
+            used = "・".join(dict.fromkeys(BASIS_LABEL.get(e.get("origin"), "根拠") for e in final["evidence"])) or \
+                ("この資料の本文" if final is not r else "・".join(x for x, on in (("出典", cited), ("根拠の資料", companions)) if on))
+            note = "。外部の根拠では確かめていません（資料内で整合）" if basis == "self" and final["verdict"] == "support" else ""
+            findings.append(base | {"verdict": final["verdict"], "basis": basis, "sub": _sub(final, basis),
+                                    "reason": f"{used}と照合: {final['reason']}{note}{trouble}",
+                                    "evidence": final["evidence"], "votes": final["votes"], "flip": final["flip"],
+                                    "detail": base["detail"] | {"origin": used} | _extra(final)})
+        elif cited_any:
+            if r and cited:                             # 出典の本文は読めたが、書かれていない
+                findings.append(base | {"verdict": r["verdict"], "sub": _sub(r, ""),
+                                        "reason": f"出典と照合: {r['reason']}{inside}{trouble}", "evidence": r["evidence"],
+                                        "votes": r["votes"], "flip": r["flip"], "detail": base["detail"] | _extra(r)})
+            elif lost and not ids:                      # 文献一覧に無い番号だけを引いている
+                findings.append(base | {"check": "D", "verdict": "nosource", "sub": "uncited",
+                                        "reason": "引用している " + "・".join(f"[{n}]" for n in lost) + " が文献一覧にありません"})
+            elif issues:                                # 出典の側に問題がある（出典の問題は B の指摘が持つ。ここでは二重に数えない）
+                findings.append(base | {"check": "D", "verdict": "unknown", "sub": "source_issue",
+                                        "reason": f"引用している出典に問題があり、確かめられませんでした（{_issue_text(issues)}）{inside}"})
+            else:
+                sub, why = ("off", "外部の確認を切っています") if not p["web"] else \
+                    ("nollm", "LLM が使えません") if not state["llm_ok"] else \
+                    ("nollm", "質問を作れませんでした") if not can and cited else \
+                    ("error", "出典の本文を取れませんでした")
+                findings.append(base | {"check": "D", "verdict": "unknown", "sub": sub,
+                                        "reason": f"出典は示されていますが、確かめられませんでした（{why}）{inside}"})
+        elif r:                                         # 出典の印は無いが、根拠の資料・本文と比べた
+            used = "根拠の資料" if companions else "この資料の本文"
+            findings.append(base | {"verdict": r["verdict"], "sub": _sub(r, ""), "reason": f"{used}と照合: {r['reason']}",
+                                    "evidence": r["evidence"], "votes": r["votes"], "flip": r["flip"],
+                                    "detail": base["detail"] | _extra(r)})
         elif c["kind"] in ("number", "date", "name"):
-            findings.append(base | {"check": "D", "verdict": "weak",
+            findings.append(base | {"check": "D", "verdict": "weak", "sub": "nocite",
                                     "reason": "出典が示されていません（数値・日付・固有名詞を含む断定）"})
+    llm_ok, refused = state["llm_ok"], state["refused"]
 
     # 文献一覧に無い番号は、その番号を引いている主張の指摘にまとめる（同じ場所に 2 つ出さない）
     covered = [(f["page"], f["start"], f["end"] + 14) for f in findings if f["check"] == "D" and f["verdict"] == "nosource"]
@@ -535,6 +647,9 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
         f.update(id=f"F{i}", mark="")
         f.setdefault("evidence", [])
         f.setdefault("detail", {})
+        f.setdefault("basis", "")
+        if f.get("sub") not in SUBS[f["verdict"]]:
+            f["sub"] = _plain_sub(f)
     if refused:
         notes.append(f"LLM が答えなかった主張が {refused} 件あります（「分からない」にしています）")
     unread = meta.get("unread") or []
@@ -544,7 +659,11 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
     lone = refs.uncited(parsed)
     if lone:
         notes.append("文献一覧にあるのに本文で引用されていない文献: " + "・".join(f"[{r['num']}]" for r in lone[:20]))
-    summary = summarize(findings, claims, scope)
+    limits = {"truncated": bool(stats.get("truncated")), "max_claims": p["max_claims"], "unread_pages": len(unread),
+              "failed_calls": stats.get("failed", 0), "dropped": stats.get("dropped", 0), "unsure": stats.get("unsure", 0),
+              "fixed": stats.get("fixed", 0), "merged": stats.get("merged", 0), "stopped": run.cancelled(),
+              "no_llm": not use["main"]}
+    summary = summarize(findings, claims, scope, limits)
     summary.update(notes=notes, llm_calls=llm.calls, seconds=round(time.time() - run.started),
                    web=web.stats if web else None, extract=stats, params=p,
                    sensitivity={"effective": sens, "doc": sens_of(meta), "why": eff["why"],
@@ -556,6 +675,48 @@ def run_check(meta: dict, pages: list[dict], companions: list[dict], cfg: dict, 
             "sources": {k: {x: v[x] for x in ("status", "url", "title", "route", "note", "label", "downloaded")
                             if x in v} for k, v in src.items()},
             "summary": summary, "finished": time.time(), "_web": web}
+
+
+def _issues(ids: list[str], lost: list[int], src: dict) -> list[dict]:
+    """主張が引いている出典のうち、使えなかったもの [{num, id, status, label, note}]（出典の問題は B の指摘と同じ中身）。"""
+    out = []
+    for sid in dict.fromkeys(ids):
+        got = src.get(sid) or {}
+        if got.get("status") in (None, "ok"):
+            continue
+        out.append({"num": got.get("num"), "id": sid, "status": got["status"],
+                    "label": sources.STATUS_LABEL.get(got["status"], got["status"]), "note": (got.get("note") or "")[:200]})
+    return out + [{"num": n, "id": "", "status": "uncited", "label": "文献一覧に無い番号", "note": ""} for n in lost]
+
+
+def _issue_text(issues: list[dict]) -> str:
+    return "、".join((f"[{i['num']}] " if i["num"] is not None else "") + i["label"] for i in issues)
+
+
+def _sub(r: dict, basis: str) -> str:
+    """照合の結果の内訳。支持・反証は根拠の由来、ほかは決まらなかった理由。"""
+    v, code = r["verdict"], r.get("code", "")
+    if v in ("support", "refute"):
+        return BASIS_SUB.get(basis, "")
+    if v == "review":
+        return code if code in ("conflict", "split", "unsure") else "ambiguous"
+    if v == "weak":
+        return code if code in ("other", "badquote") else "notin"
+    return code if code in SUBS["unknown"] else "nollm"
+
+
+def _extra(r: dict) -> dict:
+    """接続ごとの判定のまとめ（画面のカードに出す）。"""
+    return {k: r[k] for k in ("by_conn", "split", "note") if r.get(k)}
+
+
+def _plain_sub(f: dict) -> str:
+    """検算（A）と、出典の読み取りで出した指摘の内訳。"""
+    if f["check"] == "A":
+        return "self" if f.get("kind") == "cross" else "calc"
+    if f.get("kind") == "cite_missing":
+        return "uncited"
+    return f.get("sub") if f.get("sub") in SUBS[f["verdict"]] else ""
 
 
 def why_internal(eff: dict) -> str:

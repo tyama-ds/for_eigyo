@@ -5,6 +5,7 @@
   /yahoo/search?p=   Yahoo! JAPAN の代わり（HTTP）。結果を返す（YAHOO_HTTP[0] が False なら 429）
   /google/ ・/yahoo/ 検索サイトの入口（ブラウザ用。検索の欄があり、結果のページへ進む）
   /crossref/works/…  Crossref の代わり（KNOWN_DOI にあれば登録あり、無ければ 404）
+  /doi/…             doi.org の代わり（OPEN_DOI にあれば論文のページ、無ければ 404）
   出典のページ: samples.SAMPLE_PAGES のほか、
     /labor-outlook.html  このアプリの HTTP の要求には 403（ブラウザなら読める）
     /files/roi-report.docx ・/files/roi-report.pdf  添付の Word・PDF（ダウンロード）
@@ -34,6 +35,9 @@ YAHOO_HTTP = [True]                   # False: Yahoo の HTTP の検索も断る
 KNOWN_DOI = {"10.1234/rc.known": {"title": ["Safety requirements for collaborative robots"],
                                   "author": [{"family": "Hayase"}], "issued": {"date-parts": [[2016]]},
                                   "URL": "https://doi.org/10.1234/rc.known"}}
+# Crossref に登録は無いが、doi.org からは開ける DOI（Crossref 以外の機関が登録した DOI の形）
+OPEN_DOI = {"10.5555/rc.open": ("Safety requirements for collaborative robots",
+                                ["The technical specification for collaborative robot safety was published in 2016."])}
 INDEX = [("協働ロボット出荷統計 2024 | 協働ロボット協会", "/stats-2024.html"),
          ("製造業の人手不足の見通し | 北浜経済研究所", "/labor-outlook.html"),
          ("協働ロボット導入効果調査 | 青嶺総合研究所", "/files/roi-report.docx"),
@@ -105,6 +109,13 @@ class Handler(BaseHTTPRequestHandler):
             if doi in KNOWN_DOI:
                 return self._send(json.dumps({"status": "ok", "message": KNOWN_DOI[doi]}), "application/json")
             return self._send("Resource not found.", "text/plain", 404)
+        if path.startswith("/doi/"):
+            doi = urllib.parse.unquote(path[len("/doi/"):])
+            if doi in OPEN_DOI:
+                return self._send(_page(*OPEN_DOI[doi]))
+            return self._send(_page("DOI Not Found", ["DOI が見つかりません"]), status=404)
+        if path == "/gone.html":
+            return self._send("Gone", "text/plain", 410)
         if path == "/labor-outlook.html" and bot:
             return self._send("Forbidden", "text/plain", 403)
         if path in samples.SAMPLE_PAGES:

@@ -87,9 +87,13 @@ class Sample(Base):
         self.assertEqual((f["check"], f["verdict"]), ("C", "refute"))
         self.assertIn("3.4年", f["evidence"][0]["quote"])
         self.assertTrue(f["evidence"][0]["url"].endswith("/files/roi-report.docx"))
-        # 実在しない DOI・文献一覧に無い番号
+        # Crossref に登録の無い DOI・文献一覧に無い番号
         self.assertEqual(self.find(res, "10.99999/rc.sample.0001", "B")["verdict"], "nosource")
-        self.assertEqual(self.find(res, "[3]", "D")["verdict"], "nosource")
+        # 0.4.0: 出典の問題は出典の指摘（B）が持つ。その出典を引いた主張は「確かめられなかった」にして、
+        # 「出典に問題」を二重に数えない（0.3 までは、主張の側も nosource にしていた）
+        f = self.find(res, "[3]", "D")
+        self.assertEqual((f["verdict"], f["sub"]), ("unknown", "source_issue"))
+        self.assertEqual(res["summary"]["verdicts"]["nosource"], 2)
         f = self.find(res, "[5]")
         self.assertEqual((f["check"], f["verdict"]), ("D", "nosource"))
         self.assertEqual(len([x for x in res["findings"] if "[5]" in x["quote"]]), 1)     # 同じ箇所を 2 回数えない

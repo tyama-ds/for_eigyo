@@ -31,6 +31,7 @@ CLAUDE_NO_FALLBACK = [False]     # Claude: fallbacks の指定を HTTP 400 で�
 OVERRIDE: dict = {}              # テストが答えを決める: {"rc_blind": lambda prompt, model: dict か str か None（None なら既定の答え）}
 _blind = [0]
 SYNONYMS = {"投資回収期間": "payback period"}
+CITE = r"\[\d+(?:\s*[,、\-]\s*\d+)*\]"     # 引用の印（[1]・[1, 3]）は数値ではない
 OPINION = re.compile(r"考えられる|見込み|べき|期待|だろう|と思われる|提案")
 
 
@@ -60,7 +61,7 @@ def _is_year(n: dict) -> bool:
 
 def _value(sentence: str) -> tuple[str, str]:
     """(値, 時点)。「2024年度」のような年は時点とし、それ以外の最後の数値を値にする。時点は、値の手前でいちばん近い年。"""
-    nums = N.find_numbers(re.sub(r"\[\d+\]", lambda m: " " * len(m.group(0)), N.nfkc(sentence)))
+    nums = N.find_numbers(re.sub(CITE, lambda m: " " * len(m.group(0)), N.nfkc(sentence)))
     times = [n for n in nums if _is_year(n)]
     rest = [n for n in nums if n not in times]
     if rest:
@@ -71,7 +72,7 @@ def _value(sentence: str) -> tuple[str, str]:
 
 def _answer(topic: str, sentence: str, percent: bool) -> str:
     """質問の項目・時点に当たる値（文に値がいくつもあるとき）。別の年が付いた値は除き、項目の言葉が手前にある値を選ぶ。"""
-    text = re.sub(r"\[\d+\]", lambda m: " " * len(m.group(0)), N.nfkc(sentence))      # 引用の印 [1] は数値ではない
+    text = re.sub(CITE, lambda m: " " * len(m.group(0)), N.nfkc(sentence))      # 引用の印 [1] は数値ではない
     nums = N.find_numbers(text)
     rest = [n for n in nums if not _is_year(n) and (not percent or n["unit"] == "%")]
     if percent and not rest:
@@ -100,7 +101,7 @@ def extract(prompt: str) -> str:
     for s in _sentences(body):
         if "|" in s or re.match(r"\s*[\[［(（]?\d+[\]］)）.]", s) or len(s) < 10 or "http" in s:
             continue
-        plain = re.sub(r"\[\d+\]", "", s)
+        plain = re.sub(CITE, "", s)
         if not s.endswith("。"):                    # 見出し・箇条書きの切れ端は主張にしない
             continue
         value, when = _value(plain)

@@ -153,7 +153,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == ["state"] and m == "GET":
             return self._json({"version": __version__, "config": config.public(cfg), "docs": store.list(),
                                "caps": caps(), "llm_ready": config.llm_ready(cfg),
-                               "labels": pipeline.VERDICT_LABEL, "order": list(pipeline.VERDICTS)})
+                               "labels": pipeline.VERDICT_LABEL, "order": list(pipeline.VERDICTS),
+                               "subs": {v: [{"code": k, "label": a, "hint": b} for k, (a, b) in kinds.items()]
+                                        for v, kinds in pipeline.SUBS.items()}})
         if p == ["config"] and m == "POST":
             return self._json({"config": config.public(config.update(cfg, self._data()))})
         if p == ["test", "llm"] and m == "POST":
