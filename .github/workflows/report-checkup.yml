@@ -30,7 +30,13 @@ jobs:
       - name: Unit + API tests
         run: python -m unittest discover -s tests -v
       - name: Experiment tool (mock)
+        env:
+          PYTHONIOENCODING: utf-8
         run: python tools/experiment.py --sample --repeats 3
+      - name: Experiment tool on a console without Japanese
+        env:
+          PYTHONIOENCODING: ascii
+        run: python tools/experiment.py --sample --repeats 2
 
   browser:
     # HTTP で届かないページを Selenium（ランナーに入っている Chrome）で開く経路。検索サイトは代役のサーバー

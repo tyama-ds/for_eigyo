@@ -216,6 +216,9 @@ def make_server(host: str, port: int, data_dir: str) -> Server:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):       # 日本語を出せないコンソールでも落とさない
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description="Report Checkup — 受け取った資料のハルシネーション診断")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8770)

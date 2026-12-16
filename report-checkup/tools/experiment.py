@@ -158,6 +158,9 @@ SAMPLE = [
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):       # 日本語を出せないコンソール（英語版 Windows など）でも落とさない
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--input", help="段落のファイル（.jsonl は 1 行 1 段落、ほかは空行で区切る）")
     ap.add_argument("--sample", action="store_true", help="付属の段落とモック LLM で動かす（LLM の設定は要らない）")
