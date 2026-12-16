@@ -26,13 +26,14 @@ const icon = (name, cls) => {
 const fileIcon = (name) => /\.pdf$/i.test(name) ? "file-text" : /\.pptx?$/i.test(name) ? "slides" : "file";
 
 const ICON = { refute: "×", nosource: "!", review: "?", weak: "…", unknown: "–", support: "✓" };
-const CHECK = { A: "A 検算", B: "B 出典の実在", C: "C 根拠との照合", D: "D 出典の無い断定" };
+const CHECK = { A: "A 検算", B: "B 出典の確認", C: "C 根拠との照合", D: "D 出典の無い断定" };
 const CHECK_ICON = { A: "calc", B: "link", C: "scale", D: "flag" };
 const OUTCOME = { support: "支持", refute: "反証", nei: "根拠不足", invalid: "引用不一致", unclear: "判定できず" };
 const OUTCOME_V = { support: "support", refute: "refute", nei: "weak", invalid: "weak", unclear: "review" };
-/* step = 手順のタブ（setup / result）、sub = 結果の中のタブ（find / notes）、set = 設定の中のタブ */
+const SIDE = { support: "支持の根拠", refute: "反証の根拠" };
+/* step = 手順のタブ、sub = 結果の中のタブ、set = 設定の中のタブ、open = 内訳を開いている判定、pick = 絞り込み中の内訳 {v, sub} */
 const S = { state: null, docId: null, doc: null, hidden: new Set(["support"]), sort: "sev", timer: null, sel: null,
-  step: "setup", sub: "find", set: "llm" };
+  step: "setup", sub: "find", set: "llm", open: null, pick: null };
 const ISSUES = ["refute", "nosource", "review"];        // 「要注意」に数える判定
 
 async function api(path, opts = {}) {
@@ -53,6 +54,14 @@ function toast(msg, err = false) {
 const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
 const label = (v) => (S.state && S.state.labels[v]) || v;
 const ico = (v, ch) => el("span", { class: "ico " + v, "aria-hidden": "true", text: ch || ICON[v] });
+
+/* 判定の内訳（サーバーの subs: 判定 → [{code, label, hint}]）。内訳の記録が無い古い結果は code が ""。 */
+const NOSUB = { code: "", label: "内訳の記録なし", hint: "古い版で点検した結果です。もう一度点検すると、内訳が付きます。" };
+const subsOf = (v) => (S.state.subs && S.state.subs[v]) || [];
+const subOf = (v, code) => subsOf(v).find((x) => x.code === code) || (code ? { code, label: code, hint: "" } : NOSUB);
+/* 「i」の印。マウスを乗せるか Tab で合わせると、説明が出る。 */
+const tip = (text) => !text ? null : el("span", { class: "tip", tabindex: "0", role: "note", "aria-label": "説明: " + text }, "i",
+  el("span", { class: "bubble", "aria-hidden": "true", text }));
 
 /* ------------------------------------------------------------ 全体 */
 
@@ -129,7 +138,7 @@ function showStep(name) {
     : S.step === "setup"
       ? (res ? "設定を変えて、もう一度点検できます。結果は「結果を確かめる」にあります。"
         : "深さを選んで［点検する］を押します。元の資料が手元にあれば「根拠の資料」に足すと、照合が確かになります。")
-      : (res ? "色の付いた箇所か右の指摘を押して確かめ、［誤り］［誤りではない］の印を付けます。上の数字を押すと、その判定の表示を切り替えられます。"
+      : (res ? "色の付いた箇所か右の指摘を押して確かめ、［誤り］［誤りではない］の印を付けます。上の数字を押すと内訳が出ます。目の印で、その判定の表示を切り替えます。"
         : "まだ点検していません。「点検する」に戻って始めます。");
 }
 
@@ -160,7 +169,7 @@ async function upload(file, asSource = false) {
 }
 
 async function openDoc(id) {
-  S.docId = id; S.sel = null;
+  S.docId = id; S.sel = null; S.open = null; S.pick = null;
   S.doc = await api("docs/" + id);
   S.step = S.doc.result && !(S.doc.run && S.doc.run.state === "running") ? "result" : "setup";   // 結果があれば結果から
   S.sub = "find";
@@ -203,7 +212,7 @@ function renderDoc() {
   $("docMeta").textContent = `${m.pages} ページ（読めた ${m.read_pages} ページ）・${m.chars.toLocaleString()} 字` +
     (m.unread.length ? `・読めないページ ${m.unread.length}` : "");
   $("docIcon").replaceChildren(icon(fileIcon(m.name)));
-  document.querySelectorAll('input[name="sens"]').forEach((r) => { r.checked = r.value === m.sensitivity; });
+  syncSens();
   const p = (d.result && d.result.summary.params) || (d.run && d.run.params) || c;
   document.querySelectorAll('input[name="depth"]').forEach((r) => { r.checked = r.value === p.depth; });
   $("repeats").value = p.repeats; $("scope").value = p.repeat_scope; $("useAlt").checked = !!p.use_alt;
@@ -219,6 +228,23 @@ function renderDoc() {
   renderCards();
 }
 
+/* 資料の区分の切り替えと、本文に「社外秘」などの記載があるときの札を、保存してある値に合わせる。 */
+function syncSens() {
+  const m = S.doc.meta;
+  document.querySelectorAll('input[name="sens"]').forEach((r) => { r.checked = r.value === m.sensitivity; });
+  $("docMark").hidden = !m.marked.length;
+  $("docMark").replaceChildren(icon("alert"), marked(m.marked));
+  $("docMark").title = "本文にこの記載があります。公開に切り替える前に確かめてください。";
+}
+const marked = (list) => `「${list.join("」「")}」の記載あり`;
+
+/* 公開へ切り替える前の確認。公開にすると、公開の資料だけに使う接続（クラウド）にも本文が送られる。 */
+function askPublic(name, marks) {
+  const cloud = profiles().filter((x) => x.ready && x.location === "cloud").map((x) => x.name || x.model);
+  return confirm(`「${name}」を公開に切り替えると、公開の資料だけに使う接続（クラウド${cloud.length ? "：" + cloud.join("・") : ""}）にも本文が送られます。` +
+    (marks.length ? `\nこの資料には${marked(marks).replace("あり", "があります")}。` : "") + "\nよろしいですか？");
+}
+
 /* 主のモデルの候補 = この資料の区分で使える接続。want（無ければ今の選択）が使えなければ、設定の主のモデル。 */
 function fillMain(want) {
   const use = S.doc.plan, sel = $("mainModel"), keep = want || sel.value;
@@ -230,28 +256,38 @@ function fillMain(want) {
 async function reloadPlan() {
   if (!S.docId) return;
   S.doc = await api("docs/" + S.docId);
-  fillMain(); syncRunBar();
+  fillMain(); syncSens(); renderSources(); syncRunBar();
 }
 
+/* ［点検する］の横: 点検のしかたと、いまの扱い（社外秘 / 公開）・本文を送る接続・送らない接続。 */
 function syncRunBar() {
   const deep = document.querySelector('input[name="depth"]:checked')?.value === "deep";
-  const use = S.doc.plan, main = $("mainModel").value;
-  const others = use.usable.filter((id) => id !== main && profileOf(id).judge);   // 念入りで同時に判定する別モデル
+  const use = S.doc.plan, eff = S.doc.effective, main = $("mainModel").value;
+  const others = use.usable.filter((id) => id !== main && profileOf(id).judge);   // 念入りで同時に判定する別の接続
   $("fldMain").hidden = !use.usable.length;
   for (const id of ["fldRepeats", "fldScope", "fldAlt"]) $(id).hidden = !deep;
   $("useAlt").disabled = !others.length;
   $("altCount").textContent = others.length ? `（${others.length}）` : "";
-  const n = Number($("repeats").value) || 1;
+  const n = Number($("repeats").value) || 1, alt = deep && others.length && $("useAlt").checked;
   const who = $("scope").value === "all" ? "すべての主張" : "1 回目が「支持」の主張";
-  const left = use.skipped.length ? `この資料は社外秘なので、公開の資料だけに使う接続（${names(use.skipped)}）へは送りません。` : "";
-  $("runHint").textContent = !use.usable.length
-    ? (use.skipped.length ? left + "使える LLM が無いので、" : "LLM が未設定です。") +
+  const how = !use.usable.length
+    ? (use.skipped.length ? "使える LLM が無いので、" : "LLM が未設定です。") +
       "検算（A）と出典の確認（B）だけを行います。主張の照合には「設定」で" + (use.skipped.length ? "社外秘を送ってよい接続" : " LLM の接続") + "を入れてください。"
-    : (deep
-      ? `念入り: ${who}について、${names([main])}が判定を ${n} 回取り、` +
-        (others.length && $("useAlt").checked ? `別モデル（${names(others)}）も 1 回ずつ同時に判定して、` : "") + "割れ方（フリップ率）を見ます。" +
-        (others.length ? "" : "別モデルにできる接続はありません（「設定」で 2 つ以上の接続に「使う」を入れます）。")
-      : `標準: ${names([main])} で、引用の照合と目隠しの判定を 1 回ずつ行います（主張 1 件につき LLM 1〜2 回）。`) + left;
+    : deep
+      ? `念入り: ${who}について、${names([main])}が判定を ${n} 回取り、` + (alt ? `別の接続（${names(others)}）も 1 回ずつ同時に判定して、` : "") +
+        "同じモデルの答えの揺れ（フリップ率）と、接続どうしの食い違いを見ます。" +
+        (others.length ? "" : use.skipped.length ? "社外秘を送ってよい別の接続はありません。" : "別の接続はありません（「設定」で 2 つ以上の接続に「使う」を入れます）。")
+      : `標準: ${names([main])} で、引用の照合と目隠しの判定を 1 回ずつ行います（主張 1 件につき LLM 1〜2 回）。`;
+  const pub = eff.sensitivity === "public", doc = eff.why.some((w) => w.kind === "doc");
+  const src = eff.why.filter((w) => w.kind === "source").map((w) => w.name);
+  const why = pub ? "この資料も、根拠の資料も公開" : doc && src.length ? `この資料と、根拠の資料 ${src.length} 件が社外秘`
+    : src.length ? `根拠の資料「${src[0]}」${src.length > 1 ? `ほか ${src.length - 1} 件` : ""}が社外秘` : "この資料が社外秘";
+  const to = use.usable.length ? [main].concat(alt ? others : []) : [];
+  const row = (cls, ic, head, text) => el("li", { class: cls }, icon(ic), el("b", { text: head }), el("span", { text }));
+  $("runHint").replaceChildren(el("p", { text: how }), el("ul", { class: "send" },
+    row(pub ? "pub" : "int", pub ? "globe" : "lock", "いまの扱い", `${pub ? "公開" : "社外秘"}（${why}）`),
+    row("yes", "check", "本文を送る接続", to.length ? names(to) : "なし（LLM を使いません）"),
+    use.skipped.length ? row("no", "x", "送らない接続", `${names(use.skipped)}（公開の資料だけに使う接続）`) : null));
 }
 
 function renderProgress() {
@@ -272,25 +308,24 @@ function renderResult() {
   $("notesBadge").textContent = "";
   $("notes").replaceChildren();
   if (!res) return;
-  const s = res.summary;
+  const s = res.summary, redraw = () => { renderResult(); renderPages(); renderCards(); };
   $("tiles").replaceChildren(...S.state.order.map((v) => {
     const byCheck = Object.entries(s.by_check).filter(([, c]) => c[v]).map(([k, c]) => `${k} ${c[v]}`).join("・");
-    const on = !S.hidden.has(v);
-    return el("button", { class: "tile", style: `--tone: var(--${v})`, "aria-pressed": String(on),
-      title: on ? "押すと、この判定を隠します" : "押すと、この判定を表示します",
-      onclick: () => { S.hidden.has(v) ? S.hidden.delete(v) : S.hidden.add(v); renderResult(); renderPages(); renderCards(); } },
-      el("span", { class: "lbl" }, ico(v), el("span", { class: "t", text: label(v) })),
-      el("span", { class: "num", text: String(s.verdicts[v]) }),
-      el("span", { class: "sub", text: byCheck }),
-      el("span", { class: "eye" }, icon(on ? "eye" : "eye-off")));
+    const on = !S.hidden.has(v), open = S.open === v;
+    return el("div", { class: "tile" + (on ? "" : " off") + (open ? " open" : ""), style: `--tone: var(--${v})` },
+      el("button", { type: "button", class: "main", "aria-expanded": String(open), "aria-controls": "subsRow",
+        title: open ? "押すと、内訳を閉じます" : "押すと、内訳が出ます",
+        onclick: () => { const had = S.pick; S.open = open ? null : v; S.pick = null; had ? redraw() : renderResult(); } },   // 絞り込みは、開いている内訳の中だけ
+        el("span", { class: "lbl" }, ico(v), el("span", { class: "t", text: label(v) })),
+        el("span", { class: "num", text: String(s.verdicts[v]) }),
+        el("span", { class: "sub", text: byCheck })),
+      el("button", { type: "button", class: "eye", "aria-pressed": String(on), "aria-label": `「${label(v)}」を本文と指摘に表示する`,
+        title: on ? "表示しています。押すと隠します" : "隠しています。押すと表示します",
+        onclick: () => { S.hidden.has(v) ? S.hidden.delete(v) : S.hidden.add(v); redraw(); } },
+        icon(on ? "eye" : "eye-off")));
   }));
-  const cl = s.claims, cov = cl.coverage;
-  $("meter").replaceChildren(
-    el("div", { class: "cap", text: "根拠と照合できた主張" }),
-    el("div", { class: "fig", text: cov == null ? "—" : `${cl.verified} / ${cl.checkable} 件` }),
-    el("div", { class: "track", role: "img", "aria-label": cov == null ? "主張なし" : `${Math.round(cov * 100)}%` },
-      el("i", { style: `width:${Math.round((cov || 0) * 100)}%` })),
-    el("div", { class: "cap", text: cov == null ? "主張を抜き出していません" : `${Math.round(cov * 100)}%。残りは「確かめた結果、問題なし」ではありません` }));
+  renderSubs(res, redraw);
+  renderMeter(s.claims);
   $("strip").replaceChildren(el("div", { class: "cap", text: "ページごとの指摘（支持を除く）。押すと、そのページへ移ります" }), ...s.pages.map((p) =>
     el("button", { title: `${p.locator}: 指摘 ${p.issues} 件${p.worst ? "（いちばん重い判定: " + label(p.worst) + "）" : ""}`,
       onclick: () => { showSub("find"); document.getElementById("pg" + p.page)?.scrollIntoView({ behavior: "smooth", block: "start" }); } },
@@ -298,20 +333,85 @@ function renderResult() {
       p.issues ? el("b", { text: `${p.issues} 件` }) : null)));
   const took = `所要 ${s.seconds} 秒・LLM ${s.llm_calls} 回` + (s.web ? `・通信 HTTP ${s.web.http} 回／ブラウザ ${s.web.browser} 回／ダウンロード ${s.web.download} 件` : "");
   const m = s.models || {};
-  const by = m.main ? `使ったモデル — 主: ${m.main}` + ((m.judges || []).length ? `。別モデル: ${m.judges.join("、")}` : "") : "";
+  const by = m.main ? `使ったモデル — 主: ${m.main}` + ((m.judges || []).length ? `。別の接続: ${m.judges.join("、")}` : "") : "";
   // 注意書き（点検できなかったこと・使わなかった接続など）を先に、記録（所要・使ったモデル）を後ろに
   $("notes").replaceChildren(...s.notes.map((n) => el("li", { class: "warn" }, icon("alert"), el("span", { text: n }))),
     ...[took, by].filter(Boolean).map((n) => el("li", {}, icon("info"), el("span", { text: n }))));
   $("notesBadge").textContent = s.notes.length ? String(s.notes.length) : "";
 }
 
+/* 開いている判定の内訳。件数は指摘から数える。内訳を押すと、その指摘だけに絞り込む。「i」に説明。 */
+function renderSubs(res, redraw) {
+  const v = S.open, row = $("subsRow");
+  row.hidden = !v;
+  if (!v) return row.replaceChildren();
+  const have = {};
+  for (const f of res.findings) if (f.verdict === v) have[f.sub || ""] = (have[f.sub || ""] || 0) + 1;
+  const kinds = subsOf(v).concat(have[""] ? [NOSUB] : []);
+  row.style.setProperty("--tone", `var(--${v})`);
+  row.replaceChildren(el("span", { class: "hd" }, ico(v), `${label(v)}の内訳`), ...kinds.map((k) => {
+    const n = have[k.code] || 0, on = !!S.pick && S.pick.v === v && S.pick.sub === k.code;
+    return el("span", { class: "chip" + (n ? "" : " zero") + (on ? " on" : "") },
+      el("button", { type: "button", class: "pick", disabled: !n, "aria-pressed": String(on),
+        title: !n ? null : on ? "押すと、絞り込みをやめます" : "押すと、この内訳の指摘だけを表示します",
+        onclick: () => { S.pick = on ? null : { v, sub: k.code }; showSub("find"); redraw(); } },
+        el("span", { text: k.label }), el("b", { text: String(n) })),
+      tip(k.hint));
+  }), ...(S.pick ? [el("button", { type: "button", class: "link", text: "絞り込みをやめる", onclick: () => { S.pick = null; redraw(); } })] : []));
+}
+
+/* 照合できた割合。分母 = 抜き出せた主張のうち照合の対象、分子 = 外部の出典か根拠の資料で支持・反証が決まった主張。 */
+const BASIS = [
+  ["external", "外部の出典", "外部の出典（URL・DOI・文献）の本文で、支持か反証が決まった主張"],
+  ["companion", "根拠の資料", "足した根拠の資料で、支持か反証が決まった主張"],
+  ["self", "資料内だけ", "この資料の本文どうしを比べて決まった主張。外では確かめていないので、照合できた数には入れません"],
+  ["none", "未照合", "根拠が無い・足りない・確かめられなかった主張。「問題なし」という意味ではありません"]];
+function renderMeter(cl) {
+  const cov = cl.coverage, b = cl.by_basis, lim = cl.limits;
+  const pct = (n) => (cl.checkable ? (n / cl.checkable) * 100 : 0).toFixed(1) + "%";
+  const kids = [el("div", { class: "cap", text: "外部の出典か根拠の資料で照合できた主張" }),
+    el("div", { class: "fig" }, cov == null ? "—" : `${cl.verified} / ${cl.checkable} 件`, cov == null ? null : el("small", { text: `${Math.round(cov * 100)}%` })),
+    el("div", { class: "cap", text: cov == null ? "照合の対象になる主張を抜き出していません"
+      : `分母は、抜き出せた主張 ${cl.total} 件のうち、照合の対象 ${cl.checkable} 件` })];
+  if (cov != null && b) {
+    kids.push(el("div", { class: "track", role: "img", "aria-label": BASIS.map(([k, t]) => `${t} ${b[k]} 件`).join("、") },
+      BASIS.filter(([k]) => k !== "none" && b[k]).map(([k, t]) => el("i", { class: k, style: `width:${pct(b[k])}`, title: `${t} ${b[k]} 件` }))),
+      el("ul", { class: "legend" }, BASIS.map(([k, t, hint]) => el("li", { title: hint }, el("i", { class: k }), t, el("b", { text: String(b[k]) })))));
+  } else if (cov != null) {
+    kids.push(el("div", { class: "track", role: "img", "aria-label": `${Math.round(cov * 100)}%` }, el("i", { class: "plain", style: `width:${pct(cl.verified)}` })),
+      el("div", { class: "cap", text: "内訳の記録なし（古い版の結果。資料内だけで合った主張も、この数に入っています）" }));
+  }
+  const l = lim || {};
+  const lims = [l.no_llm && "LLM を使っていないので、主張を抜き出していません", l.stopped && "途中で止めたので、残りは点検していません",
+    l.truncated && `抜き出しの上限（${l.max_claims} 件）に達しました。残りの主張は点検していません`,
+    l.unread_pages && `読めなかったページ ${l.unread_pages}`, l.failed_calls && `抜き出しに失敗 ${l.failed_calls} 回`,
+    l.dropped && `本文に無くて捨てた文 ${l.dropped} 件`, l.unsure && `抜き出しがあいまいで照合していない主張 ${l.unsure} 件`,
+    l.fixed && `値・時点を本文に合わせて直した主張 ${l.fixed} 件`, l.merged && `重複として除いた主張 ${l.merged} 件`].filter(Boolean);
+  if (lims.length) kids.push(el("ul", { class: "lims" }, lims.map((t) => el("li", {}, icon("alert"), el("span", { text: t })))));
+  else kids.push(el("div", { class: "cap", text: lim ? "抜き出しの上限・失敗はありません" : "上限・失敗の記録なし（古い版の結果）" }));
+  $("meter").replaceChildren(...kids);
+}
+
+/* 社外秘 / 公開 の切り替え（group = ラジオの名前、change(値) = 選び直したとき）。 */
+const sensSeg = (group, cur, legend, change) => el("fieldset", { class: "seg sm" }, el("legend", { class: "sr", text: legend }),
+  [["internal", "lock", "社外秘"], ["public", "globe", "公開"]].map(([val, ic, text]) =>
+    el("label", {}, el("input", { type: "radio", name: group, value: val, checked: cur === val, onchange: () => change(val) }), icon(ic), text)));
+
+/* 根拠の資料。資料ごとに 社外秘 / 公開 を切り替えられる（入れたときは社外秘。公開にするときは確かめる）。 */
 function renderSources() {
   const list = S.doc.meta.sources;
   $("srcCount").textContent = list.length ? `${list.length} 件` : "";
-  $("srcList").replaceChildren(...list.map((s) => el("li", {}, icon(fileIcon(s.name)), el("span", { text: `${s.name}（${s.chars.toLocaleString()} 字）` }),
-    el("button", { title: "この資料を外す", "aria-label": s.name + " を外す",
+  $("srcList").replaceChildren(...list.map((s) => el("li", {}, icon(fileIcon(s.name)),
+    el("span", { class: "nm", text: `${s.name}（${s.chars.toLocaleString()} 字）` }),
+    sensSeg("sens-" + s.id, s.sensitivity, s.name + " の区分", guard(async (val) => {
+      if (val === "public" && !askPublic(s.name, s.marked)) return renderSources();
+      await api(`docs/${S.docId}/sources/${s.id}/meta`, { json: { sensitivity: val } });
+      await reloadPlan();
+    })),
+    el("button", { class: "rm", title: "この資料を外す", "aria-label": s.name + " を外す",
       onclick: guard(async () => { const step = S.step; await api(`docs/${S.docId}/sources/${s.id}`, { method: "DELETE" }); await openDoc(S.docId); showStep(step); }) },
-      icon("x")))));
+      icon("x")),
+    s.marked.length ? el("span", { class: "tagS mk", title: "本文にこの記載があります。公開に切り替える前に確かめてください。" }, icon("alert"), marked(s.marked)) : null)));
 }
 
 const ROUTE = { http: "HTTP", browser: "ブラウザ", crossref: "" };
@@ -320,7 +420,9 @@ const way = (tried) => tried.map((t) => {
   return head && !String(t.result).startsWith(head) ? `${head}: ${t.result}` : t.result;
 }).join(" → ");
 
-const shown = () => ((S.doc.result && S.doc.result.findings) || []).filter((f) => !S.hidden.has(f.verdict));
+/* 表示する指摘。内訳で絞り込んでいるときはその内訳だけ、そうでなければ目の印で隠していない判定。 */
+const shown = () => ((S.doc.result && S.doc.result.findings) || []).filter((f) =>
+  S.pick ? f.verdict === S.pick.v && (f.sub || "") === S.pick.sub : !S.hidden.has(f.verdict));
 
 function renderPages() {
   const order = S.state.order;
@@ -350,41 +452,70 @@ function renderCards() {
   if (S.sort === "sev") list.sort((a, b) => order.indexOf(a.verdict) - order.indexOf(b.verdict) || a.page - b.page || a.start - b.start);
   else if (S.sort === "flip") list.sort((a, b) => (b.flip || 0) - (a.flip || 0) || order.indexOf(a.verdict) - order.indexOf(b.verdict));
   $("findBadge").textContent = all.length ? String(all.length) : "";
-  $("findCount").textContent = all.length ? `${list.length} / ${all.length} 件を表示` : "";
+  $("findCount").textContent = !all.length ? "" : `${list.length} / ${all.length} 件を表示` +
+    (S.pick ? `（${label(S.pick.v)}・${subOf(S.pick.v, S.pick.sub).label}に絞り込み）` : "");
   if (list.length) return $("cards").replaceChildren(...list.map(card));
   $("cards").replaceChildren(!S.doc.result
     ? el("div", { class: "emptyNote" }, icon("scan"), el("span", { text: "まだ点検していません。左は、読み取った本文です。" }),
       el("button", { class: "primary", type: "button", onclick: () => showStep("setup") }, icon("arrow"), "「点検する」へ"))
     : el("div", { class: "emptyNote" }, icon(all.length ? "eye-off" : "check"),
-      el("span", { text: all.length ? "表示している判定に、指摘はありません。上の数字を押すと、隠している判定を表示できます。" : "指摘はありません。" })));
+      el("span", { text: all.length ? "表示している判定に、指摘はありません。上の目の印を押すと、隠している判定を表示できます。" : "指摘はありません。" })));
+}
+
+/* 引用。主張と比べた値（hit = 引用の中の [開始, 終了]）を太字にする。 */
+function quoted(e) {
+  const q = e.quote, h = e.hit, box = el("div", { class: "qt" }, "「");
+  if (Array.isArray(h) && h[0] >= 0 && h[1] > h[0] && h[1] <= q.length) {
+    box.append(q.slice(0, h[0]), el("b", { class: "hit", title: "主張と比べた値", text: q.slice(h[0], h[1]) }), q.slice(h[1]));
+  } else box.append(q);
+  box.append("」");
+  return box;
 }
 
 function card(f) {
   const loc = (S.doc.pages.find((p) => p.page === f.page) || {}).locator || "p." + f.page;
+  const sub = subOf(f.verdict, f.sub || ""), d = f.detail || {};
   const kids = [
     el("div", { class: "hd", onclick: () => select(f.id, "mark") },
-      el("span", { class: "badge" }, ico(f.verdict), label(f.verdict)), el("span", { class: "kind" }, icon(CHECK_ICON[f.check]), CHECK[f.check]), el("span", { class: "loc", text: loc })),
+      el("span", { class: "badge" }, ico(f.verdict), label(f.verdict)), el("span", { class: "subTag", title: sub.hint || null, text: sub.label }),
+      el("span", { class: "kind" }, icon(CHECK_ICON[f.check]), CHECK[f.check]), el("span", { class: "loc", text: loc })),
     el("div", { class: "q", text: f.quote }),
     el("div", { class: "why", text: f.reason }),
   ];
-  const d = f.detail || {};
+  if (d.fixed) kids.push(el("div", { class: "route fix" }, icon("info"), el("span", { text: d.fixed })));
   if (d.formula) kids.push(el("div", { class: "calc", text: "検算: " + d.formula }));
   if (d.question) kids.push(el("div", { class: "route", text: "質問（主張を伏せて聞いたこと）: " + d.question }));
+  const conn = new Map((d.by_conn || []).map((b) => [b.conn, b.label]));
   for (const e of f.evidence || []) {
     if (!e.quote && !e.url) continue;
-    const head = el("div", { class: "lb" }, (e.label || "根拠") + (e.loc && !(e.label || "").includes(e.loc) ? " " + e.loc : "") + " ");
+    const head = el("div", { class: "lb" });
+    if (e.side) head.append(el("span", { class: "evSide" }, ico(e.side), SIDE[e.side]));
+    head.append((e.label || "根拠") + (e.loc && !(e.label || "").includes(e.loc) ? " " + e.loc : "") + " ");
     if (e.url && /^https?:\/\//.test(e.url)) head.append(el("a", { href: e.url, target: "_blank", rel: "noopener noreferrer", text: "開く" }));
-    kids.push(el("div", { class: "ev" }, head, e.quote ? el("div", { text: "「" + e.quote + "」" }) : null));
+    if (conn.size > 1 && (e.conns || []).length) head.append(el("span", { text: `（${e.conns.map((c) => conn.get(c) || c).join("・")}の引用）` }));
+    kids.push(el("div", { class: "ev" }, head, e.quote ? quoted(e) : null));
+  }
+  for (const i of d.source_issues || []) {
+    kids.push(el("div", { class: "ev issue" }, icon("alert"),
+      el("span", { text: `出典の問題: ${i.num != null ? `[${i.num}] ` : ""}${i.label}${i.note ? `（${i.note}）` : ""}` })));
   }
   if (f.votes && f.votes.length > 1) {
     kids.push(el("div", { class: "votes" }, el("span", { text: `判定 ${f.votes.length} 回` }),
       el("span", { class: "dots" }, ...f.votes.map((v) => el("i", { class: "ico " + OUTCOME_V[v.outcome], title: `${OUTCOME[v.outcome]}（${v.model}）${v.why ? ": " + v.why : ""}`, text: ICON[OUTCOME_V[v.outcome]] }))),
-      el("span", { text: `フリップ率 ${Math.round((f.flip || 0) * 100)}%` })));
-    const by = new Map();                              // 複数のモデルが判定したときは、モデルごとの内訳も出す
-    for (const v of f.votes) { const m = by.get(v.model) || {}; m[v.outcome] = (m[v.outcome] || 0) + 1; by.set(v.model, m); }
-    if (by.size > 1) kids.push(el("div", { class: "route", text: "モデルごと: " + [...by].map(([m, c]) =>
-      `${m} ${Object.entries(c).map(([o, n]) => `${OUTCOME[o]} ${n}`).join("・")}`).join("／") }));
+      f.flip == null ? null : el("span", { title: "主のモデルに繰り返し聞いたとき、多数の答えと違った回数の割合。別の接続の判定は入れません",
+        text: `同じモデルの揺れ（フリップ率）${Math.round(f.flip * 100)}%` })));
+    const tally = (c) => Object.entries(c).map(([o, n]) => `${OUTCOME[o] || o} ${n}`).join("・");
+    if ((d.by_conn || []).length > 1) {                // 複数の接続が判定したときは、接続ごとの内訳も出す
+      kids.push(el("div", { class: "route", text: "接続ごと: " + d.by_conn.map((b) =>
+        `${b.label}（${b.role === "main" ? "主" : "別の接続"}${b.same_model ? "・主と同じモデル" : ""}）` +
+        (b.failed ? "判定を取れず" : tally(b.votes))).join("／") }));
+    } else if (!d.by_conn) {                           // 古い版の結果: モデルの名前ごとに数える
+      const by = new Map();
+      for (const v of f.votes) { const m = by.get(v.model) || {}; m[v.outcome] = (m[v.outcome] || 0) + 1; by.set(v.model, m); }
+      if (by.size > 1) kids.push(el("div", { class: "route", text: "モデルごと: " + [...by].map(([m, c]) => `${m} ${tally(c)}`).join("／") }));
+    }
   }
+  if (d.note) kids.push(el("div", { class: "route fix" }, icon("info"), el("span", { text: d.note })));
   if (d.tried && d.tried.length) {
     kids.push(el("div", { class: "route", text: "通信: " + way(d.tried) }));
   }
@@ -406,7 +537,7 @@ function select(id, go) {
 
 const KIND = { openai: "OpenAI 互換", azure: "Azure OpenAI", anthropic: "Claude" };
 const PROFILE = [
-  ["enabled", "点検に使う", "bool"], ["judge", "念入りの点検で、別モデルとして判定に加える", "bool"],
+  ["enabled", "点検に使う", "bool"], ["judge", "念入りの点検で、別の接続として判定に加える", "bool"],
   ["name", "名前（画面に出ます）", "text"],
   ["provider", "接続の種類", "select", [["openai", "OpenAI 互換（Ollama・LM Studio・vLLM のローカル LLM、OpenAI）"], ["azure", "Azure OpenAI"], ["anthropic", "Claude（Anthropic）"]]],
   ["location", "送ってよい資料", "select", [["local", "社外秘も送ってよい（社内・ローカル、会社が認めた接続）"], ["cloud", "公開の資料だけ（クラウド）"]]],
@@ -498,7 +629,7 @@ function llmSection() {
   const primary = el("select", { id: "f_llm_primary" });
   return el("section", { "data-tab": "llm" }, el("h2", {}, icon("plug"), "LLM の接続"),
     el("p", { class: "desc", text: "いくつでも登録でき、1 回の点検の中で同時に使います。主のモデルが主張の抜き出しと判定を行い、" +
-      "念入りの点検では、ほかの接続も別モデルとして 1 回ずつ判定します。社外秘の資料には「社外秘も送ってよい」接続だけを使います。" }),
+      "念入りの点検では、ほかの接続も 1 回ずつ判定します（別の接続）。社外秘の資料には「社外秘も送ってよい」接続だけを使います。" }),
     el("div", { class: "grid" }, el("label", {}, "主のモデル（点検を始めるときにも選べます）", primary)), list,
     el("div", { class: "acts" }, el("button", { type: "button", class: "ghost", onclick: () => {
       const c = connCard(BLANK, true); list.append(c); syncPrimary(); c.querySelector('[data-f="name"]').focus();
@@ -510,11 +641,11 @@ const SECTIONS = [
     ["depth", "点検の深さ", "select", [["standard", "標準（層 1〜3）"], ["deep", "念入り（層 1〜4）"]]],
     ["repeats", "念入り: 判定の回数（1〜15。1 回目を含む）", "number"],
     ["repeat_scope", "念入り: 繰り返す対象", "select", [["support", "1 回目が「支持」の主張だけ"], ["all", "すべての主張"]]],
-    ["use_alt", "念入り: 別モデル（主のモデルのほかの接続）でも判定する", "bool"],
-    ["flip_limit", "フリップ率の上限（これを超えたら「要確認」。0〜0.49）", "number", "0.01"],
+    ["use_alt", "念入り: 別の接続（主のモデルのほかの接続）でも判定する", "bool"],
+    ["flip_limit", "フリップ率の上限（同じモデルの答えの揺れがこれを超えたら「要確認」。0〜0.49）", "number", "0.01"],
     ["repeat_temperature", "2 回目以降の温度（0 だと同じ答えが返りやすい）", "number", "0.1"],
     ["max_claims", "1 つの資料から抜き出す主張の上限", "number"], ["per_page", "1 ページから抜き出す主張の上限", "number"],
-    ["sensitivity", "新しい資料の区分", "select", [["internal", "社外秘（社外秘も送ってよい接続だけを使う）"], ["public", "公開（どの接続も使える）"]]],
+    ["sensitivity", "新しい資料の区分（根拠の資料は、入れたときはいつも社外秘）", "select", [["internal", "社外秘（社外秘も送ってよい接続だけを使う）"], ["public", "公開（どの接続も使える）"]]],
   ] },
   { key: "web", tab: "web", icon: "globe", title: "外部の確認（通信）", desc: "外へ出るのは、出典の URL・DOI・文献の題名だけです。資料の本文や主張は送りません。", fields: [
     ["enabled", "出典の確認で外へ通信する", "bool"], ["use_proxy", "プロキシを通す", "bool"],
@@ -642,6 +773,7 @@ function wire() {
     await api("docs/" + S.docId, { method: "DELETE" }); S.docId = null; S.doc = null; await loadState(); renderDoc();
   });
   $("docSens").addEventListener("change", guard(async (e) => {       // 区分が変わると、使える接続も変わる
+    if (e.target.value === "public" && !askPublic(S.doc.meta.name, S.doc.meta.marked)) return syncSens();
     await api(`docs/${S.docId}/meta`, { json: { sensitivity: e.target.value } });
     await loadState(); await reloadPlan();
   }));

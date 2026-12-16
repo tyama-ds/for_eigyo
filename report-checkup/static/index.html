@@ -78,7 +78,7 @@
   <section class="work" id="work">
     <div class="hero" id="empty">
       <h2>受け取った資料のハルシネーション診断</h2>
-      <p class="lead">表の計算・出典の実在・主張と根拠の食い違いを点検し、誤りの疑いがある箇所を、理由と一緒に本文の上へ示します。</p>
+      <p class="lead">表の計算・出典・主張と根拠の食い違いを点検し、誤りの疑いがある箇所を、理由と一緒に本文の上へ示します。</p>
       <ol class="flow" aria-label="使い方">
         <li><span class="n">1</span><svg class="i"><use href="#i-upload"/></svg><b>資料を入れる</b><span>PDF・PowerPoint・Word をドロップ</span></li>
         <li><span class="n">2</span><svg class="i"><use href="#i-scan"/></svg><b>点検する</b><span>深さを選んで、ボタンを 1 つ押す</span></li>
@@ -90,7 +90,7 @@
       </div>
       <ul class="checks" aria-label="点検の内容">
         <li><svg class="i"><use href="#i-calc"/></svg><b>A 検算</b><span>表の合計・構成比・増減率を計算し直す</span></li>
-        <li><svg class="i"><use href="#i-link"/></svg><b>B 出典の実在</b><span>URL・DOI・文献が実在するかを確かめる</span></li>
+        <li><svg class="i"><use href="#i-link"/></svg><b>B 出典の確認</b><span>URL・DOI・文献を、外部で確かめる</span></li>
         <li><svg class="i"><use href="#i-scale"/></svg><b>C 根拠との照合</b><span>主張を、出典や元の資料と突き合わせる</span></li>
         <li><svg class="i"><use href="#i-flag"/></svg><b>D 出典の無い断定</b><span>数値や固有名詞があるのに出典が無い文</span></li>
       </ul>
@@ -105,6 +105,7 @@
           <p class="meta" id="docMeta"></p>
         </div>
         <div class="docActs">
+          <span class="tagS mk" id="docMark" hidden></span>
           <fieldset class="seg" id="docSens" title="社外秘の資料は「社外秘も送ってよい」接続の LLM にだけ送ります">
             <legend class="sr">資料の区分</legend>
             <label><input type="radio" name="sens" value="internal"><svg class="i"><use href="#i-lock"/></svg>社外秘</label>
@@ -139,7 +140,7 @@
               <label class="mode"><input type="radio" name="depth" value="standard"><svg class="i"><use href="#i-zap"/></svg>
                 <b>標準 <small>層 1〜3</small></b><span>引用の照合と、主張を伏せた判定を 1 回ずつ。速く終わります。</span></label>
               <label class="mode"><input type="radio" name="depth" value="deep"><svg class="i"><use href="#i-layers"/></svg>
-                <b>念入り <small>層 1〜4</small></b><span>判定を繰り返し、別モデルにも聞いて、答えの割れ方を見ます。</span></label>
+                <b>念入り <small>層 1〜4</small></b><span>判定を繰り返し、別の接続にも聞いて、答えの揺れと食い違いを見ます。</span></label>
             </fieldset>
             <div class="opts">
               <label class="fld" id="fldMain"><span class="cap"><svg class="i"><use href="#i-cpu"/></svg>主のモデル</span>
@@ -157,19 +158,19 @@
               </label>
             </div>
             <div class="switches">
-              <label class="sw" id="fldAlt"><input type="checkbox" id="useAlt"><span class="tg" aria-hidden="true"></span><svg class="i"><use href="#i-users"/></svg>別モデルでも判定<span id="altCount"></span></label>
+              <label class="sw" id="fldAlt"><input type="checkbox" id="useAlt"><span class="tg" aria-hidden="true"></span><svg class="i"><use href="#i-users"/></svg>別の接続でも判定<span id="altCount"></span></label>
               <label class="sw"><input type="checkbox" id="useWeb"><span class="tg" aria-hidden="true"></span><svg class="i"><use href="#i-globe"/></svg>出典を外部で確かめる</label>
             </div>
           </div>
           <div class="panel srcBox" id="srcBox">
             <h3><svg class="i"><use href="#i-book"/></svg>根拠の資料<span class="opt">任意</span><span id="srcCount"></span></h3>
-            <p class="hint">元の資料（統計・報告書など）が手元にあれば足してください。主張をその資料と突き合わせます。</p>
+            <p class="hint">元の資料（統計・報告書など）が手元にあれば足してください。主張をその資料と突き合わせます。入れたときは社外秘として扱います。</p>
             <ul id="srcList"></ul>
             <label class="ghost btnLike"><input type="file" id="srcFile" hidden><svg class="i"><use href="#i-plus"/></svg>資料を足す</label>
           </div>
         </div>
         <div class="runRow">
-          <p class="hint" id="runHint"></p>
+          <div class="hint" id="runHint"></div>
           <button class="primary big" id="btnRun"><svg class="i"><use href="#i-play"/></svg>点検する</button>
         </div>
       </section>
@@ -177,6 +178,7 @@
       <section id="panelResult" role="tabpanel" aria-labelledby="stepResult" hidden>
         <div id="result" hidden>
           <div class="tiles" id="tiles"></div>
+          <div class="subsRow" id="subsRow" hidden></div>
           <div class="under">
             <div class="meter" id="meter"></div>
             <div class="strip" id="strip" aria-label="ページごとの指摘"></div>
