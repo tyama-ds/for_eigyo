@@ -1,6 +1,6 @@
 """サンプル文書と、Office 文書（DOCX / XLSX / PPTX）・PDF の最小生成器。
 
-「サンプルを読み込む」ボタンとテストで使う。生成する DOCX / XLSX は Word / Excel で開ける
+［サンプルで試す］のボタンとテストで使う。生成する DOCX / XLSX は Word / Excel で開ける
 最小構成。PPTX と PDF はテスト用（抽出器の検証用の最小構成）。
 """
 from __future__ import annotations

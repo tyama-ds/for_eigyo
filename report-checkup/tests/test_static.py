@@ -44,6 +44,28 @@ class Static(unittest.TestCase):
             self.assertIn(f".ico.{v}", self.css)
             self.assertTrue(pipeline.VERDICT_LABEL[v])
 
+    def test_icons_exist(self):
+        """アイコンは index.html の <symbol> だけを使う（名前の打ち間違いは、何も出ないだけで気付きにくい）。"""
+        have = set(re.findall(r'<symbol id="i-([\w-]+)"', self.html))
+        want = set(re.findall(r'href="#i-([a-z-]+)"', self.html))
+        for args in re.findall(r'\bicon\(([^()]*)\)', self.js):              # icon("名前") と icon(条件 ? "a" : "b")
+            want.update(re.findall(r'"([a-z-]+)"', args.split(",")[0]))
+        want.update(re.findall(r'\bicon: "([\w-]+)"', self.js))               # 設定の節
+        for table in re.findall(r'(?:CHECK_ICON|SET_TABS|fileIcon) = (.+)', self.js):
+            want.update(x for x in re.findall(r'"([a-z-]+)"', table) if x in have or "-" in x)
+        self.assertGreater(len(want), 20)
+        self.assertEqual(sorted(want - have), [])
+
+    def test_tabs_point_at_panels(self):
+        ids = set(re.findall(r'id="([\w-]+)"', self.html))
+        tabs = re.findall(r'<button[^>]*role="tab"[^>]*>', self.html)
+        self.assertGreaterEqual(len(tabs), 6)                                  # 点検/設定・手順 2 つ・結果の中 2 つ
+        for tab in tabs:
+            self.assertIn(re.search(r'aria-controls="([\w-]+)"', tab).group(1), ids, tab)
+            self.assertRegex(tab, r'aria-selected="(true|false)"')
+        for name in ("showTab", "showStep", "showSub", "showSet"):
+            self.assertIn(f"function {name}(", self.js)
+
     def test_repeats_control(self):
         self.assertRegex(self.html, r'<input type="number" id="repeats" min="1" max="15"')
         self.assertIn("repeats: Number($(\"repeats\").value)", self.js)
