@@ -124,7 +124,9 @@ class Layers(unittest.TestCase):
         self.assertEqual(sorted(c["model"] for c in self.blind_calls()), ["alt-model", "mock", "mock", "mock", "third-model"])
         self.assertEqual([v["model"] for v in r["votes"]], ["main", "main", "main", "alt", "third"])
         self.assertEqual([v["outcome"] for v in r["votes"]], ["support"] * 4 + ["nei"])
-        self.assertEqual((r["verdict"], r["flip"]), ("support", 0.2))
+        # 0.4.0: フリップ率は主のモデルの繰り返しの中だけで数える。別の接続の違う結果は split に記録する
+        self.assertEqual((r["verdict"], r["flip"]), ("support", 0.0))
+        self.assertEqual([(x["conn"], x["outcome"]) for x in r["split"]], [("third", "nei")])
 
     def test_only_supports_are_repeated_by_default(self):
         r = self.verify(BAD, depth="deep", repeats=5)
@@ -148,19 +150,30 @@ class Layers(unittest.TestCase):
         self.assertIn("フリップ率 40%", r["reason"])
 
     def test_one_dissent_within_limit(self):
+        """0.4.0 で期待を変えた: 上限（flip_limit）は同じモデルの揺れに効く。別の接続が「根拠に無い」と答えただけでは、
+        主のモデルの判定を変えず、食い違いとして記録する（0.3 までは、別モデルの 1 票もフリップ率に入れていた）。"""
         mock_llm.ALT_SAYS_NEI[0] = True
-        r = self.verify(OK, depth="deep", repeats=5, use_alt=True)        # 6 回のうち 1 回だけ違う（17%）
-        self.assertEqual((r["verdict"], r["flip"]), ("support", 0.167))
-        self.assertIn("6 回のうち", r["reason"])
+        r = self.verify(OK, depth="deep", repeats=5, use_alt=True)
+        self.assertEqual((r["verdict"], r["flip"]), ("support", 0.0))
+        self.assertEqual([(x["conn"], x["outcome"]) for x in r["split"]], [("alt", "nei")])
+        self.assertIn("別の接続（alt: 根拠不足）", r["reason"])
         r = self.verify(OK, depth="deep", repeats=5, use_alt=True, flip_limit=0.1)
-        self.assertEqual(r["verdict"], "review")
+        self.assertEqual(r["verdict"], "support")
+        mock_llm.reset()
+        mock_llm.NEI_EVERY[0] = 5                       # 主のモデルの 5 回に 1 回が違う（20%）
+        r = self.verify(OK, depth="deep", repeats=5, use_alt=False)
+        self.assertEqual((r["verdict"], r["flip"]), ("support", 0.2))
+        self.assertIn("5 回のうち", r["reason"])
+        mock_llm.reset()
+        mock_llm.NEI_EVERY[0] = 5
+        self.assertEqual(self.verify(OK, depth="deep", repeats=5, use_alt=False, flip_limit=0.1)["verdict"], "review")
 
     def test_alt_failure_keeps_main_votes(self):
         cfg = make_cfg(self.port, alt=True)
         prof(cfg, "alt").update(base_url="http://127.0.0.1:9/v1", timeout=2)
         r = V.verify(LLM(cfg), OK, UNITS, {**STD, "depth": "deep", "repeats": 2, "judges": ["alt"]}, sensitivity="internal")
         self.assertEqual((r["verdict"], len(r["votes"])), ("support", 2))
-        self.assertIn("別モデル（alt）の判定は取れませんでした", r["reason"])
+        self.assertIn("別の接続（alt）の判定は取れませんでした", r["reason"])     # 0.4.0: 「別モデル」と断定しない言い方にした
 
     def test_tally(self):
         votes = [{"outcome": o} for o in ("support", "support", "support", "nei", "refute")]

@@ -6,7 +6,14 @@
                   数値・日付は、確かめた引用の中で「主張と同じ項目・時点・条件の値」をプログラムが選び（bind.py）、
                   その値と主張の値を比べる。引用に主張の数字があるだけでは支持にしない。LLM の答えの値が、引用の中で
                   別の項目・別の時点の値なら「判定できず」にする
-層 4 偽の支持   … 判定を複数回と別モデルで取り、入れ替わる割合（フリップ率）を見る。割れたら「要確認」（LLM と集計）
+層 4 偽の支持   … 判定を複数回と別の接続で取る（LLM と集計）。
+                  ・同じモデルの繰り返しで入れ替わる割合（フリップ率）が上限を超えたら「要確認」
+                  ・引用の確かめを通った「支持」と「反証」が両方あれば、回数や上限によらず「要確認」（双方の引用を示す）
+                  ・別の接続が「根拠に無い」・引用不一致・失敗のときは、主のモデルの判定を保ち、食い違いとして記録する
+
+根拠の探し方: 主張の文での検索に加えて、主張の値を除いた質問・対象・項目・時点でも探し、両方の候補を合わせる
+（主張の誤った値と同じ数字を持つだけの段落に、正しい値の段落が押し出されないようにする）。
+長い根拠は重なりを持たせて分け、LLM には分けた範囲をそのまま見せる。引用の確かめは、見せた範囲に対して行う。
 
 1 回の判定の結果（outcome）:
   support … 根拠の答えが主張と同じ      refute  … 根拠の答えが主張と食い違う
@@ -19,6 +26,7 @@ import math
 import random
 import re
 from collections import Counter
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 
 from . import bind as B
@@ -107,32 +115,90 @@ def tokens(text: str) -> set[str]:
     return out
 
 
-def retrieve(query: str, units: list[dict], k: int = 4, max_chars: int = 2600) -> list[dict]:
-    """主張に関係のありそうな根拠の段落（LLM 0 回。珍しい語ほど重く数える）。"""
-    q = tokens(query)
-    if not q or not units:
+CHUNK, OVERLAP = 700, 150               # 長い根拠を分ける長さと、隣どうしの重なり（文字）
+_BREAK = re.compile(r"[。．！？!?\n]|\.(?=\s)")
+
+
+def chunks(unit: dict) -> list[dict]:
+    """長い根拠を、重なりを持たせて分ける（文の切れ目で切る）。短ければそのまま 1 つ。"""
+    text = unit["text"]
+    if len(text) <= CHUNK:
+        return [unit]
+    ends = [m.end() for m in _BREAK.finditer(text)]
+    out, start = [], 0
+    while True:
+        end = min(len(text), start + CHUNK)
+        if end < len(text):
+            i = bisect_right(ends, end)
+            if i and ends[i - 1] > start + CHUNK - 200:
+                end = ends[i - 1]
+        out.append({k: v for k, v in unit.items() if not k.startswith("_")} | {"text": text[start:end], "part": len(out) + 1})
+        if end >= len(text):
+            return out
+        i = bisect_right(ends, end - OVERLAP)            # 次は、重なりの手前の文の頭から
+        nxt = ends[i - 1] if i and ends[i - 1] > start else end - OVERLAP
+        start = nxt if nxt > start else end
+
+
+def _pool(units: list[dict]) -> list[dict]:
+    """根拠を分けたもの（語の集まりつき）。同じ根拠を何度も分けないよう、根拠に覚えさせる。"""
+    out = []
+    for u in units:
+        if "_chunks" not in u:
+            u["_chunks"] = [c | {"_tok": tokens(c["text"])} for c in chunks(u)]
+        out += u["_chunks"]
+    return out
+
+
+def blind_query(claim: dict) -> str:
+    """主張の値を除いた検索の言葉（質問・対象・項目・時点）。年度や社名の数字は残す。"""
+    text = N.nfkc(" ".join(str(claim.get(k) or "") for k in ("question", "subject", "item", "time"))).replace(",", "")
+    for t in tokens(_claim_value(claim)):
+        if t[0].isdigit():
+            text = re.sub(rf"(?<![\d.]){re.escape(t)}(?![\d.])", " ", text, flags=re.I)
+    return text.strip()
+
+
+def _rank(q: set[str], pool: list[dict]) -> list[int]:
+    """関係のありそうな順の番号（珍しい語ほど重く数える）。"""
+    if not q:
         return []
-    sets = [tokens(u["text"]) for u in units]
-    df = Counter(t for s in sets for t in s if t in q)
-    n = len(units)
+    df = Counter(t for c in pool for t in c["_tok"] if t in q)
+    n = len(pool)
     scored = []
-    for u, s in zip(units, sets):
-        hit = q & s
+    for i, c in enumerate(pool):
+        hit = q & c["_tok"]
         if len(hit) < max(2, math.ceil(len(q) * 0.12)):
             continue
-        scored.append((sum(math.log(1 + n / df[t]) for t in hit) / math.sqrt(1 + len(s) / 200), u))
-    scored.sort(key=lambda x: -x[0])
-    out, used = [], 0
-    for _, u in scored[:k]:
-        if used + len(u["text"]) > max_chars and out:
-            break
-        out.append(u)
-        used += len(u["text"])
+        scored.append((sum(math.log(1 + n / df[t]) for t in hit) / math.sqrt(1 + len(c["_tok"]) / 200), i))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [i for _, i in scored]
+
+
+def retrieve(queries, units: list[dict], k: int = 5, max_chars: int = 3200) -> list[dict]:
+    """主張に関係のありそうな根拠の段落（LLM 0 回）。検索の言葉ごとの順位を、1 つずつ交互に取って合わせる。"""
+    queries = [queries] if isinstance(queries, str) else list(queries)
+    if not units:
+        return []
+    pool = _pool(units)
+    ranks = [r for r in (_rank(tokens(q), pool) for q in queries if q) if r]
+    out, seen, used = [], set(), 0
+    for depth in range(max((len(r) for r in ranks), default=0)):
+        for r in ranks:
+            if depth >= len(r) or r[depth] in seen or len(out) >= k:
+                continue
+            c = pool[r[depth]]
+            if used + len(c["text"]) > max_chars and out:
+                continue
+            seen.add(r[depth])
+            out.append(c)
+            used += len(c["text"])
     return out
 
 
 def _passages(passages: list[dict], order: list[int]) -> str:
-    return "\n\n".join(f"[{n + 1}] {passages[i]['text'][:1400]}" for n, i in enumerate(order))
+    """LLM に見せる根拠（分けた範囲をそのまま。途中で切らない = 引用の確かめと同じ範囲）。"""
+    return "\n\n".join(f"[{n + 1}] {passages[i]['text']}" for n, i in enumerate(order))
 
 
 def _find_quote(quote: str, passages: list[dict]) -> tuple[int, str, dict | None]:
@@ -290,61 +356,99 @@ def tally(votes: list[dict]) -> tuple[str, float | None, str]:
     return top, flip, detail
 
 
-def verify(llm, claim: dict, units: list[dict], params: dict, *, sensitivity: str, cancelled=None) -> dict:
-    """主張 1 件を根拠と照合する。{verdict, reason, votes, flip, evidence, passages}。
+def _evidence(p: dict, vote: dict, conns: list[str]) -> dict:
+    return {"label": p.get("label", ""), "url": p.get("url", ""), "loc": p.get("loc", ""), "quote": vote["quote"],
+            "answer": vote["answer"], "page": p.get("page"), "value": vote["bound"], "hit": vote["hit"],
+            "origin": p.get("origin", ""), "source": p.get("source", ""), "side": vote["outcome"], "conns": conns}
 
-    params: depth（standard / deep）・repeats・repeat_scope（support / all）・judges（別モデルにする接続の id）・
-            flip_limit・repeat_temperature
-    念入りでは、主のモデルが判定を繰り返すあいだに、別モデルもそれぞれ 1 回ずつ同時に判定する。
+
+def verify(llm, claim: dict, units: list[dict], params: dict, *, sensitivity: str, cancelled=None) -> dict:
+    """主張 1 件を根拠と照合する。
+
+    {verdict, code, reason, votes, flip, split, by_conn, evidence, passages, note}
+      flip    … 主のモデルの繰り返しの中で、多数と違う判定の割合（1 回だけなら None）
+      split   … 主のモデルの多数と違う結果を出した、別の接続 [{conn, label, outcome}]
+      by_conn … 接続ごとの判定 [{conn, label, model, role: main / other, votes: {結果: 回数}, same_model, failed}]
+      code    … 判定の決まり方（match 一致 / differ 食い違い / notin / other / badquote / ambiguous / split 揺れた /
+                conflict 支持と反証が併存 / unsure 抜き出しがあいまい）
+    params: depth（standard / deep）・repeats・repeat_scope（support / all）・judges（別に判定させる接続の id）・
+            flip_limit（同じモデルの揺れの上限）・repeat_temperature
+    念入りでは、主のモデルが判定を繰り返すあいだに、別の接続もそれぞれ 1 回ずつ同時に判定する。
     """
+    blank = {"votes": [], "flip": None, "split": [], "by_conn": [], "evidence": [], "passages": 0, "note": ""}
     if claim.get("unsure"):                     # 抜き出しがあいまいな主張は、誤った値で根拠に当てない
-        return {"verdict": "review", "code": "unsure", "reason": f"主張の抜き出しがあいまいなので、照合していません（{claim['unsure']}）",
-                "votes": [], "flip": None, "evidence": [], "passages": 0}
-    passages = retrieve(claim["quote"] + " " + claim.get("question", ""), units)
+        return blank | {"verdict": "review", "code": "unsure",
+                        "reason": f"主張の抜き出しがあいまいなので、照合していません（{claim['unsure']}）"}
+    passages = retrieve([blind_query(claim), claim["quote"] + " " + claim.get("question", "")], units)
     memo: dict = {}
     if not passages:
-        return {"verdict": "weak", "code": "notin", "reason": "この主張に関係する箇所が見つかりません", "votes": [],
-                "flip": None, "evidence": [], "passages": 0}
-    votes = [judge(llm, claim, passages, sensitivity=sensitivity, memo=memo)]
-    deep = params.get("depth") == "deep" and (params.get("repeat_scope") == "all" or votes[0]["outcome"] == "support")
-    notes = []
+        return blank | {"verdict": "weak", "code": "notin", "reason": "この主張に関係する箇所が見つかりません"}
+    mine = [judge(llm, claim, passages, sensitivity=sensitivity, memo=memo)]
+    deep = params.get("depth") == "deep" and (params.get("repeat_scope") == "all" or mine[0]["outcome"] == "support")
+    others, failed = [], {}
+    asked = [j for j in params.get("judges") or [] if llm.ready(j)] if deep else []
     if deep:
         rng = random.Random(claim.get("id", ""))
-        others = [j for j in params.get("judges") or [] if llm.ready(j)]
-        with ThreadPoolExecutor(max_workers=max(1, len(others))) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, len(asked))) as pool:
             waiting = [(j, pool.submit(judge, llm, claim, passages, sensitivity=sensitivity, name=j, memo=memo))
-                       for j in others]
+                       for j in asked]
             for _ in range(max(1, int(params.get("repeats", 5))) - 1):
                 if cancelled and cancelled():
                     break
-                votes.append(judge(llm, claim, passages, sensitivity=sensitivity, rng=rng, memo=memo,
-                                   temperature=float(params.get("repeat_temperature", 0.7))))
+                mine.append(judge(llm, claim, passages, sensitivity=sensitivity, rng=rng, memo=memo,
+                                  temperature=float(params.get("repeat_temperature", 0.7))))
             for j, job in waiting:
                 try:
-                    votes.append(job.result())
-                except Exception as e:  # noqa: BLE001 - 別モデルが止まっていても、ほかの判定は使う
-                    notes.append(f"別モデル（{llm.label(j)}）の判定は取れませんでした（{str(e)[:80]}）")
-    top, flip, detail = tally(votes)
-    pick = next(v for v in votes if v["outcome"] == top)
-    if flip is not None and flip > float(params.get("flip_limit", 0.2)) + 1e-9:
+                    others.append(job.result())
+                except Exception as e:  # noqa: BLE001 - 別の接続が止まっていても、ほかの判定は使う
+                    failed[j] = str(e)[:80]
+    votes = mine + others
+    top, flip, detail = tally(mine)                 # フリップ率は、同じモデル（主のモデル）の繰り返しの中だけで数える
+    pick = next(v for v in mine if v["outcome"] == top)
+    split = [{"conn": v["conn"], "label": v["model"], "outcome": v["outcome"]} for v in others if v["outcome"] != top]
+    main_model = str(llm.profile().get("model") or "")
+    by_conn = [{"conn": "main", "label": llm.label(), "model": main_model, "role": "main",
+                "votes": dict(Counter(v["outcome"] for v in mine)), "same_model": False, "failed": ""}]
+    for j in asked:
+        model = str(llm.profile(j).get("model") or "")
+        by_conn.append({"conn": j, "label": llm.label(j), "model": model, "role": "other",
+                        "votes": dict(Counter(v["outcome"] for v in others if v["conn"] == j)),
+                        "same_model": bool(model) and model == main_model, "failed": failed.get(j, "")})
+    twins = [b["label"] for b in by_conn if b["same_model"]]
+    note = f"接続 {'・'.join(twins)} は、主のモデルと同じモデル名（{main_model}）です。独立した判定とは限りません" if twins else ""
+
+    def who(outcome: str) -> tuple[str, list[str]]:
+        conns = list(dict.fromkeys(v["conn"] for v in votes if v["outcome"] == outcome))
+        return "・".join(f"{llm.label(c)} {sum(v['conn'] == c and v['outcome'] == outcome for v in votes)} 回" for c in conns), conns
+
+    def shown(outcome: str) -> list[dict]:
+        v = next((v for v in votes if v["outcome"] == outcome and v["src"] >= 0), None)
+        return [_evidence(passages[v["src"]], v, who(outcome)[1])] if v else []
+
+    limit = float(params.get("flip_limit", 0.2))
+    has = {v["outcome"] for v in votes}
+    if {"support", "refute"} <= has:               # どちらも引用の確かめを通っている: 回数の多さでは決めない
+        verdict, code = "review", "conflict"
+        reason = f"引用の確かめを通った「支持」と「反証」の両方があります（支持: {who('support')[0]}／反証: {who('refute')[0]}）"
+        evidence = shown("support") + shown("refute")
+    elif flip is not None and flip > limit + 1e-9:
         verdict, code = "review", "split"
-        reason = f"判定が割れました（{len(votes)} 回のうち {detail}。フリップ率 {flip:.0%}）"
+        reason = f"同じモデルに繰り返し聞くと、判定が揺れました（{llm.label()} の {len(mine)} 回のうち {detail}。フリップ率 {flip:.0%}）"
+        evidence = shown(top)
     else:
         verdict = OUTCOME_VERDICT[top]
         code = {"support": "match", "refute": "differ", "nei": pick.get("nei", "notin"), "invalid": "badquote",
                 "unclear": "ambiguous"}[top]
         reason = pick["why"]
         if top == "refute" and (pick["bound"] or pick["value"] or pick["answer"]):
-            mine = _claim_value(claim)
-            reason += f"（根拠は「{pick['bound'] or pick['value'] or pick['answer']}」" + (f"、主張は「{mine}」" if mine else "") + "）"
+            value = _claim_value(claim)
+            reason += f"（根拠は「{pick['bound'] or pick['value'] or pick['answer']}」" + (f"、主張は「{value}」" if value else "") + "）"
         if flip:
-            reason += f"（{len(votes)} 回のうち {detail}）"
-    evidence = []
-    if pick["src"] >= 0:
-        p = passages[pick["src"]]
-        evidence.append({"label": p.get("label", ""), "url": p.get("url", ""), "loc": p.get("loc", ""),
-                         "quote": pick["quote"], "answer": pick["answer"], "page": p.get("page"),
-                         "value": pick["bound"], "hit": pick["hit"], "origin": p.get("origin", ""),
-                         "source": p.get("source", "")})
-    return {"verdict": verdict, "code": code, "reason": reason + ("。" + "。".join(notes) if notes else ""), "votes": votes,
-            "flip": flip, "evidence": evidence, "passages": len(passages)}
+            reason += f"（{llm.label()} の {len(mine)} 回のうち {detail}）"
+        evidence = shown(top) if top in ("support", "refute") else []
+    if split and code != "conflict":
+        reason += "。別の接続（" + "・".join(f"{x['label']}: {OUTCOME_LABEL[x['outcome']]}" for x in split) + "）は、違う結果でした"
+    for j, why in failed.items():
+        reason += f"。別の接続（{llm.label(j)}）の判定は取れませんでした（{why}）"
+    return {"verdict": verdict, "code": code, "reason": reason, "votes": votes, "flip": flip, "split": split,
+            "by_conn": by_conn, "evidence": evidence, "passages": len(passages), "note": note}

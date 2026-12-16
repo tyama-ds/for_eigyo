@@ -137,12 +137,24 @@ class Sample(Base):
         self.assertTrue(all(len(f["votes"]) == 1 for f in res["findings"] if f["check"] == "C" and f["verdict"] == "refute"))
         self.assertEqual(res["summary"]["params"]["repeats"], 4)
 
-    def test_split_votes_become_review(self):
+    def test_other_connection_not_finding_is_recorded_not_review(self):
+        """0.4.0 で期待を変えた（元は test_split_votes_become_review）: 別の接続が「根拠に無い」と答えただけでは
+        「要確認」にしない。主のモデルの判定を保ち、接続の間の食い違いとして指摘に記録する。
+        「要確認」になるのは、同じモデルの揺れが上限を超えたときと、支持と反証が併存したとき（test_agreement.py）。"""
         mock_llm.ALT_SAYS_NEI[0] = True
-        res, _ = self.check(source=True, depth="deep", repeats=2)          # 3 回のうち 1 回違う = 33% > 20%
-        split = [f for f in res["findings"] if f["check"] == "C" and len(f.get("votes") or []) == 3]
-        self.assertTrue(split)
-        self.assertTrue(all(f["verdict"] == "review" and f["flip"] == 0.333 for f in split))
+        res, _ = self.check(source=True, depth="deep", repeats=2)
+        both = [f for f in res["findings"] if f["check"] == "C" and len(f.get("votes") or []) == 3]
+        self.assertTrue(both)
+        self.assertTrue(all(f["verdict"] == "support" and f["flip"] == 0.0 for f in both))
+        self.assertTrue(all([x["conn"] for x in f["detail"]["split"]] == ["alt"] for f in both))
+        self.assertTrue(all(len(f["detail"]["by_conn"]) == 2 for f in both))
+
+    def test_same_model_flips_become_review(self):
+        mock_llm.NEI_EVERY[0] = 2                       # 主のモデルが 2 回に 1 回「根拠に無い」
+        res, _ = self.check(source=True, depth="deep", repeats=4, use_alt=False, repeat_scope="all")
+        flipped = [f for f in res["findings"] if f["check"] == "C" and (f.get("flip") or 0) > 0.2]
+        self.assertTrue(flipped)
+        self.assertTrue(all((f["verdict"], f["sub"]) == ("review", "split") for f in flipped))
 
     def test_made_up_quotes_never_support(self):
         mock_llm.FAKE_QUOTE[0] = True
