@@ -778,22 +778,26 @@ class EdgeWorker(Worker):
                 pass
             time.sleep(0.5)
 
-    def _read_last_reply(self) -> str:
+    def _read_last_reply(self, old_buttons: int, old_nodes: int) -> str:
         """最後の回答本文を取る。コピーボタン（Markdown が保たれる）→ だめなら DOM の文字。"""
         from selenium.webdriver.common.by import By
 
+        if self.driver is None:
+            raise BridgeError("回答取得時にブラウザがありません")
         mode = self.cfg.read_mode
         if mode in ("dom", "auto"):
             # 画面の回答要素から直接読む（クリップボードを使わない）。auto は要素が見つかったときだけ
-            text = self._read_last_reply_dom()
+            text = self._read_last_reply_dom(old_buttons, old_nodes)
             if text or mode == "dom":
                 return text
-        buttons = self.driver.find_elements(By.CSS_SELECTOR, self.sel["copy_button"])
+        buttons = self.driver.find_elements(By.CSS_SELECTOR, self.sel["copy_button"])[old_buttons:]
         if buttons:
             with self.clipboard_lock:
                 # 利用者のクリップボード（文字列）を退避し、読み終えたら戻す
                 saved = _clipboard_read(self.driver)
-                _clipboard_write("")
+                if not _clipboard_write("") or _clipboard_read(self.driver):
+                    # Never mistake existing clipboard text for a fresh model answer.
+                    return self._read_last_reply_dom(old_buttons, old_nodes)
                 try:
                     try:
                         self.driver.execute_script("arguments[0].scrollIntoView();", buttons[-1])
@@ -809,17 +813,19 @@ class EdgeWorker(Worker):
                 finally:
                     if saved:
                         _clipboard_write(saved)
-        return self._read_last_reply_dom()
+        return self._read_last_reply_dom(old_buttons, old_nodes)
 
-    def _read_last_reply_dom(self) -> str:
+    def _read_last_reply_dom(self, old_buttons: int, old_nodes: int) -> str:
         """画面の回答本文を読む。selectors.response で見つからなければ、最後の「応答のコピー」ボタンの
         祖先をたどって本文を含む要素を探す（セレクタが分からなくても読めるようにする）。"""
         from selenium.webdriver.common.by import By
 
-        nodes = self.driver.find_elements(By.CSS_SELECTOR, self.sel["response"])
+        if self.driver is None:
+            raise BridgeError("回答取得時にブラウザがありません")
+        nodes = self.driver.find_elements(By.CSS_SELECTOR, self.sel["response"])[old_nodes:]
         if nodes:
             return nodes[-1].get_attribute("innerText") or nodes[-1].text or ""
-        buttons = self.driver.find_elements(By.CSS_SELECTOR, self.sel["copy_button"])
+        buttons = self.driver.find_elements(By.CSS_SELECTOR, self.sel["copy_button"])[old_buttons:]
         if not buttons:
             return ""
         try:
@@ -872,7 +878,6 @@ class EdgeWorker(Worker):
         self._focus_chat_window()
         self._log(f"入力欄を探す url={_safe_url(self.driver)}")
         editor = self._editor(30.0)
-        before = self._count(self.sel["copy_button"])
         self._log(f"入力 {len(text)} 文字")
         mode = self._type(editor, text)
         time.sleep(0.3)
@@ -881,12 +886,21 @@ class EdgeWorker(Worker):
             editor = self._find_editor_here(self._fallback_used) or editor
         except Exception:  # noqa: BLE001
             pass
+        # Capture both channels immediately before Enter. A stop button disappearing
+        # does not imply that the new answer or its copy control is mounted yet.
+        before = self._count(self.sel["copy_button"])
+        old_nodes = self._count(self.sel["response"])
         editor.send_keys(Keys.ENTER)
         self._log(f"送信（入力方式 {mode}）。回答を待つ")
         t0 = time.monotonic()
         self._wait_done(before, self.cfg.reply_timeout_sec)
         time.sleep(1.0)
-        reply = (self._read_last_reply() or "").strip()
+        for _ in range(12):
+            if (self._count(self.sel["copy_button"]) > before
+                    or self._count(self.sel["response"]) > old_nodes):
+                break
+            time.sleep(0.25)
+        reply = (self._read_last_reply(before, old_nodes) or "").strip()
         self._log(f"回答 {len(reply)} 文字（{time.monotonic() - t0:.0f} 秒）")
         self.turns += 1
         self.chat_turns += 1

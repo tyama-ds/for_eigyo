@@ -58,7 +58,22 @@ class Session:
         self.created = time.time()
         self.last_used = self.created
         self.turns = 0
+        self.contract: tuple | None = None
         self.lock = threading.Lock()   # 同じ会話への同時要求を直列化
+
+    def delta(self, norm, own_records=False):
+        # Snapshot only. The caller must recheck after acquiring the turn lock.
+        sent = self.sent
+        at = continues_at(sent, norm, own_records)
+        if at >= 0:
+            return norm[at:]
+        if self.key:
+            _, previous = split_instructions(sent)
+            instructions, current = split_instructions(norm)
+            at = continues_at(previous, current, own_records)
+            if at >= 0 and instructions:
+                return instructions + current[at:]
+        return []
 
     def to_dict(self) -> dict:
         return {"id": self.id, "fingerprint": self.fingerprint, "key": self.key, "sent": len(self.sent),
@@ -98,22 +113,11 @@ class SessionStore:
                     self._prune()
                     return s, norm, []
                 s.last_used = time.time()
-                at = continues_at(s.sent, norm, own_records)
-                if at >= 0:
-                    return s, norm, norm[at:]
-                # 実機での様子: 呼び出し元（agent-workbench）の指示は、作業の進み具合で変わる（計画の前後、使える操作の
-                # 一覧など）。指示が 1 文字でも変わると「別の会話」と見て、毎回新しい Copilot 会話を作り、履歴を
-                # 切り詰めて送り直していた。会話 ID が同じで、指示より後の会話が続きになっていれば、同じ会話のまま
-                # 「今の指示」と増えた分を送る（差分の先頭が指示になる）。
-                old_lead, old_rest = split_instructions(s.sent)
-                new_lead, new_rest = split_instructions(norm)
-                at = continues_at(old_rest, new_rest, own_records)
-                if at >= 0 and new_lead:
-                    return s, norm, new_lead + new_rest[at:]
-                s.sent = []
-                return s, norm, []
+                return s, norm, s.delta(norm, own_records)
             best: Session | None = None
             for s in self._by_fp.get(fp, []):
+                if s.key:
+                    continue  # never attach anonymous traffic to a named conversation
                 if s.sent and len(s.sent) < len(norm) and all(
                         same_message(a, b) for a, b in zip(s.sent, norm)):
                     if best is None or len(s.sent) > len(best.sent):

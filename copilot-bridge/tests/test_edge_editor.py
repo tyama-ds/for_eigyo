@@ -277,6 +277,37 @@ class EditorTests(EdgeCase):
 
 
 class SendTests(EdgeCase):
+    def test_clipboard_clear_failure_never_returns_previous_clip(self):
+        from unittest.mock import Mock, patch
+        w = self.worker(Driver(url=CHAT), read_mode='clipboard')
+        w.driver = Mock()
+        w.driver.find_elements.return_value = [Mock()]
+        with patch.object(edge, '_clipboard_read', return_value='unrelated'), \
+                patch.object(edge, '_clipboard_write', return_value=False), \
+                patch.object(w, '_read_last_reply_dom', return_value='new'):
+            self.assertEqual(w._read_last_reply(0, 0), 'new')
+
+    def test_previous_reply_is_not_a_new_answer(self):
+        from unittest.mock import Mock
+        for mode in ('dom', 'auto', 'clipboard'):
+            for appended in (False, True):
+                with self.subTest(mode=mode, appended=appended):
+                    w = self.worker(Driver(url=CHAT), read_mode=mode)
+                    w._focus_chat_window = Mock()
+                    w._editor = w._find_editor_here = Mock()
+                    w._type = Mock()
+                    old, new = Mock(), Mock()
+                    old.get_attribute.return_value = new.get_attribute.return_value = 'same'
+                    rows = [old]
+                    w.driver = Mock()
+                    w.driver.find_elements.side_effect = lambda by, sel: rows if sel == w.sel['response'] else []
+                    w._wait_done = Mock(side_effect=lambda *args: rows.append(new) if appended else None)
+                    if appended:
+                        self.assertEqual(w._send('next'), 'same')
+                    else:
+                        with self.assertRaises(edge.ModelStalled):
+                            w._send('next')
+
     def test_sending_without_an_editor_asks_for_a_fresh_chat(self):
         w = self.worker(Driver(url="https://m365.cloud.microsoft/chat/conversation/gone"), editor_fallbacks=[])
         with self.assertRaises(ChatLost) as caught:

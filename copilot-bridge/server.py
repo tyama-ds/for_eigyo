@@ -111,7 +111,13 @@ class Bridge:
         # 届いた文字が化けていないか（PowerShell の ???? 等）をコンソールで確認できるようにする
         last_user = next((m["text"] for m in reversed(norm) if m["role"] == "user"), "")
         print(f"[{session.id}] 受信: {last_user[:80]!r}（messages={len(norm)} tools={len(tools)}）", flush=True)
+        contract = (self._model_label(body.get("model")), own, json.dumps(tools, sort_keys=True))
         with session.lock:
+            # A concurrent turn may have advanced the conversation while we waited.
+            delta = session.delta(norm, own)
+            changed = session.contract is not None and session.contract != contract
+            if changed:
+                delta = []
             worker = self.pool.acquire(session.id, self.cfg.acquire_timeout_sec)
             detach = False
             try:
@@ -131,6 +137,7 @@ class Bridge:
                 # なぜ会話を作り直すのか・続きに何を足したのかを、コンソールと記録に残す（実機で「毎回新しい会話に
                 # なる」とき、理由が分からなかった）
                 reason = ("" if not fresh else "最初の要求" if not session.turns else
+                          "モデル・書式・ツール定義が変わった" if changed else
                           "届いた履歴が、前回送った分の続きになっていない" if not delta else
                           "このウインドウが別の会話に使われた（ウインドウ数より会話が多い）")
                 updated = bool(delta) and not fresh and delta[0]["role"] in ("system", "developer")
@@ -233,7 +240,12 @@ class Bridge:
                                       "呼び出し元の再試行で続けてください")
                 if bad:
                     print(f"[{session.id}] 不正な操作を除外: {bad}", flush=True)
+                if not own and needs_nudge(reply, calls, tools):
+                    detach = True
+                    session.chat_address = None
+                    raise BridgeError("回答の書式を確認できないため、完了扱いにしません", code="invalid_reply_format")
                 self._mark_ok(model_label)
+                session.contract = contract
                 assistant = {"role": "assistant", "content": content or None}
                 if calls:
                     assistant["tool_calls"] = calls
