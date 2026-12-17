@@ -1,0 +1,5 @@
+Title,Year,DOI,EID,Authors,Author(s) ID,Authors with affiliations,Abstract,References,Cited by,Document Type
+Demo coil,2021,10.1234/coil,2-s2.0-11111,"Aoki, T.",123456,"Aoki, T., Demo University, Japan",prototype,,97,Article
+Demo bench,2022,10.1234/bench,2-s2.0-22222,"Lee, B.",223456,"Lee, B., Demo Motors Ltd, Japan",test bench,doi:10.1234/COIL,6,Article
+Demo vehicle,2023,,2-s2.0-33333,"Lee, B.",223456,"Lee, B., Demo Motors Ltd, Japan",actual vehicle,2-s2.0-22222,2,Article
+Unlinked,2024,,2-s2.0-44444,,,,,,30,Article
