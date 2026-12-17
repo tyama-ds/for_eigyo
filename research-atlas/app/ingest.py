@@ -40,6 +40,7 @@ def _key(value: str) -> str:
 
 
 _ALIASES = {
+    "document_type": ["Document Type", "文献タイプ"],
     "title": ["Title", "Document title", "Article title", "タイトル", "論文タイトル", "論文名", "文献名"],
     "abstract": ["Abstract", "抄録", "要旨", "概要"],
     "year": ["Year", "Publication year", "Pub year", "出版年", "発行年", "刊行年"],
@@ -545,6 +546,8 @@ def parse_scopus_csv(content: bytes | BinaryIO) -> tuple[list[dict], dict]:
                 if external_url := _http_link(source_link):
                     paper["external_url"] = external_url
             paper.update(_publication_date(row, columns, headers, year, warnings, row_number))
+            if doc_type := _first(row, columns, "document_type"):
+                paper["document_type"] = doc_type
             for raw in _values(row, columns, "author_affiliations"):
                 paper["authors"], unmatched = attach_author_affiliations(paper["authors"], raw)
                 if unmatched:

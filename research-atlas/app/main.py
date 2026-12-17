@@ -722,4 +722,6 @@ from app.corpus_api import router as corpus_router
 app.include_router(corpus_router)
 from app.report_export_api import router as report_export_router
 app.include_router(report_export_router)
+from .lineage import router as lineage_router
+app.include_router(lineage_router)
 app.mount("/static", StaticFiles(directory=str(ROOT / "static"), check_dir=False), name="static")
