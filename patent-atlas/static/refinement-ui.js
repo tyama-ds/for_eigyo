@@ -15,6 +15,7 @@ import {
   busy,
   debounce,
 } from './core.js';
+import { mountExpansion } from './axis-expansion.js';
 import { setStep } from './app.js';
 import { appState } from './ui-session.js';
 import { counts, trainingHtml } from './map-ui.js';
@@ -182,9 +183,9 @@ function refinementScoreHtml(score) {
   return html`<h3>現在の式の採点</h3>
     <div class="refinement-score-row">
     <div class="stat keep"><strong>${Number(score.keep_hit)} / ${Number(score.keep_total)}</strong>
-    <small>必要特許を捕捉</small></div>
+    <small>必要特許の捕捉</small></div>
     <div class="stat exclude"><strong>${Number(score.exclude_hit)} / ${Number(score.exclude_total)}</strong>
-    <small>不要特許が混入</small></div>
+    <small>不要特許の混入</small></div>
     <div class="stat"><strong>${Number(score.unlabeled_hit)}</strong><small>未判定の一致</small></div></div>
     <p id="refinement-projected" class="caption" role="status">語を選ぶと、この条件での見込み件数を表示します。</p>
     <p class="caption">${esc(score.note || '')}</p>`;
@@ -242,7 +243,13 @@ function paintRefinementTerms(result) {
     );
   }
   replaceHtml($('#refinement-score'), refinementScoreHtml(result.score));
-  replaceHtml($('#refinement-or-groups'), refinementOrGroupsHtml(result.graph?.or_groups));
+  const groups = $('#refinement-or-groups');
+  replaceHtml(groups, refinementOrGroupsHtml(result.graph?.or_groups));
+  if (result.graph?.axes?.length) {
+    const host = groups.ownerDocument.createElement('div');
+    groups.append(host);
+    mountExpansion(host, result, api);
+  }
 }
 function chosenTerms() {
   return {

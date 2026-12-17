@@ -413,6 +413,8 @@ test('graph candidates show counts, escaped evidence paths, the base score and O
   assert.match(include, /この語を使うと 必要 2 \/ 4 を捕捉/);
   assert.doesNotMatch(include, /JP<2>/);
   assert.match(s.dom['#refinement-score'].innerHTML, /3 \/ 4<\/strong>/);
+  assert.match(s.dom['#refinement-score'].innerHTML, /必要特許の捕捉/);
+  assert.match(s.dom['#refinement-score'].innerHTML, /不要特許の混入/);
   assert.match(s.dom['#refinement-score'].innerHTML, /1 \/ 2<\/strong>/);
   assert.match(s.dom['#refinement-or-groups'].innerHTML, /電池 <b>OR<\/b> 自動運転/);
   assert.ok(s.dom['#refinement-or-group-0']);

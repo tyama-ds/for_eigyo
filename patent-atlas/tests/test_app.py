@@ -93,6 +93,20 @@ class AppTests(unittest.TestCase):
         mapped = parse_csv(b"custom,text\nBattery,solid", {"title": "custom", "abstract": "text"})
         self.assertEqual(mapped["rows"][0]["abstract"], "solid")
 
+    def test_expansion_requires_current_query(self):
+        response = self.client.post("/api/refinement/expand", json={"query_id": "stale"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("最新", response.json()["detail"])
+
+    def test_light_options_reach_job(self):
+        for i, row in enumerate(module.STATE["patents"][:8]):
+            row.update(label="keep" if i < 4 else "exclude", label_source="human")
+        response = self.client.post("/api/train", json={"light_options": {"purpose": "precision"}})
+        self.assertEqual(response.status_code, 200)
+        self.wait_job()
+        self.assertEqual(module.JOB["status"], "done", module.JOB)
+        self.assertEqual(module.STATE["training"].get("light_options", {}).get("purpose"), "precision")
+
     def test_full_lightweight_workflow(self):
         rows = module.STATE["patents"]
         for label, selected in [("keep", rows[:8]), ("exclude", rows[48:56])]:

@@ -230,7 +230,7 @@ def map_patents(rows, keywords):
     return list(summaries.values())
 
 
-def train(rows, mode, model_path, allow_download, output_dir, progress, cancelled, include_agent=False):
+def train(rows, mode, model_path, allow_download, output_dir, progress, cancelled, include_agent=False, *, light_options=None):
     labeled = [
         r for r in rows if r.get("label") in ("keep", "exclude") and (include_agent or r.get("label_source") == "human")
     ]
@@ -239,7 +239,24 @@ def train(rows, mode, model_path, allow_download, output_dir, progress, cancelle
     if min(counts.get("keep", 0), counts.get("exclude", 0)) < minimum:
         raise ValueError(f"この学習には「必要」「不要」をそれぞれ{minimum}件以上指定してください。")
     docs, y = texts(labeled), np.array([int(r["label"] == "keep") for r in labeled])
-    groups = [r.get("family") or r.get("content_key") or r["id"] for r in labeled]
+    # Family and duplicate-content links are transitive; either link keeps all
+    # connected records on one side of an evaluation split.
+    parents = list(range(len(labeled)))
+    def root(i):
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+    seen = {}
+    for i, row in enumerate(labeled):
+        for field, value in (("family", row.get("family")), ("content", row.get("content_key"))):
+            if value:
+                key = (field, value)
+                if key in seen:
+                    parents[root(i)] = root(seen[key])
+                else:
+                    seen[key] = i
+    groups = [root(i) for i in range(len(labeled))]
     train_idx, test_idx = np.arange(len(labeled)), np.array([], dtype=int)
     # A holdout score is only shown for entirely human-labelled datasets.
     if len(set(groups)) > 1 and min(counts.values()) >= 4 and all(r.get("label_source") == "human" for r in labeled):
@@ -249,6 +266,8 @@ def train(rows, mode, model_path, allow_download, output_dir, progress, cancelle
                 train_idx, test_idx = a, b
                 break
     progress(12, "学習用データを準備しています")
+    extra = {}
+    positions = {row["id"]: i for i, row in enumerate(rows)}
     if mode == "transformer":
         try:
             import torch
@@ -316,18 +335,23 @@ def train(rows, mode, model_path, allow_download, output_dir, progress, cancelle
         model.save_pretrained(output_dir, safe_serialization=True)
         tokenizer.save_pretrained(output_dir)
         method = "Transformer本体＋分類ヘッド微調整（タイトル・要約、最大256トークン）"
+        progress(85, "関連度と独立評価を計算しています")
+        scores = predict(texts(rows))
     else:
-        vectorizer, x = vectorize([docs[i] for i in train_idx])
-        classifier = LogisticRegression(class_weight="balanced", max_iter=500, random_state=42).fit(x, y[train_idx])
+        from light_training import fit_fields, normalize_options, review_queue
 
-        def predict(items):
-            return classifier.predict_proba(vectorizer.transform(items))[:, 1]
-
-        method = "文字n-gram TF-IDF＋ロジスティック回帰（Transformer未使用）"
-    progress(85, "関連度と独立評価を計算しています")
+        extra["light_options"] = normalize_options(light_options)
+        indices = [positions[labeled[i]["id"]] for i in train_idx]
+        scores, disagreement, support = fit_fields(
+            rows, indices, y[train_idx], cancelled, extra["light_options"]["weights"])
+        extra["review_queue"] = review_queue(rows, scores, disagreement, support, extra["light_options"])
+        progress(85, "関連度と独立評価を計算しています")
+        method = "項目別文字・階層分類 TF-IDF＋ロジスティック回帰（関連度は確率ではありません）"
     metrics = None
     if len(test_idx):
-        pred = (predict([docs[i] for i in test_idx]) >= 0.5).astype(int)
+        held = scores[[positions[labeled[i]["id"]] for i in test_idx]]
+        threshold = extra.get("light_options", {}).get("threshold", 0.5)
+        pred = (held >= threshold).astype(int)
         precision, recall, f1, _ = precision_recall_fscore_support(y[test_idx], pred, average="binary", zero_division=0)
         metrics = dict(
             precision=round(float(precision), 3),
@@ -335,8 +359,8 @@ def train(rows, mode, model_path, allow_download, output_dir, progress, cancelle
             f1=round(float(f1), 3),
             n=len(test_idx),
         )
-    scores = predict(texts(rows)).tolist()
     return {
+        **extra,
         "method": method,
         "metrics": metrics,
         "train_count": len(train_idx),
@@ -345,7 +369,7 @@ def train(rows, mode, model_path, allow_download, output_dir, progress, cancelle
         "evaluation_note": "少数標本の参考値。検索全体の再現率ではありません。"
         if metrics
         else "独立評価なし（件数不足、分割不可、またはエージェント判断を含む）。",
-        "scores": dict(zip([r["id"] for r in rows], scores)),
+        "scores": dict(zip([r["id"] for r in rows], scores.tolist())),
     }
 
 

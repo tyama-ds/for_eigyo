@@ -15,6 +15,7 @@ import {
   run,
   setState,
 } from './core.js';
+import { mountGold } from './query-gold.js';
 import { setStep, setTab } from './app.js';
 import { appState, outputEdits } from './ui-session.js';
 import { classificationChangesHtml } from './refinement-ui.js';
@@ -277,6 +278,7 @@ function bindQuery(q) {
   if (!q) return;
   requestOutput(q);
   bindReport(q);
+  mountGold($('#query-output'), q.id, api);
   on('#output-format', 'change', async () => {
     appState.outputFormat = $('#output-format').value;
     localStorage.setItem('patent-output-format', appState.outputFormat);

@@ -48,26 +48,26 @@ function researchFlowActions(
         ? ['elements', 'query', 'review', 'refine'][currentStep]
         : { discovery: 'elements', agent: 'review', orchestration: 'refine' }[tab];
   return [
-    { id: 'input', label: '調査条件', note: '目的・発明を入力' },
+    { id: 'input', label: '調査条件', note: '目的・発明' },
     {
       id: 'elements',
       label: '要素・観点',
-      note: '検索範囲を選ぶ',
+      note: '検索範囲',
       disabled: !canEdit,
       reason: '調査条件から要素・観点を作成するか、過去の式・個別機能を選んでください。',
     },
-    { id: 'query', label: '検索式・CSV', note: queries ? `${queries} 件の保存式` : '式の出力・結果の取込' },
+    { id: 'query', label: '検索式・CSV', note: queries ? `${queries} 件の保存式` : '検索式出力・CSV取込' },
     {
       id: 'review',
       label: '結果・判定',
-      note: patents ? `${patents} 件の特許` : 'CSV取込後に確認',
+      note: patents ? `${patents} 件の特許` : 'CSV取込待ち',
       disabled: !patents,
       reason: '「検索式・CSV」で特許一覧を取り込んでください。',
     },
     {
       id: 'refine',
       label: '次の式へ',
-      note: '要否から改善する',
+      note: '要否判定の反映',
       disabled: !patents || !queries,
       reason: '検索式を保存し、特許一覧を取り込んでください。',
     },

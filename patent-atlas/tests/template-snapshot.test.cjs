@@ -8,6 +8,8 @@ const path = require('node:path');
 const { createDom } = require('./module-harness.cjs');
 
 const dir = path.resolve(__dirname, 'fixtures/templates');
+// Render fixed fixture timestamps in the same timezone on developers' machines and CI.
+process.env.TZ = 'UTC';
 const update = Boolean(process.env.UPDATE_TEMPLATE_SNAPSHOTS);
 const demo = () => JSON.parse(fs.readFileSync(path.join(dir, 'demo-state.json'), 'utf8'));
 const researchPlan = () =>

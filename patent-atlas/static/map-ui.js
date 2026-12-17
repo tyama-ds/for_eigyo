@@ -96,7 +96,7 @@ function renderMap(host = $('#step-content'), snapshot = getState()) {
   }
   replaceHtml(host, mapLayoutHtml(snapshot, counts()));
   drawMap();
-  bindLearningControls();
+  bindLearningControls((id) => showPatent(getState().patents.find((row) => row.id === id)));
   renderPatentRows();
   on('#map-lasso-tool', 'click', () => {
     appState.tool = appState.tool === 'lasso' ? 'click' : 'lasso';

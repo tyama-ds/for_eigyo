@@ -111,7 +111,7 @@ function queryLibraryExampleHtml(e, selected, disabled) {
   return html`<button class="ql-example ${active ? 'selected' : ''}" data-ql-select="${qlEsc(e.id)}"
     aria-pressed="${active ? 'true' : 'false'}" ${disabled}><strong>${qlEsc(e.name)}</strong>
     <span>${qlEsc(queryLibraryLabel(e.source_format))}</span>
-    <small>${e.status === 'editable' ? '条件を調整できます' : '参照として保存'}</small></button>`;
+    <small>${e.status === 'editable' ? '条件編集可' : '参照として保存'}</small></button>`;
 }
 function queryLibraryExampleListHtml(entries, selected, disabled) {
   const empty = html`<div class="empty-state" data-empty="library"><span>01 → 02 → 03</span>

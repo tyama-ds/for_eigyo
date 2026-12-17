@@ -202,7 +202,7 @@ function discoveryPlanFormHtml(draft) {
 }
 function discoveryCsvPanelHtml() {
   return html`<div class="panel discovery-csv"><div class="discovery-section-title">
-    <span class="discovery-step-number">01</span><div><h3>まずはCSVで育てる</h3>
+    <span class="discovery-step-number">01</span><div><h3>CSV分析</h3>
     <p class="caption">検索結果を追加し、分類の広がりを確認します。</p></div><span class="pill">API設定不要</span></div>
     <div class="discovery-csv-actions">
     <button id="discovery-analyze" class="button discovery-action">取込済みCSVで検証</button>
@@ -219,7 +219,7 @@ function discoveryLimitFieldHtml(id, label, min, max, value) {
 }
 function discoveryRemotePanelHtml(draft) {
   return html`<details class="panel discovery-remote"><summary><span class="discovery-section-title">
-    <span class="discovery-step-number">02</span><span><b>外部検索を自動化する</b><small>EPO OPS · 任意の拡張</small></span>
+    <span class="discovery-step-number">02</span><span><b>外部検索の自動化</b><small>EPO OPS · 任意の拡張</small></span>
     <span class="discovery-summary-arrow">⌄</span></span></summary>
     <p class="caption">公開特許のメタデータを取得し、見つかったIPCを次の検索へつなげます。</p>
     <label for="discovery-english">英語のトピック語（任意）</label>
@@ -462,7 +462,7 @@ function discoveryComparisonHtml(items) {
   ];
   return html`<section class="panel discovery-compare-panel" aria-labelledby="discovery-compare-heading">
     <div class="discovery-compare-heading"><div><h3 id="discovery-compare-heading">分類候補を見比べる</h3>
-    <p>近い技術を見渡して、根拠を確かめる。</p></div>
+    <p>技術の近さ・根拠公報</p></div>
     <div class="discovery-view-tabs" role="group" aria-label="分類候補の表示">${discoveryModeTabHtml('map', '◌ 地図')}
     ${discoveryModeTabHtml('list', '☷ 一覧')}</div></div>
     <div class="discovery-source-filters" role="group" aria-label="候補の出典で絞り込み">

@@ -40,7 +40,7 @@ function previewHtml(patent = {}) {
     ${field('出願人', text(patent.applicant))}
     ${field('公開年', text(patent.year))}</dl>
     <section class="patent-preview-abstract"><h4>要約</h4><p>${escapeHtml(text(patent.abstract))}</p>
-    <small>取り込まれた要約を表示しています。</small></section>
+    <small>取込済みの要約</small></section>
     <dl class="patent-preview-classifications">${field('IPC', text(patent.ipc, '未取込'))}
     ${field('FI', text(patent.fi, '未取込'))}${field('Fターム', text(patent.fterm, '未取込'))}</dl>
     ${previewAssessmentHtml(patent, source)}

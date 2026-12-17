@@ -1,4 +1,6 @@
 import { $, esc, html, getState, $$, api, toast, on } from './core.js';
+import { mountLightTraining } from './light-training.js';
+let lightPanel;
 import { refreshJob } from './job-ui.js';
 
 export const learningUiState = {
@@ -104,6 +106,7 @@ function renderLearningProgress() {
   const j = getState().job || {},
     p = learningProgressState(j, getState().training),
     busy = learningUiState.learningStarting || j.status === 'running';
+  lightPanel?.update(getState().training, getState().patents || []);
   host.hidden = !p.visible;
   host.dataset.status = p.status;
   $('#map-training-progress').value = p.percent;
@@ -173,6 +176,7 @@ function renderLearningMode() {
       : '';
   }
   $('#llm-training-options').hidden = !llm;
+  if ($('#light-settings')) $('#light-settings').hidden = $('#training-mode')?.value !== 'lightweight';
   $('#include-agent-control').hidden = llm;
   $('#train-button').textContent = llm ? 'LLMで判定する ↗' : '学習する ↗';
   $('#learning-mode-note').textContent = llm
@@ -197,6 +201,7 @@ async function startMapTraining() {
       throw new Error('信頼度は0.5〜1の数値にしてください。');
     Object.assign(body, { criteria: d.criteria, max_items: limit, threshold });
   }
+  if (d.mode === 'lightweight' && lightPanel) body.light_options = lightPanel.options();
   learningUiState.learningStarting = true;
   renderLearningProgress();
   try {
@@ -219,7 +224,20 @@ async function startMapTraining() {
     renderLearningProgress();
   }
 }
-function bindLearningControls() {
+function bindLearningControls(openPatent) {
+  const anchor = $('#llm-training-options');
+  lightPanel = null;
+  if (anchor && openPatent) {
+    $('#light-settings')?.remove();
+    const details = anchor.ownerDocument.createElement('details');
+    details.id = 'light-settings';
+    const summary = anchor.ownerDocument.createElement('summary');
+    summary.textContent = '軽量学習の設定・確認候補';
+    const root = anchor.ownerDocument.createElement('div');
+    details.append(summary, root);
+    anchor.after(details);
+    lightPanel = mountLightTraining(root, openPatent);
+  }
   on('#training-mode', 'change', () => {
     captureLearningDraft();
     renderLearningMode();
