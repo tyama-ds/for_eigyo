@@ -253,7 +253,7 @@ function convergenceHeadingHtml() {
   return html`<div class="convergence-heading"><div><h3>収束の確認</h3>
     <details class="panel-help"><summary role="button" aria-label="収束判定のヘルプ">?</summary>
     <div><p>学習損失ではなく検索結果の変化を表示します。IPC構成はトピックの代理指標であり、調査の網羅性を保証するものではありません。</p>
-    </div></details><p class="caption">検索回ごとの変化と、人が確認すべき保留をひとつの場所に。</p></div>
+    </div></details><p class="caption">検索履歴・保留案件</p></div>
     <span id="convergence-status" class="convergence-status"></span></div>
     <div id="convergence-summary" class="convergence-summary" aria-live="polite"></div>
     <div id="convergence-graph"></div>

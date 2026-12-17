@@ -27,6 +27,9 @@ import import_service
 import job_runner
 import judgment_service
 import query_service
+from axis_expansion import preview_expansion
+from query_gold_routes import register_query_gold_routes
+from light_training import normalize_options
 import report_format
 from candidate_service import display_candidate_proposal, display_discovery, display_labels
 from candidate_service import llm_candidate_rows, rejected_candidate_guidance  # noqa: F401  テスト互換のため
@@ -124,7 +127,7 @@ def save():
 
 def _public_workspace(state):
     return {
-        **{key: value for key, value in state.items() if key != "convergence_tracking"},
+        **{key: value for key, value in state.items() if key not in ("convergence_tracking", "query_gold")},
         "convergence": display_convergence(state),
         "search_result": display_search_result(state),
         "selected": query_service.normalize_selection(ws, state["selected"], state["candidates"]),
@@ -196,9 +199,10 @@ def run_llm_assessment(body, progress_callback=None, *, _prepared=None):
     )
 
 
-def run_model_training(mode, include_agent=False, progress_callback=None):
+def run_model_training(mode, include_agent=False, progress_callback=None, *, light_options=None):
     return judgment_service.run_model_training(
-        ws, mode, include_agent, progress_callback, train=train, save=save, progress=progress
+        ws, mode, include_agent, progress_callback, train=train, save=save, progress=progress,
+        light_options=light_options,
     )
 
 
@@ -364,6 +368,12 @@ def refinement():
         return query_service.refinement_options(ws, refinement_terms=refinement_terms)
 
 
+@app.post("/api/refinement/expand")
+def refinement_expand(body: dict):
+    with ws.lock:
+        return preview_expansion(query_service.latest_query(ws), ws.state["patents"], body)
+
+
 @app.post("/api/refinement/score")
 def refinement_score(body: dict):
     """Score the latest query with chosen terms against the labelled rows (retrospective proxy)."""
@@ -439,7 +449,11 @@ def training(body: dict):
             prepared = options, copy.deepcopy(ws.state["patents"]), copy.deepcopy(ws.settings)
             action = lambda: run_llm_assessment(body, _prepared=prepared)
         else:
-            action = lambda: run_model_training(mode, bool(body.get("include_agent")))
+            kwargs = {}
+            if mode == "lightweight" and "light_options" in body:
+                normalize_options(body["light_options"])
+                kwargs["light_options"] = body["light_options"]
+            action = lambda: run_model_training(mode, bool(body.get("include_agent")), **kwargs)
         return begin_job(action, kind="training", mode=mode)
 
 
@@ -518,6 +532,7 @@ services = workspace_services(
     candidate_list=lambda *args, **kwargs: candidate_list(*args, **kwargs),
 )
 research_services = ResearchServices(ws, services)
+register_query_gold_routes(app, ws)
 register_discovery_routes(app, ws, services)
 register_orchestration_routes(app, ws, services)
 register_convergence_routes(app, ws, services)

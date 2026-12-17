@@ -5,6 +5,7 @@ Network access and workspace writes are injected by the caller.
 """
 
 import copy
+import json
 import math
 import re
 from prompt_templates import JUDGMENT_SYSTEM, PROMPT_VERSION
@@ -13,7 +14,8 @@ from common import fingerprint, is_assessed, keep_rows, label_counts, json_schem
 
 
 BATCH_SIZE = 4
-EXAMPLES_PER_LABEL = 3
+EXAMPLES_PER_LABEL = 6
+EXAMPLE_BYTES = 8192
 SYSTEM = JUDGMENT_SYSTEM
 RETRY_INSTRUCTION = """
 前回の回答は判定の件数・ID・必須項目の形式要件を満たしませんでした。
@@ -208,14 +210,44 @@ def _patent_text(row, *, example=False):
     return text
 
 
+def _diverse_examples(rows, label):
+    pool = []
+    for row in keep_rows(rows, label=label, source="human"):
+        reason = str(row.get("label_reason") or "")[:200]
+        features = {("family", str(row.get("family") or row.get("family_id") or row.get("id"))),
+                    ("cluster", str(row.get("cluster"))), ("ipc", str(row.get("ipc"))), ("reason", reason)}
+        hard = row.get("llm_decision") in ("keep", "exclude") and row["llm_decision"] != label
+        pool.append((row, features, hard, reason))
+    seen = set()
+    for _ in range(min(len(pool), EXAMPLES_PER_LABEL)):
+        def rank(index):
+            _, features, hard, reason = pool[index]
+            return len(features - seen), hard, bool(reason and reason != "利用者による判断")
+
+        row, features, _, reason = pool.pop(max(range(len(pool)), key=rank))
+        seen.update(features)
+        example = dict(**_patent_text(row, example=True), decision=label, reason=reason)
+        # Bound each serialized example so the first pair fits even for long records.
+        while len(json.dumps(example, ensure_ascii=False).encode()) > EXAMPLE_BYTES // 2 - 4:
+            key = max(("ipc", "fi", "fterm", "abstract", "title", "reason"),
+                      key=lambda k: len(json.dumps(example[k], ensure_ascii=False).encode()))
+            example[key] = example[key][:len(example[key]) // 2]
+        yield example
+
+
 def human_examples(rows):
+    # Alternate labels. UTF-8 bytes are a conservative proxy, not a tokenizer.
     examples = []
-    for label in ("keep", "exclude"):
-        found = keep_rows(rows, label=label, source="human")
-        for row in found[:EXAMPLES_PER_LABEL]:
-            examples.append(
-                dict(**_patent_text(row, example=True), decision=label, reason=str(row.get("label_reason") or "")[:200])
-            )
+    remaining = EXAMPLE_BYTES - 2
+    streams = [_diverse_examples(rows, label) for label in ("keep", "exclude")]
+    for _ in range(EXAMPLES_PER_LABEL):
+        for stream in streams:
+            example = next(stream, None)
+            if example is not None:
+                cost = len(json.dumps(example, ensure_ascii=False).encode()) + 2
+                if cost <= remaining:
+                    examples.append(example)
+                    remaining -= cost
     return examples
 
 

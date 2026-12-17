@@ -267,7 +267,7 @@ def run_llm_assessment(
 
 
 def run_model_training(
-    ws, mode, include_agent=False, progress_callback=None, *, train=default_train, save=None, progress=None
+    ws, mode, include_agent=False, progress_callback=None, *, train=default_train, save=None, progress=None, light_options=None
 ):
     """Train using the same service from the map, agent and orchestration."""
     if mode not in ("lightweight", "transformer"):
@@ -288,6 +288,7 @@ def run_model_training(
         report_progress,
         stop.is_set,
         bool(include_agent),
+        **({"light_options": light_options} if light_options is not None else {}),
     )
     with ws.lock:
         if stop.is_set():

@@ -18,11 +18,14 @@ search population.
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections import Counter
 
 import numpy as np
 from sklearn.feature_extraction.text import CountVectorizer
 
 from analysis_engine import texts
+from axis_expansion import axes
 from common import keep_rows, text_contains
 from query_formats import terms_of
 from query_scoring import row_codes, score_query, with_terms, score_tree
@@ -35,11 +38,12 @@ _STOP = re.compile(r"[\s。、，,（）()]")
 class TermGraph:
     def __init__(self, rows):
         self.rows = list(rows)
+        self.ranked = []
         self.ids = [str(row.get("id") or f"行{index + 1}") for index, row in enumerate(self.rows)]
         self.labels = np.array([row.get("label") if row.get("label") in ("keep", "exclude") else "" for row in self.rows])
         self.keep_mask = self.labels == "keep"
         self.exclude_mask = self.labels == "exclude"
-        docs = [text.casefold() for text in texts(self.rows)]
+        docs = [unicodedata.normalize("NFKC", text).casefold() for text in texts(self.rows)]
         self.vectorizer = CountVectorizer(token_pattern=TOKEN_PATTERN, binary=True, max_features=16000, min_df=1)
         try:
             self.matrix = self.vectorizer.fit_transform(docs).tocsc()
@@ -89,10 +93,11 @@ class TermGraph:
 
     # ----- suggestions ------------------------------------------------------
     def suggest(self, query=None, *, limit=8, min_support=2):
+        self.ranked = []
         keep_total = int(self.keep_mask.sum())
         exclude_total = int(self.exclude_mask.sum())
         existing = [t.casefold() for t in (terms_of(query) if isinstance(query, dict) else [])]
-        result = dict(
+        result: dict = dict(
             include=[],
             exclude=[],
             or_groups=[],
@@ -114,14 +119,31 @@ class TermGraph:
 
         stats = [(t, int(k), int(e), int(n)) for t, k, e, n in self._term_stats() if usable(t)]
         include, exclude = [], []
+        owners = [str(row.get("applicant") or "").strip().casefold() for row in self.rows]
+        multiple = len(set(owners) - {""}) > 1
+        penalties = {}
         for term, k, e, n in stats:
+            if max(k, e) < min_support:
+                continue
+            flags = penalties[term] = []
+            if n >= 0.8 * len(self.rows):
+                flags.append("common")
+            if multiple:
+                col = self.vectorizer.vocabulary_[term]
+                indices = self.matrix.indices[self.matrix.indptr[col]:self.matrix.indptr[col + 1]]
+                counts = Counter(owners[i] for i in indices if owners[i])
+                if max(counts.values(), default=0) >= 0.8 * n:
+                    flags.append("applicant")
+            # Penalize rather than discard; retain even weak hypotheses for review.
+            penalty = 0.6 * len(flags)
             if k >= min_support:
                 keep_rate = k / keep_total
                 leak = (e / exclude_total) if exclude_total else 0.0
-                include.append((keep_rate - leak, k, -e, term))
+                include.append((keep_rate - leak - penalty, k, -e, term))
             if e >= min_support and k == 0 and exclude_total:
-                exclude.append((e / exclude_total, e, term))
+                exclude.append((e / exclude_total - penalty, e, term))
         include.sort(reverse=True)
+        self.ranked = [(term, penalties[term]) for _, _, _, term in include]
         exclude.sort(reverse=True)
         chosen_include = _dedupe([t for _, _, _, t in include], limit)
         chosen_exclude = _dedupe([t for _, _, t in exclude], limit)
@@ -130,13 +152,16 @@ class TermGraph:
             k, e, n = by_term[term]
             result["include"].append(
                 dict(term=term, keep_hit=k, keep_total=keep_total, exclude_hit=e, exclude_total=exclude_total,
-                     unlabeled_hit=int(n - k - e), path=self.evidence(term))
+                     unlabeled_hit=int(n - k - e), penalties=penalties[term], path=self.evidence(term))
             )
+        protected = keep_rows(self.rows)
         for term in chosen_exclude:
+            if any(text_contains(row, term) for row in protected):
+                continue
             k, e, n = by_term[term]
             result["exclude"].append(
                 dict(term=term, keep_hit=k, keep_total=keep_total, exclude_hit=e, exclude_total=exclude_total,
-                     unlabeled_hit=int(n - k - e), path=self.evidence(term))
+                     unlabeled_hit=int(n - k - e), penalties=penalties[term], path=self.evidence(term))
             )
         result["or_groups"] = self._or_groups(chosen_include, existing, query)
         return result
@@ -165,6 +190,23 @@ class TermGraph:
                          reason=f"必要特許{shared}件に共起します。同じ探索軸の代替表現ならORでまとめる候補です（同義語の確定ではありません）。")
                 )
         return groups[:5]
+
+    def axis_options(self, tree, limit):
+        options = []
+        for key, terms in axes(tree):
+            alternatives = []
+            if self.ranked and self.matrix is not None:
+                docs = np.array([keep and any(text_contains(row, t) for t in terms)
+                                 for keep, row in zip(self.keep_mask, self.rows)], dtype=bool)
+                counts = np.asarray(self.matrix[docs].sum(axis=0)).ravel()
+                for term, flags in self.ranked:
+                    shared = int(counts[self.vectorizer.vocabulary_[term]])
+                    if shared >= 2:
+                        alternatives.append(dict(term=term, shared_keep=shared, penalties=flags))
+                        if len(alternatives) >= limit:
+                            break
+            options.append(dict(id=key, terms=terms, alternatives=alternatives))
+        return options
 
     def class_terms(self, key, *, limit=6):
         """Terms characteristic of keep rows that carry the given IPC main group."""
@@ -209,8 +251,10 @@ def graph_suggestions(rows, query=None, *, limit=8):
     result = graph.suggest(query, limit=limit)
     base = score_query(query, rows) if isinstance(query, dict) else None
     result["base_score"] = base
-    if base and "error" not in base:
+    if isinstance(query, dict) and base and "error" not in base:
         tree = build_tree(query)
+        result["query_id"] = query.get("id")
+        result["axes"] = graph.axis_options(tree, limit)
         for item in result["include"]:
             item["projected"] = _brief(score_tree(with_terms(tree, include=[item["term"]]), rows))
         for item in result["exclude"]:

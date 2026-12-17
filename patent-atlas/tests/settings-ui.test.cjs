@@ -3,6 +3,15 @@ const assert = require('node:assert/strict');
 
 const { loadModule, createDom } = require('./module-harness.cjs');
 
+test('brand stays unadorned and settings use short captions', () => {
+  const { document } = createDom().window;
+  assert.equal(document.querySelector('.brand').getAttribute('aria-label'), 'Patent Atlas ホーム');
+  assert.doesNotMatch(document.body.textContent, /特許をみんなの手に/);
+  assert.equal(document.querySelector('.brand small')?.textContent, '特許調査ツール');
+  assert.equal(document.querySelector('.display-settings .muted').textContent, '分類コンステレーション');
+  assert.match(document.body.textContent, /外部API・Local LLM/);
+});
+
 async function setup(settings = {}) {
   const testDom = createDom(),
     calls = [];

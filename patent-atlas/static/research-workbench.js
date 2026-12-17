@@ -330,7 +330,7 @@ function researchAbstractButtonHtml(t) {
 }
 function researchExpansionHtml(terms) {
   if (!terms?.length) return '';
-  return html`<div class="research-expansion"><span>機能・概念を広げる</span>
+  return html`<div class="research-expansion"><span>機能・概念の拡張</span>
     ${terms.map(researchAbstractButtonHtml)}</div>`;
 }
 function researchUnmappedHtml(plan, draft) {
@@ -437,13 +437,13 @@ function researchToolHtml([tab, s, title, description]) {
 function researchToolsHtml() {
   const tools = [
     ['explore', 0, '分類を探索', 'キーワード・分類コンステレーション'],
-    ['explore', 1, '検索式とCSV', 'DB別の出力・検索結果の取込'],
-    ['explore', 2, '特許マップ・要否判定', 'PCA / t-SNE / UMAP、学習と境界の確認'],
-    ['explore', 3, '検索式を改善', '必要・不要の語句と分類を反映'],
-    ['discovery', 0, '探索ラボ', '分類を拡張・CSVまたは設定済みOPSで探索'],
-    ['agent', 0, '判断エージェント', '指定した基準で特許の要否を判定'],
-    ['orchestration', 0, '統括・収束を見る', '反復の進行と収束履歴'],
-    ['settings', 0, '表示・接続設定', '既存のLLM・プロキシ・表示設定'],
+    ['explore', 1, '検索式とCSV', 'DB別出力・結果取込'],
+    ['explore', 2, '特許マップ・要否判定', 'PCA / t-SNE / UMAP・学習・判定境界'],
+    ['explore', 3, '検索式を改善', '要否別の語句・分類'],
+    ['discovery', 0, '探索ラボ', '分類拡張（CSV・設定済みOPS）'],
+    ['agent', 0, '判断エージェント', '指定基準による要否判定'],
+    ['orchestration', 0, '統括・収束を見る', '進捗・収束履歴'],
+    ['settings', 0, '表示・接続設定', 'LLM・プロキシ・画面表示'],
   ];
   return html`<div class="research-tools">${tools.map(researchToolHtml)}</div>`;
 }

@@ -224,7 +224,7 @@ function orchestrationCheckpointHtml(checkpoint) {
   const title = checkpoint.type === 'classifications' ? '検索に使う分類を確認' : '次の検索式を確認';
   const rows = candidates.map((item) => orchestrationCandidateHtml(item, selected)).join('');
   return html`<div class="orchestration-review-heading"><div><h3>${title}</h3></div>
-    <span class="pill">ここで調整できます</span></div>
+    <span class="pill">調整可</span></div>
     <p class="caption">選択した分類をORでまとめ、キーワードと組み合わせます。FI・Fターム由来のIPCは検索候補として扱います。</p>
     <p id="orchestration-additional-selection" class="caption">確認待ち中に他タブで新しく選んだ分類は、続行時に保持します。</p>
     ${orchestrationCandidateToolbarHtml(candidates, selected)}
@@ -238,9 +238,9 @@ function orchestrationCheckpointHtml(checkpoint) {
 }
 function orchestrationHeroHtml() {
   return html`<div class="orchestration-hero panel"><div><h2>統括ワークフロー</h2>
-    <p class="muted">分類探索・特許判定・学習・検索式の更新を、同じ特許群と判断でつなぎます。</p></div>
+    <p class="muted">分類探索・特許判定・学習・検索式更新</p></div>
     <div class="orchestration-hero-status"><span id="orchestration-cycle" class="pill">サイクル 01</span>
-    <b id="orchestration-status">開始前</b><span class="caption">必要なところで、人が確認できます。</span></div></div>
+    <b id="orchestration-status">開始前</b><span class="caption">手動確認可</span></div></div>
     <details class="orchestration-process-detail"><summary>自動実行の内訳</summary>
     <ol class="orchestration-timeline" id="orchestration-timeline" aria-label="自動処理の進捗"></ol></details>`;
 }

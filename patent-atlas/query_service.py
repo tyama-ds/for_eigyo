@@ -12,7 +12,7 @@ import uuid
 import classification_explorer as explorer
 from analysis_engine import refinement_terms as default_refinement_terms
 from catalog import keywords
-from common import checked_text
+from common import checked_text, text_contains
 from query_formats import Node, describe_tree, group, terms_of, tree_data, tree_from_data
 from refinement_classifications import classification_feedback, feedback_origin
 from research_services import refined_tree
@@ -190,9 +190,7 @@ def _assemble_expression(ws, refine, words, selected, include, exclude, previous
         query += "\nAND (" + " OR ".join("TEXT=" + _quote(w) for w in include) + ")"
     if exclude:
         kept = [r for r in ws.state["patents"] if r.get("label") == "keep"]
-        unsafe = [
-            w for w in exclude if any(w.casefold() in (r["title"] + r.get("abstract", "")).casefold() for r in kept)
-        ]
+        unsafe = [w for w in exclude if any(text_contains(r, w) for r in kept)]
         if unsafe:
             raise ValueError("必要特許にも出現するため除外できない語: " + "、".join(unsafe))
         query += "\nNOT (" + " OR ".join("TEXT=" + _quote(w) for w in exclude) + ")"
@@ -243,10 +241,7 @@ def _history_item(ws, refine, words, selected, terms, expression, tree_fields, c
     """(d) Create the query history entry; terms is the tuple from _checked_terms."""
     include, exclude, term_options, old_include, old_exclude = terms
     kept = [r for r in ws.state["patents"] if r.get("label") == "keep"]
-    retained = sum(
-        not include or any(w.casefold() in (r["title"] + " " + r.get("abstract", "")).casefold() for w in include)
-        for r in kept
-    )
+    retained = sum(not include or any(text_contains(r, w) for w in include) for r in kept)
     removed = [w for w in old_include if w not in include] + [w for w in old_exclude if w not in exclude]
     item = dict(
         id=uuid.uuid4().hex,

@@ -82,6 +82,9 @@ test('five stages reflect actual data prerequisites and highlight only the visib
   };
   const before = JSON.stringify(empty),
     rows = c.researchFlowActions(empty);
+  assert.deepEqual(plain(rows.map((row) => row.note)), [
+    '目的・発明', '検索範囲', '検索式出力・CSV取込', 'CSV取込待ち', '要否判定の反映',
+  ]);
   assert.deepEqual(plain(rows.map((row) => row.id)), ['input', 'elements', 'query', 'review', 'refine']);
   assert.deepEqual(plain(rows.filter((row) => row.disabled).map((row) => row.id)), [
     'elements',
