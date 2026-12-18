@@ -32,7 +32,7 @@ def describe(work):
     title = work.get('title') or ''
     review = work.get('type') == 'review' or bool(re.search(
         r'\b(review|survey|overview|meta-analysis)\b|総説|動向調査', title, re.I))
-    info = dict(abstract=bool(text), review=review, cue='未判定', quote='', source='')
+    info = dict(excerpt=text[:5000], excerpt_cut=len(text)>5000, abstract=bool(text), review=review, cue='未判定', quote='', source='')
     for label, pattern in CUES:
         match = re.search(pattern, text, re.I)
         if match:
@@ -153,6 +153,11 @@ def supplement(dataset_id: str, body: Supplement):
 @router.get('/local/{dataset_id}')
 def local_graph(dataset_id: str, seed: str = ''):
     return _local(dataset_id, seed, None)
+
+
+@router.get('/corpus/{dataset_id}')
+def trl_corpus(dataset_id: str):
+    return _local(dataset_id, None, None)
 
 
 def _local(dataset_id, seed, consent):

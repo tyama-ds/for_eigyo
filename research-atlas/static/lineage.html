@@ -7,7 +7,7 @@
 <div id="choose" hidden><input id="findRoot" aria-label="起点検索" placeholder="題名・DOI・EID"><select id="roots" aria-label="起点論文"></select><button class="go" id="scRun">集合内を2段追跡</button><button id="supplement">OpenAlexで補完 ↗</button></div><small id="coverage" role="status"></small></fieldset><form id="query">OpenAlex<input id="doi" aria-label="起点論文のDOI" placeholder="起点の DOI" required maxlength="255"><button class="go">被引用を2段取得</button><button id="sample" type="button">EV実例</button></form>
 <small>取得時のみ DOI・文献IDを OpenAlex に送信。直接100件・二次500件まで。EV実例は外部通信なし。</small>
 <div role="status" id="status"></div><div id="results" hidden>
-<h1 id="seed"></h1><div id="localInfo"></div><div id="stats"></div><details><summary>指標と判定の限界</summary>
+<a id="toTrl" href="trl.html" target="_blank" rel="noopener">TRL分析 ↗</a><h1 id="seed"></h1><div id="localInfo"></div><div id="stats"></div><details><summary>指標と判定の限界</summary>
 直接＝起点を引用。二次＝直接論文を引用（直接との重複を除く）。波及＝その組織の直接論文を引用した文献の実数（直接との重複を含む）。外部＝いずれかの該当経路で両論文の著者・所属IDが揃い、重複しない文献。独立追試を意味しません。<br>
 件数は論文単位。共著は各所属に計上。年と総説の絞り込みは各論文に適用し、元の距離を保持。波及は両端が条件を満たす経路のみ。総説は書誌種別と表題による推定。抄録の語句は否定・他研究への言及を含み、実証・TRL認定ではありません。著者IDなしは人数から除外。所属IDなしは組織表の対象外です。</details>
 <div id="filters"><input id="q" aria-label="組織・著者検索" placeholder="組織名・著者名で検索"><select id="type" aria-label="機関種別"></select><select id="year" aria-label="公表年上限"></select><label><input id="hide" type="checkbox"> 総説候補を除外</label><label><input id="external" type="checkbox"> 波及を外部に限定</label><button id="csv">組織 CSV ↓</button><button id="json">全データ JSON ↓</button></div>
