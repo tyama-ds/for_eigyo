@@ -86,6 +86,13 @@ def build(dataset, seed, describe, fetch=None) -> dict:
                 children[parent].setdefault(child, hits[0])
     stats = dict(total=len(docs), references=ref_docs, ambiguous=ambiguous,
                  matched=sum(map(len,children.values())))
+    if seed is None:
+        orgs = {}
+        papers = [convert(p, key, None, orgs, describe) for key,p in records.items()]
+        return dict(local=True, corpus=True, origin='保存集合 / '+dataset['name'],
+                    papers=papers, organizations=orgs, stats=stats,
+                    edges=[[c,p] for p, group in children.items() for c in group],
+                    warnings=[f'曖昧な参照 {ambiguous} 件を除外'] if ambiguous else [])
     if not seed:
         return dict(stats=stats, choices=[dict(key=k,title=p['title'],year=p['year'],
                     ids=list(identifiers(p)), doi=p.get('doi',''), count=len(children.get(k,{}))) for k,p in records.items()])
@@ -151,8 +158,9 @@ def build(dataset, seed, describe, fetch=None) -> dict:
                     paper['authors'] = other['authors']
                     paper['provenance'] += '（著者・所属はOpenAlex）'
                 if not paper['abstract'] and other['abstract']:
-                    for field in ('abstract','cue','quote','source'):
-                        paper[field] = other[field]
+                    for field in ('abstract','cue','quote','source','excerpt','excerpt_cut'):
+                        if field in other:
+                            paper[field] = other[field]
                     paper['source'] = 'OpenAlex 抄録 ' + paper['source']
         papers.append(paper)
     if not edges:

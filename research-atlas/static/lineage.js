@@ -89,6 +89,7 @@ function display(result){
   el('seed').innerHTML=link(data.papers[0]);
   const n=f=>data.papers.filter(f).length;
   el('stats').innerHTML=[`取得全体 ${papers.size} 件`,`直接 ${n(p=>p.depth===1)}`,`二次のみ ${n(p=>p.depth===2)}`,`経路 ${data.edges.length}`,`抄録あり ${n(p=>p.abstract)}`,`所属全欠測 ${n(p=>!p.authors.some(a=>a.orgs.length))}`].map(x=>`<span>${x}</span>`).join('');
+  el('toTrl').onclick=()=>{const key=crypto.randomUUID();try{sessionStorage.setItem(key,JSON.stringify(data));location.href='trl.html#'+key;}catch{el('status').textContent='容量不足です。TRL分析から保存集合を開いてください。';}return false;};
   el('results').hidden=false;render();
   el('status').textContent=data.warnings.join(' ');
 }
