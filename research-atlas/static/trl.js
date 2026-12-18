@@ -22,6 +22,7 @@ function draw(keep){if(!data)return;
  const q=$('query').value.trim().toLowerCase();
  for(const p of data.papers)p.r=rate(p,manual(p),p.ai);
  rows=data.papers.filter(p=>[p.title,p.tech,...p.orgs].join(' ').toLowerCase().includes(q));
+ drawCitations(rows,data.edges,'検索結果全体',inspect);
  const ps=rows.filter(p=>!p.review),n=ps.filter(p=>p.r.level).length;
  $('metrics').textContent=`対象 ${rows.length} 件　 判定あり ${n}　 未判定 ${ps.length-n}　 総説 ${rows.length-ps.length}　 手動 ${ps.filter(p=>p.r.method==='手動').length}`;
  const groups=new Map(),years=new Map();
