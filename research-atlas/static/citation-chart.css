@@ -1,0 +1,24 @@
+#citationChart{margin:20px 0;padding:20px;background:#102535;color:#e4f2fa;border-radius:12px;font-size:14px;line-height:1.45;min-width:0}
+#citationChart h2{color:white;margin:0;font-size:18px}
+.cc-top,.cc-controls,.cc-bars{display:flex;gap:16px;align-items:center}
+.cc-top{border-bottom:1px solid #355366;padding-bottom:14px;flex-wrap:wrap}
+.cc-bars{align-items:end;overflow:auto;flex:1 1 280px;min-width:0}
+.cc-bar{text-align:center;min-width:52px;flex:1;max-width:112px;font-variant-numeric:tabular-nums}
+.cc-fill{background:#48c8b7;margin:4px 8%;border-radius:3px 3px 0 0}
+.cc-controls{margin:16px 0 8px;flex-wrap:wrap;gap:10px}
+#citationChart select,#citationChart button{background:#18384b;color:white;border:1px solid #416178;cursor:pointer;border-radius:6px;padding:8px;font:inherit}
+#citationChart select{flex:1 1 250px;min-width:0;max-width:100%}
+#citationChart button:disabled{opacity:.4;cursor:default}
+.cc-caption,.cc-page{font-size:13px;color:#bdd2e0}
+.cc-scroll{overflow:auto;margin:16px 0 6px}
+.cc-stage{position:relative;min-width:780px;margin:3px}
+.cc-head,.cc-node{position:absolute;width:27%;text-align:left}
+.cc-head{font-weight:600;color:#aac4d4}
+.cc-node{height:60px;box-sizing:border-box;display:block;overflow:hidden}
+.cc-node strong{color:#82e8d8;font-size:13px}
+.cc-node span{white-space:nowrap;overflow:hidden;display:block;text-overflow:ellipsis}
+#citationChart .cc-node:hover,#citationChart .cc-node[aria-pressed=true]{border-color:#65e6d1;background:#144a51;outline:1px solid #65e6d1}
+.cc-stage svg{position:absolute;top:38px;left:0;width:100%;height:calc(100% - 38px);pointer-events:none}
+.cc-link{stroke:#60c9be;stroke-width:1.7;fill:none;vector-effect:non-scaling-stroke}
+.cc-detail{border-top:1px solid #355366;padding-top:12px;overflow-wrap:anywhere}
+@media(max-width:650px){#citationChart{padding:12px}.cc-controls select{flex-basis:100%}}

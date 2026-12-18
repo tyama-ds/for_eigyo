@@ -69,6 +69,7 @@ function inspect(){
   side.scrollTop=0;
 }
 function render(){
+  drawCitations(data.papers.filter(visible),data.edges,'年上限・総説条件を反映');
   const q=el('q').value.toLowerCase().trim();
   rows=summarize(data,{hide:el('hide').checked,external:el('external').checked,year:+el('year').value})
     .filter(r=>(!el('type').value||el('type').value===r.type) && [r.name,...Array.from(r.authors.values(),a=>a.name)].some(n=>n.toLowerCase().includes(q)));
