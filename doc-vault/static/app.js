@@ -1991,6 +1991,7 @@ function renderResearchRequest() {
     <span class="rs-sum-i"><span class="rs-sum-k">モード</span>${esc(modeLabel)}</span>
     <span class="rs-sum-i"><span class="rs-sum-k">外部</span>${rs.web.enabled ? "Web 検索あり" : "社内だけ"}${nExt ? `・資料 ${nExt} 件` : ""}</span>
     <span class="rs-sum-i"><span class="rs-sum-k">目的</span>${purpose ? esc(clip(purpose, 20)) : "なし"}</span>
+    ${$("#rs-reread").checked ? '<span class="rs-sum-i"><span class="rs-sum-k">読み</span>前に読んだ段落も読み直す</span>' : ""}
     <span class="rs-sum-open">${rs.detailsOpen ? "たたむ ▴" : "変える ▾"}</span>`;
   $("#rs-summary").setAttribute("aria-expanded", String(rs.detailsOpen));
   $("#rs-details").classList.toggle("hidden", !rs.detailsOpen);
@@ -2234,13 +2235,14 @@ async function createResearch(autoStart) {
   $("#rs-plan").disabled = $("#rs-quick").disabled = true;
   const body = { theme, purpose: $("#rs-purpose").value.trim(), scope: rs.scope, form: rs.form, depth: rs.depth,
     mode: $("#rs-mode").value, auto_start: !!autoStart };
+  if ($("#rs-reread").checked) body.reread = true;     // 前に読んだ段落も LLM で読み直す（v0.26.0）
   const ext = { urls: rsUrls(), doc_ids: rs.extFiles.filter((f) => f.id && !f.error).map((f) => f.id) };
   if (ext.urls.length || ext.doc_ids.length) body.external = ext;
   if (rs.origin && rs.origin.chat_id) body.from_chat = { chat_id: rs.origin.chat_id, message_id: rs.origin.message_id };
   const r = await api("/api/research", body);
   $("#rs-plan").disabled = $("#rs-quick").disabled = false;
   if (r.error) { $("#rs-msg").textContent = `❌ ${r.error}`; return; }
-  $("#rs-theme").value = ""; $("#rs-purpose").value = ""; $("#rs-urls").value = "";
+  $("#rs-theme").value = ""; $("#rs-purpose").value = ""; $("#rs-urls").value = ""; $("#rs-reread").checked = false;
   rs.origin = null; rs.formTouched = false; rs.extFiles = [];
   if (autoStart) rsAskNotify();
   rs.watch.add(r.research.id); rsSave();
@@ -2254,6 +2256,7 @@ $("#rs-plan").addEventListener("click", () => createResearch(false));
 $("#rs-quick").addEventListener("click", () => createResearch(true));
 $("#rs-mode").addEventListener("change", renderResearchRequest);
 $("#rs-purpose").addEventListener("input", renderResearchRequest);
+$("#rs-reread").addEventListener("change", renderResearchRequest);
 $("#rs-scope-change").addEventListener("click", () => openScopeModal("research"));
 $("#rs-theme").addEventListener("input", renderResearchRequest);
 $("#rs-theme").addEventListener("keydown", (ev) => {
@@ -2477,6 +2480,7 @@ function renderPlanEditor() {
   const form = rs.planEdit.form;
   $("#rs-body").innerHTML = `
     <div class="rs-band" id="rs-plan-band"></div>
+    <div class="rs-reuse hidden" id="rs-reuse" role="status"></div>
     <p class="hint rs-plan-hint">${RS_PLAN_HINT[form]}</p>
     <div class="warn-text rs-plan-msg" id="rs-plan-msg" role="status"></div>
     <div class="rs-plan-ext" id="rs-plan-ext"></div>
@@ -2542,10 +2546,47 @@ function renderPlanBand() {
     <span class="spacer"></span>
     <button class="btn" id="rs-cancel" type="button">取りやめる</button>`;
   renderPlanExt();
+  rsLoadReuse();
   if (pe.form !== "overview") return;
   const used = new Set(pe.aspects.map((a) => a.title));
   $("#rs-add-card").innerHTML = `<button class="btn" id="rs-add" type="button">＋ 観点を足す</button>
     ${RS_SUGGEST.filter(([t]) => !used.has(t)).map(([t]) => `<button class="pick" type="button" data-suggest="${esc(t)}" title="観点「${esc(t)}」を足す">＋ ${esc(t)}</button>`).join("")}`;
+}
+
+// 読みの使い回し（v0.26.0）: 計画の段階で「読む段落のうち何件は読み済みか」を出す。保存した計画（r.plan）と深さが変わったときだけ聞き直す
+async function rsLoadReuse(force) {
+  const r = rs.detail && rs.detail.research;
+  if (!r || r.status !== "plan" || !$("#rs-reuse")) return;
+  const key = JSON.stringify([r.id, r.depth, r.mode, r.plan || {}]);
+  if (!force && rs.reuseKey === key) { renderPlanReuse(); return; }
+  rs.reuseKey = key;
+  const seq = (rs.reuseSeq = (rs.reuseSeq || 0) + 1);
+  const out = await api(`/api/research/${r.id}/reuse`);
+  if (seq !== rs.reuseSeq) return;
+  rs.reuse = out.error ? null : { ...out.reuse, id: r.id };
+  renderPlanReuse();
+}
+
+function renderPlanReuse() {
+  const el = $("#rs-reuse"), r = rs.detail && rs.detail.research;
+  if (!el || !r) return;
+  const u = rs.reuse && rs.reuse.id === r.id ? rs.reuse : null;
+  const reread = !!(r.plan || {}).reread;
+  el.classList.toggle("hidden", !(u && u.chunks) && !reread);
+  if (!(u && u.chunks) && !reread) { el.innerHTML = ""; return; }
+  const text = !u || !u.chunks ? "前に読んだ段落も LLM で読み直します。"
+    : reread ? `読む段落 ${u.total} 件のうち ${u.chunks} 件は前にも読んでいますが、今回は LLM で読み直します（LLM 約 ${u.calls} 回分多くかかります）。`
+    : `読む段落 ${u.total} 件のうち <b>${u.chunks} 件は読み済み</b>（LLM 約 ${u.calls} 回分を省けます）。同じ問い・同じ形・同じ LLM で前に読んだ段落は、前の読みを使います（引用は今の本文で確かめ直します）。`;
+  el.innerHTML = `<span class="rs-reuse-i" aria-hidden="true">♻️</span><span class="rs-reuse-t">${text}</span>
+    <label class="check rs-reread" title="モデルのつまずきを確かめたいとき・文書の読み方を変えたときなどに入れます"><input type="checkbox" id="rs-plan-reread" ${reread ? "checked" : ""}> 前に読んだ段落も読み直す</label>`;
+  $("#rs-plan-reread").onchange = async (ev) => {
+    const on = ev.target.checked;
+    const out = await api(`/api/research/${r.id}/plan`, { reread: on });
+    if (out.error) { toast(out.error); ev.target.checked = !on; return; }
+    r.plan = out.research.plan;
+    renderPlanReuse(); renderResearchHead();
+    const box = $("#rs-plan-reread"); if (box) box.focus();
+  };
 }
 
 function rsCardWeb(a, i) {                // カードの「社内だけ／社内＋Web」と検索語（送らない語には印）
@@ -2815,7 +2856,7 @@ function rsPlanSave(now) {                // 直すたびに保存する（画�
     Object.assign(r, { guard: out.research.guard || {}, budget: out.research.budget, needed: out.research.needed });
     if (rs.planEdit === pe && pe.editing === null && !pe.chip && before !== JSON.stringify([list.map((a) => a.web_queries || []), r.guard])) {
       renderPlanCards(); renderPlanBand();
-    }
+    } else rsLoadReuse();
     renderResearchHead();
     return true;
   };
@@ -2977,7 +3018,7 @@ function rsFactItems(list, title, acts) {
       + (f.excluded ? '<span class="rs-f-gone" title="元の文書が範囲から無くなったため、節から外した事実">外した</span> '
         : f.gone ? '<span class="rs-f-gone" title="元の文書が範囲から無くなりました（削除・移動）。報告書の「前回からの変わった点」で節から外せます">元の文書が無い</span> ' : "")
       + (f.superseded ? '<span class="rs-f-sup" title="同じフォルダ・同じ名前の新しい文書が増えました。新しい版の内容も確かめてください">新しい版あり</span> ' : "")
-      + rsLedgerTag(f) + rsNearTag(f);
+      + rsLedgerTag(f) + rsNearTag(f) + rsReuseTag(f);
     const chk = acts ? rsCheckMarks(f, true) : "";
     return `<li class="${web ? "web" : ""} ${f.excluded ? "excluded" : ""} ${f.wrong ? "wrong" : ""}">${title ? `<span class="rs-f-aspect">${esc(title[f.group || f.aspect] || "")}</span> ` : ""}${web ? '<span class="rs-f-web" title="外部の事実（Web のページ・渡した資料）">🌐 外部</span> ' : ""}${marks}${tag}${esc(f.claim)}
     <div class="muted">「${esc(clip(f.quote, 120))}」— ${esc(web ? `${f.doc_title}${f.site ? `（${f.site}）` : ""}` : factPlace(f))}${ref ? ` <span class="cite${ref[0] === "W" ? " web" : ""}" data-ref="${esc(ref)}" tabindex="0">${esc(ref)}</span>` : ""}</div>${chk ? `<div class="rs-f-chks">${chk}</div>` : ""}</li>`;
@@ -3017,7 +3058,7 @@ function renderResearchProgress() {
       const canSkip = !paused && !a.skip && ["waiting", "running"].includes(a.status || "waiting");
       return `<details class="rs-asp as-${esc(st)}" data-aid="${esc(a.id)}" ${rs.openAspects.has(a.id) ? "open" : ""}>
         <summary><span class="rs-asp-ic" aria-hidden="true">${RS_ASPECT_ICON[st] || "⏳"}</span><span class="rs-asp-no">${i + 1}</span>
-          <span class="rs-asp-t">${esc(a.title)}${a.web && (r.web || {}).enabled ? ' <span class="rs-asp-wb" title="社内＋Web">🌐</span>' : ""}</span><span class="muted rs-asp-st">${esc(label)}${a.cut ? "・上限のため段落を減らした" : ""}${st === "running" && fs.length ? `・事実 ${fs.length} 件` : ""}</span>
+          <span class="rs-asp-t">${esc(a.title)}${a.web && (r.web || {}).enabled ? ' <span class="rs-asp-wb" title="社内＋Web">🌐</span>' : ""}</span><span class="muted rs-asp-st">${esc(label)}${a.cut ? "・上限のため段落を減らした" : ""}${st === "running" && fs.length ? `・事実 ${fs.length} 件` : ""}</span>${a.reused ? `<span class="rs-reused" title="同じ問い・同じ形・同じ LLM で前に読んだ段落は、LLM で読み直さずに前の読みを使いました（引用は今の本文で確かめ直しています）">♻ 前に読んだ ${a.reused} 件${a.reused_calls ? `・LLM ${a.reused_calls} 回分` : ""}</span>` : ""}
           ${canSkip ? `<button class="btn small" data-skip="${esc(a.id)}" type="button" title="この${esc(unit)}は調べずに次へ進みます">飛ばす</button>` : ""}</summary>
         <div class="rs-asp-q muted">${esc(a.question)}</div>${webLine}
         ${fs.length ? rsFactItems(fs) : '<p class="hint">まだ事実はありません。</p>'}
@@ -3183,14 +3224,37 @@ async function rsRerun(aid) {
   const sec = rsSection(aid);
   const what = rsForm(r) === "timeline" ? "この種類の出来事を集め直し、年表と、出来事の変わった時期の節を組み直します"
     : rsForm(r) === "compare" ? "この対象の値を集め直し、表とこの対象の節・違いの要旨を書き直します" : "この観点の事実を集め直し、この節と要旨を書き直します";
-  const lost = sec && (sec.edited || sec.rewritten) ? "\n※ この節の手直し・書き直しは、新しい文に入れ替わります。" : "";
-  if (!confirm(`「${a.title}」を調べ直しますか？\n${what}（ほかの節と事実はそのまま。手直しした要旨は残します）。\n${rsCallsText(r, rsJobCalls(r, [aid], "rerun"))}${lost}`)) return;
-  const out = await api(`/api/research/${r.id}/aspects/${encodeURIComponent(aid)}/rerun`, {});
+  const lost = sec && (sec.edited || sec.rewritten) ? '<p class="warn-text">※ この節の手直し・書き直しは、新しい文に入れ替わります。</p>' : "";
+  const ask = await rsRerunAsk(a, `<p>${esc(what)}（ほかの節と事実はそのまま。手直しした要旨は残します）。</p>
+    <p class="muted">${esc(rsCallsText(r, rsJobCalls(r, [aid], "rerun")))}（前に読んだ段落を使えば、そのぶん少なくなります）</p>${lost}`);
+  if (!ask) return;
+  const out = await api(`/api/research/${r.id}/aspects/${encodeURIComponent(aid)}/rerun`, ask.reread ? { reread: true } : {});
   if (out.error) { toast(out.error); return; }
   rs.watch.add(r.id); rsSave();
   toast(`「${clip(a.title, 20)}」を調べ直しています。報告書はそのまま読めます`);
   await openResearch(r.id, true);
   loadResearch(true);
+}
+
+// 調べ直しの確かめ（v0.26.0）: confirm() の代わりに「前に読んだ段落も読み直す」を選べるダイアログ。やめたら null
+function rsRerunAsk(a, html) {
+  return new Promise((resolve) => {
+    const m = $("#rr-modal"), back = document.activeElement;
+    $("#rr-title").textContent = `「${clip(a.title, 30)}」を調べ直しますか？`;
+    $("#rr-body").innerHTML = html;
+    $("#rr-reread").checked = false;
+    m.classList.remove("hidden");
+    const done = (val) => {
+      m.classList.add("hidden");
+      $("#rr-ok").onclick = $("#rr-cancel").onclick = m.onkeydown = null;
+      if (back && back.focus) back.focus();
+      resolve(val);
+    };
+    $("#rr-ok").onclick = () => done({ reread: $("#rr-reread").checked });
+    $("#rr-cancel").onclick = () => done(null);
+    m.onkeydown = (ev) => { if (ev.key === "Escape") { ev.preventDefault(); done(null); } };
+    setTimeout(() => $("#rr-ok").focus(), 0);
+  });
 }
 
 function renderJobBand() {                // 調べ直し・追調査の帯（何を・どこまで・残り・中止）
@@ -3610,6 +3674,7 @@ function rsRenderStatline() {
     `出典 ${st.sources ?? 0} 件（${st.web_sources ? `社内資料 ${(st.sources || 0) - st.web_sources}・外部 ${st.web_sources}` : `${st.docs ?? "?"} 文書`}）`,
     st.dropped ? `引用を確かめられず捨てた事実 ${st.dropped} 件${st.near_shown ? `（うち本文に近い所がある ${st.near_shown} 件）` : ""}` : "",
     st.near_used ? `近い引用で使った事実 ${st.near_used} 件（引用は本文の言葉に差し替え）` : "",
+    st.reused ? `前に読んだ段落 ${st.reused} 件は読み直さずに使った（LLM ${st.reused_calls || 0} 回分）` : "",
     st.cells ? `表のマス ${st.cells}（空 ${st.empty_cells || 0}${st.conflict_cells ? `・値の食い違い ${st.conflict_cells}` : ""}）` : "",
     st.events !== undefined ? `出来事 ${st.events} 件（時期 ${st.periods || 0}${st.merged ? `・同じ出来事にまとめた事実 ${st.merged}` : ""}${st.date_conflicts ? `・日付の食い違い ${st.date_conflicts}` : ""}${st.inferred ? `・年を補った日付 ${st.inferred}` : ""}${st.undated ? `・日付の無い事実 ${st.undated}` : ""}）` : "",
     st.conflicts && overview ? `社内と外部の食い違い ${st.conflicts} か所` : "",
@@ -3933,6 +3998,16 @@ function rsLedgerTag(f) {                  // 事実の台帳の印: 元の文�
     + (lg.checked && !f.verified ? `<span class="rs-f-chk other" title="ほかの調査「${esc(lg.checked.title)}」で ${esc(lg.checked.by)} が資料と見比べて確かめた事実です。この調査で使うかは、見比べて［使う］で決めます（自動では使いません）">✔ ほかの調査で ${esc(lg.checked.by)} が確かめた</span> ` : "");
 }
 
+// 読みの使い回し（v0.26.0）: 前の調査の読み（同じ問い・同じ形・同じ LLM）を使った事実。{at, research_id, title, model}
+function rsReuse(f) { const u = (f.data || {}).reuse; return u && u.at ? u : null; }
+function rsReuseText(u) {
+  return `${fmtDate(u.at).slice(0, 10)} の調査${u.title ? `「${clip(u.title, 24)}」` : ""}で読んだ（同じ LLM）`;
+}
+function rsReuseTag(f) {
+  const u = rsReuse(f);
+  return u ? `<span class="rs-f-reuse" title="${esc(rsReuseText(u))}。この段落は今回 LLM で読み直さず、前の読みを使いました（引用は今の本文で確かめ直しています${u.model ? `・モデル ${esc(u.model)}` : ""}）">♻ 前の読み</span> ` : "";
+}
+
 function rsNear(f) {                       // 近い引用（v0.19.0）: {score, llm, span, why, used}
   const n = (f.data || {}).near;
   return n && n.span ? n : null;
@@ -4053,7 +4128,8 @@ function rsRenderTrace() {
           <span class="rs-tr-k">引用${a.found ? "" : '<span class="rs-tr-nf">本文にそのままは無い引用</span>'}${rsNear(f) ? ' <span class="rs-f-near">〔近い引用〕</span>' : ""}</span>
           <span class="rs-tr-q">${esc(a.before || "")}${a.hit ? `<mark>${esc(a.hit)}</mark>` : ""}${esc(a.after || "")}</span>
           ${a.found ? "" : `<span class="rs-tr-lq">LLM の引用:「${esc(clip(f.quote, 120))}」</span>`}
-          ${rsNear(f) ? `<span class="rs-tr-lq">LLM の言葉:「${esc(clip(rsNear(f).llm, 120))}」— 本文と少し違ったため、本文の言葉に差し替えました（近さ ${rsNear(f).score.toFixed(2)}）</span>` : ""}</button>
+          ${rsNear(f) ? `<span class="rs-tr-lq">LLM の言葉:「${esc(clip(rsNear(f).llm, 120))}」— 本文と少し違ったため、本文の言葉に差し替えました（近さ ${rsNear(f).score.toFixed(2)}）</span>` : ""}
+          ${rsReuse(f) ? `<span class="rs-tr-reuse">♻️ ${esc(rsReuseText(rsReuse(f)))} — 今回は読み直さず、引用を今の本文で確かめ直しました</span>` : ""}</button>
         <div class="rs-tr-edge" aria-hidden="true"><i></i></div>
         <button class="rs-tr-node place" type="button" data-tropen="${i}" title="押すと、文書を開きます">
           <span class="rs-tr-k">文書の場所</span>
@@ -6184,6 +6260,7 @@ async function loadSettings() {
   fillResearchCfg(rc);
   loadTplSettings();
   loadSelftest();
+  loadReadsSettings();
   const wc = rc.web || {};
   $("#rw-enabled").checked = !!wc.enabled;
   $("#rw-engine").value = wc.engine || "duckduckgo";
@@ -6290,7 +6367,7 @@ $("#ck-run").addEventListener("click", async () => {
   }
   $("#ck-run").disabled = true;
   msg.textContent = "点検を始めています…";
-  const out = await api("/api/research/selftest", { folder: $("#ck-folder").value, templates: keys, values });
+  const out = await api("/api/research/selftest", { folder: $("#ck-folder").value, templates: keys, values, reread: $("#ck-reread").checked });
   $("#ck-run").disabled = false;
   if (out.error) { msg.innerHTML = `<span class="warn-text">${esc(out.error)}</span>`; return; }
   msg.textContent = `点検を始めました（${keys.length} テーマ・浅い）。この画面で進み具合が分かります`;
@@ -6332,6 +6409,8 @@ function ckCardHtml(st) {
       ${row("引用の確認で落ちた事実", `${r.dropped}/${r.facts} 件（${ckPct(r.dropped_ratio)}）`, false, miss ? `本文にそのまま無かった ${miss} 件のうち、近い引用 ${(r.near_used || 0) + (r.near_shown || 0)} 件（${ckPct(r.near_ratio)}。使った ${r.near_used || 0}・人へ回した ${r.near_shown || 0}）` : "本文にそのまま無かった引用はありません")}
       ${row("文の末尾に事実の番号", r.nums_ratio == null ? "—" : `${r.nums}/${r.sentences} 文（${ckPct(r.nums_ratio)}）`, r.nums_ratio != null && r.nums_ratio < (th.nums_min || 0.5), st.llm.fact_nums === false ? "番号を頼まない設定で流しました" : "付けなかった文は、文の出典の番号から根拠を推定します")}
       ${row("〔出典なし〕の文", `${r.no_source} 文`, false, "")}
+      ${r.reused ? row("読み直さずに使った段落", `${r.reused} 段落`, false, "前の点検・調査で同じ問い・同じ LLM で読んだ段落です。抜き出しの数字には入りません。設定を変えて比べるときは「前に読んだ段落も読み直す」を入れて流します")
+        : r.reread ? row("読み直さずに使った段落", "0 段落", false, "「前に読んだ段落も読み直す」で流しました") : ""}
     </div>
     <div class="ck-recs"><div class="ck-k">おすすめ</div>${recs.length ? recs.map((x) => `<div class="ck-rec${x.applied || x.done ? " done" : ""}">
         <div class="ck-rec-t"><b>${esc(x.title)}</b><span class="muted">${esc(x.why)}</span></div>
@@ -6367,6 +6446,27 @@ function syncResearchNote() {
     + "既定（10・26・42 回）は、観点の数・段落の数に足りる回数です。減らすと調べる段落が減ります。";
 }
 for (const d of ["shallow", "standard", "deep"]) $(`#rc-calls_${d}`).addEventListener("input", syncResearchNote);
+
+// 設定 › 調査 › 前に読んだ段落の記録（v0.26.0）: 件数と［すべて消す］
+function rcReadsHtml(st) {
+  if (!st || !st.count) return '<span class="muted">記録はまだありません</span>';
+  return `記録 <b>${st.count}</b> 件<span class="muted">（段落 ${st.chunks}・問い ${st.questions}・文書 ${st.docs}${st.oldest ? `・${esc(fmtDate(st.oldest).slice(0, 10))} から` : ""}）</span>`;
+}
+async function loadReadsSettings() {
+  const r = await api("/api/research/reads");
+  if (r.error) return;
+  $("#rc-reads").innerHTML = rcReadsHtml(r.reads);
+  $("#rc-reads-clear").disabled = !(r.reads || {}).count;
+}
+$("#rc-reads-clear").addEventListener("click", async () => {
+  if (!confirm("前に読んだ段落の記録をすべて消しますか？\n次の調査からは、すべての段落を LLM で読み直します（報告書と事実の台帳は消えません）。")) return;
+  const out = await api("/api/research/reads/clear", {});
+  if (out.error) { $("#rc-reads-msg").textContent = `❌ ${out.error}`; return; }
+  $("#rc-reads-msg").textContent = `${out.cleared} 件を消しました`;
+  $("#rc-reads").innerHTML = rcReadsHtml(out.reads);
+  $("#rc-reads-clear").disabled = true;
+  rs.reuseKey = "";
+});
 
 // 設定 › 調査 › ひな形: 名前を変える・書き出す・消す（5 秒は戻せる）・ファイルから読み込む・最初のひな形を入れ直す
 const tplSet = { list: [], editing: "", pending: new Map() };

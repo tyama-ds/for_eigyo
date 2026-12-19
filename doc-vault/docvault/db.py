@@ -415,6 +415,24 @@ CREATE TABLE IF NOT EXISTS research_reads (
   at REAL NOT NULL,
   PRIMARY KEY (research_id, aspect, chunk_id)
 );
+-- 読んだ段落の使い回し（v0.26.0・research_reuse.py）: 同じ段落（中身のハッシュ）を同じ問い（qkey: テーマと観点の問い。
+-- 比較表は対象と項目の組、時系列は対象と期間）・同じ LLM（プロファイルとモデル）で読んだ結果。段落の本文は持たず、
+-- LLM が返した事実（rows: 主張・引用・値や日付）・まだ分からないこと・検索語だけを残す。文書を消したら消す
+CREATE TABLE IF NOT EXISTS research_memo (
+  qkey TEXT NOT NULL,
+  chunk_hash TEXT NOT NULL,
+  llm TEXT NOT NULL,
+  form TEXT NOT NULL DEFAULT 'overview',
+  question TEXT NOT NULL DEFAULT '',
+  rows TEXT NOT NULL DEFAULT '[]',
+  missing TEXT NOT NULL DEFAULT '',
+  query TEXT NOT NULL DEFAULT '',
+  doc_id TEXT NOT NULL DEFAULT '',
+  research_id TEXT NOT NULL DEFAULT '',
+  at REAL NOT NULL,
+  PRIMARY KEY (qkey, llm, chunk_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_memo_doc ON research_memo(doc_id);
 -- 実際の LLM の点検（v0.19.0・research_check.py）: フォルダとひな形で浅い調査を流し、数字とおすすめを残す
 CREATE TABLE IF NOT EXISTS research_selftests (
   id TEXT PRIMARY KEY,
@@ -674,6 +692,8 @@ def delete_doc_data(doc_id: str, *, keep_doc: bool = False) -> None:
     if not keep_doc:
         stmts.append(("DELETE FROM documents WHERE id=?", (doc_id,)))
         stmts.append(("DELETE FROM external_docs WHERE doc_id=?", (doc_id,)))
+        from . import research_reuse          # 読みの記録（v0.26.0）: 差し替えた新しい版にある段落の分は残す
+        research_reuse.forget_doc(doc_id)
     write_many(stmts)
     bump_revision()
 
