@@ -395,7 +395,8 @@ def use_template(tid: str, body: dict) -> dict:
                             + ("（範囲はすべての文書です）" if not scope["folders"] else ""))
     r = research.create_planned({"theme": fill(t["theme"]), "purpose": fill(t["purpose"]), "scope": scope,
                                  "form": t["form"], "depth": body.get("depth") or t["depth"],
-                                 "mode": body.get("mode") or t["mode"], "reread": bool(body.get("reread"))},
+                                 "mode": body.get("mode") or t["mode"], "reread": bool(body.get("reread")),
+                                 "time_limit": body.get("time_limit")},
                                 plan, warnings, {"kind": "template", "template_id": t["id"], "title": t["name"]})
     db.write("UPDATE research_templates SET used_at=? WHERE id=?", (db.now(), tid))
     return r
@@ -552,17 +553,21 @@ def set_schedule(rid: str, body: dict, now: float | None = None) -> dict:
     h, mi = _hm(str(body.get("time") or "8:00"))
     s = {"every": every, "weekday": weekday, "day": day, "time": f"{h:02d}:{mi:02d}"}
     web = body.get("web") is True
+    t_limit = research.rtime.clean_limit(body.get("time_limit"))     # 時間の上限（v0.27.0。分。0 は上限なし）
     export = _clean_export(body.get("export"), r, (old or {}).get("export"))
     nxt = next_run(s, now)
     t = db.now()
     db.write("INSERT INTO research_schedules(research_id,every,weekday,day,time,web,export,next_at,last,history,"
-             "waiting_since,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(research_id) DO UPDATE SET "
+             "waiting_since,created_at,updated_at,time_limit) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+             "ON CONFLICT(research_id) DO UPDATE SET "
              "every=excluded.every, weekday=excluded.weekday, day=excluded.day, time=excluded.time, web=excluded.web, "
-             "export=excluded.export, next_at=excluded.next_at, waiting_since=0, updated_at=excluded.updated_at",
+             "export=excluded.export, next_at=excluded.next_at, waiting_since=0, updated_at=excluded.updated_at, "
+             "time_limit=excluded.time_limit",
              (rid, every, weekday, day, s["time"], int(web), json.dumps(export, ensure_ascii=False), nxt, "{}", "[]",
-              0, t, t))
+              0, t, t, t_limit))
     research.log(rid, "自動の更新", f"{label_of(s)} に自動で更新します（次は {when_label(nxt)}）"
-                 + ("・Web も検索し直す" if web else "") + (f"・置き場 {export['dir']}" if export else ""))
+                 + ("・Web も検索し直す" if web else "") + (f"・置き場 {export['dir']}" if export else "")
+                 + (f"・時間の上限 {research.rtime.limit_label(t_limit)}" if t_limit else ""))
     return get_schedule(rid)
 
 
@@ -640,7 +645,8 @@ def _run_due(s: dict, r: dict, now: float) -> dict:
         left = limit - usage_today(now)
         cap = research.budget_for(cfg, r["depth"]) // 2
         try:
-            research.start_update(rid, {"web": s["web"]}, auto={"cap": cap, "left": left, "late": late,
+            research.start_update(rid, {"web": s["web"], "time_limit": s.get("time_limit") or 0},
+                                  auto={"cap": cap, "left": left, "late": late,
                                                                  "slot": s["next_at"], "now": now})
         except research.Deferred as e:
             nxt = _next_day(s, now)

@@ -152,6 +152,11 @@
               <label class="field-label" for="rs-purpose">目的（任意・報告書を何に使うか）</label>
               <input type="text" id="rs-purpose" placeholder="例: 北浜電機への説明資料の下調べ">
               <label class="check rs-reread" title="同じ問い・同じ形・同じ LLM で前に読んだ段落は、ふだん読み直さずに前の読み（引用は今の本文で確かめ直す）を使います。モデルのつまずきを確かめたいときなどに入れます"><input type="checkbox" id="rs-reread"> 前に読んだ段落も読み直す <span class="muted">（ふだんは前の読みを使い、LLM の回数を省きます）</span></label>
+              <label class="field-label" for="rs-time-limit">時間の上限（任意）</label>
+              <div class="rs-limit-row">
+                <select id="rs-time-limit" aria-describedby="rs-time-limit-note"><option value="0">なし</option><option value="10">10 分</option><option value="30">30 分</option><option value="60">1 時間</option></select>
+                <span class="hint" id="rs-time-limit-note">この時間で読むのをやめ、残りの観点は読まずに報告書を書きます（執筆の分は先に取り置きます）。読みきれなかった観点は、あとで調べ直せます。</span>
+              </div>
               <div class="field-label">外部の資料（任意・社内の資料に無い事実を補う）</div>
               <div class="rs-ext" id="rs-ext">
                 <textarea id="rs-urls" rows="2" placeholder="ページの URL を 1 行に 1 つ（最大 10 件）" aria-label="外部の資料の URL" aria-describedby="rs-ext-note"></textarea>
@@ -709,6 +714,11 @@
       <span class="sc-next" id="sc-next" role="status"></span>
     </div>
     <label class="check" id="sc-web-row"><input type="checkbox" id="sc-web"> <span id="sc-web-text"></span></label>
+    <label class="field-label" for="sc-limit">時間の上限</label>
+    <div class="rs-limit-row">
+      <select id="sc-limit" aria-describedby="sc-limit-note"></select>
+      <span class="hint" id="sc-limit-note">この時間で新しい文書を読むのをやめ、残りの観点は読まずに書きます（夜に回すときも、朝までに終えたいときに）。</span>
+    </div>
     <label class="check"><input type="checkbox" id="sc-export-on"> 更新のたびに、決めたフォルダへ <span id="sc-export-what">Word</span> を置く</label>
     <div class="sc-export hidden" id="sc-export">
       <input type="text" id="sc-dir" placeholder="例: C:\Users\yamada\Documents\報告書" aria-label="置き場のフォルダ" aria-describedby="sc-dir-note">

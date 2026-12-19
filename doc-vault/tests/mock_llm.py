@@ -32,6 +32,21 @@ THINK_TASKS = ["research_"]         # 考える仕事（[TASK:...] の頭。既�
 THINK_CHAT = [0]                   # 推論モデル: 相談の判定・根拠チェック（JSON 以外の短い呼び出し）の前に考えるトークン数
 DOWN_TASKS = [""]                  # この仕事（[TASK:...] の頭）の呼び出しに HTTP 503 を返す（LLM が止まっている）
 _EXTRACTS = [0]
+TASK_DELAY: dict[str, float] = {}  # 仕事（[TASK:...] の頭）ごとに待つ秒数（v0.27.0: 見込み・時間の上限・同時に読むのテスト）
+THINK_STOPPABLE = [True]           # 思考を止める指定（/no_think・think: false・enable_thinking: false・reasoning_effort）で
+                                   # 考えるのをやめる（False: DeepSeek-R1 のように止められない）
+REJECT_THINK = [""]                # この項目（think / reasoning_effort / chat_template_kwargs）を受け付けず HTTP 400 を返す
+INFLIGHT = [0, 0]                  # [いま同時に処理している数, これまでの最大]
+_INFLIGHT_LOCK = threading.Lock()
+
+
+def think_stopped(body: dict, last_text: str) -> bool:
+    """思考を止める指定が付いているか（LLM の種類ごとの止め方のどれか）。"""
+    if not THINK_STOPPABLE[0]:
+        return False
+    ctk = body.get("chat_template_kwargs") or {}
+    return ("/no_think" in last_text or body.get("think") is False or ctk.get("enable_thinking") is False
+            or body.get("reasoning_effort") in ("low", "none", "minimal"))
 
 
 def embed_vector(text: str) -> list[float]:
@@ -48,6 +63,10 @@ def respond(prompt: str) -> str:
     task = m.group(1) if m else ""
     if task.startswith("research_") and DELAY[0]:
         time.sleep(DELAY[0])
+    for head, sec in TASK_DELAY.items():
+        if task.startswith(head):
+            time.sleep(sec)
+            break
     if task.startswith("research_extract") and BROKEN_EVERY[0]:
         _EXTRACTS[0] += 1
         if _EXTRACTS[0] % BROKEN_EVERY[0] == 0:
@@ -504,14 +523,25 @@ class MockLLMHandler(BaseHTTPRequestHandler):
             if DOWN_TASKS[0] and f"[TASK:{DOWN_TASKS[0]}" in (str(last[-1].get("content", "")) if last else ""):
                 self.send_error(503, "model is loading")
                 return
-            text = respond(str(last[-1].get("content", "")) if last else prompt)
+            if REJECT_THINK[0] and REJECT_THINK[0] in body:
+                self.send_error(400, f"Unrecognized request argument supplied: {REJECT_THINK[0]}")
+                return
+            with _INFLIGHT_LOCK:
+                INFLIGHT[0] += 1
+                INFLIGHT[1] = max(INFLIGHT[1], INFLIGHT[0])
+            try:
+                text = respond(str(last[-1].get("content", "")) if last else prompt)
+            finally:
+                with _INFLIGHT_LOCK:
+                    INFLIGHT[0] -= 1
             if body.get("stream"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
                 pieces = [("content", text[i:i + 7]) for i in range(0, len(text), 7)]
                 last_text = str(last[-1].get("content", "")) if last else ""
-                think = bool(THINK_TOKENS[0]) and f"[TASK:{THINK_TASKS[0]}" in last_text
+                think = bool(THINK_TOKENS[0]) and f"[TASK:{THINK_TASKS[0]}" in last_text \
+                    and not think_stopped(body, last_text)
                 if think:
                     _THOUGHT[0] += 1
                     think = _THOUGHT[0] > THINK_FROM[0]

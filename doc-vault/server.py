@@ -34,7 +34,7 @@ from docvault import (__version__, config, db, decision_api, entitydict, folders
                       research_share, speech, websearch)
 from docvault.extract import SUPPORTED  # noqa: E402
 from docvault.indexer import ALL_STAGES, INDEXER, register_upload, resume_pending  # noqa: E402
-from docvault.llm import LLM, LLMError  # noqa: E402
+from docvault.llm import LLM, THINK_METHODS, LLMError, think_method  # noqa: E402
 from docvault.retrieval import INDEX, load_chunks  # noqa: E402
 
 HOST = "127.0.0.1"
@@ -54,6 +54,11 @@ def public_config_with_catalog(cfg: dict) -> dict:
     """画面へ返す設定（API キーは伏せる）＋ 相談で選べる RAG の一覧と呼び出し回数の目安。"""
     out = config.public_config(cfg)
     out["rag_methods"] = ragopts.catalog(cfg)
+    # 調査での思考を止める方法（v0.27.0。設定 › LLM のプロファイルに「調査での思考」と一緒に出す）
+    out["think_methods"] = {}
+    for n in config.PROFILE_NAMES:
+        m = think_method(cfg["profiles"][n])
+        out["think_methods"][n] = {"method": m, "label": THINK_METHODS[m]}
     return out
 
 
@@ -628,7 +633,11 @@ class Handler(BaseHTTPRequestHandler):
         elif len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "reuse":
             # 計画の見込み: 最初に読む段落のうち、前に同じ問い・同じ LLM で読んだ段落（v0.26.0）
             try:
-                self._json({"reuse": research.reuse_estimate(parts[2])})
+                got = research.reuse_estimate(parts[2])
+                cur = research.get(parts[2])
+                self._json({"reuse": got,     # 見込み（v0.27.0）: 読み済みで省ける回数を引いた内訳
+                            "estimate": research.estimate_of(cur, saved=0 if got.get("reread") else got["calls"])
+                            if cur else None})
             except LookupError as e:
                 self._json({"error": str(e)}, 404)
         elif len(parts) == 4 and parts[:3] == ["api", "research", "selftest"]:

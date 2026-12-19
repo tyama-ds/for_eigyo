@@ -59,6 +59,7 @@ from . import db, folders, rag, websearch
 from . import research_forms as forms
 from . import research_ledger as ledger
 from . import research_reuse as reuse
+from . import research_time as rtime
 from . import research_trace as trace
 from .config import RESEARCH_DEPTHS, load_config
 from .llm import LLM, LLMError, classify_failure
@@ -91,6 +92,7 @@ STATUS_LABEL = {"planning": "計画を作成中", "plan": "計画待ち", "queue
                 "done": "完了", "stopped": "中止", "failed": "失敗", "paused": "止まった"}
 ACTIVE = ("planning", "queued", "running")
 NO_SOURCE = "〔出典なし〕"
+TIMEUP_NOTE = "時間の上限のため読みきれませんでした"
 CONFLICT = forms.CONFLICT   # 資料によって値や日付が食い違う文・マスの頭に付ける
 SYSTEM_JSON = "指示された JSON だけを出力してください。"
 SYSTEM_WRITE = "あなたは社内文書の調査報告書を書く担当者です。与えられた事実だけを使い、日本語で簡潔に書きます。"
@@ -193,6 +195,10 @@ class Budget(Exception):
     """LLM の呼び出し回数の上限に達した。"""
 
 
+class TimeUp(Budget):
+    """時間の上限（v0.27.0）: 執筆の分を残した時刻を過ぎたので、読むのをやめて執筆へ移る。"""
+
+
 class Paused(Exception):
     """LLM の失敗が続いたので止める（v0.24.0）。info: kind・reason（何が起きたか）・fix（直し方）・setting・count。"""
 
@@ -260,19 +266,85 @@ def seconds_per_call() -> dict[str, float]:
     return {p: measured.get(p, s) for p, s in SECONDS_PER_CALL.items()}
 
 
+def counts_for(depth: str, n_aspects: int, n_external: int = 0, form: str = "overview", *, plan: bool = True,
+               limit: int | None = None) -> dict:
+    """見込みの回数を仕事の種類に分ける（v0.27.0。calls_needed と同じ式）: 計画・抜き出し（追加の検索・外部の事実を含む）・
+    執筆（sections は並べて書ける節の数。要旨は除く）。limit（残りの上限）を超える分は、抜き出しから減らす
+    （調査は執筆の分を先に取り置くため）。"""
+    depth = depth if depth in DEPTHS else "standard"
+    ext = n_aspects * aspect_calls(depth) + n_external * web_calls(depth)
+    write = writing_calls(form, n_aspects)
+    p = 1 if plan else 0
+    if limit is not None:
+        over = p + ext + write - max(0, int(limit))
+        if over > 0:
+            ext = max(0, ext - over)
+    return {"plan": p, "extract": ext, "write": write, "sections": max(0, write - 1)}
+
+
+def prof_of(r: dict, cfg: dict) -> str:
+    """調査で使う（使った）LLM のプロファイル。決まっていなければ、範囲とモードから選ぶ。"""
+    if r.get("profile") in ("local", "cloud"):
+        return r["profile"]
+    sens = r.get("sensitivity") or "internal"
+    try:
+        got = choose_profile(LLM(cfg), r.get("mode") or "auto", sens)
+    except Exception:  # noqa: BLE001 - 見込みのためだけなので、決められなければ区分で選ぶ
+        got = None
+    return got or ("cloud" if sens == "public" and r.get("mode") == "cloud" else "local")
+
+
+def timing_of(cfg: dict, prof: str) -> dict:
+    """LLM 1 回の時間（仕事の種類ごと。v0.27.0）。記録が少ない LLM は点検の中央値か既定の目安。"""
+    from .indexer import ingest_parallel
+    model = str((cfg["profiles"].get(prof) or {}).get("model") or "")
+    pc = rtime.per_call(reuse.llm_key(prof, model), seconds_per_call().get(prof, SECONDS_PER_CALL.get(prof, 20)),
+                        ingest_parallel(cfg, prof))
+    pc.update(prof=prof, model=model)
+    return pc
+
+
+def estimate_of(r: dict, cfg: dict | None = None, *, saved: int = 0, timing: dict | None = None) -> dict:
+    """計画（計画待ち）の調査の見込み（v0.27.0）: 残りの回数を仕事の種類に分け、記録の中央値の和で出す。
+    saved は読み済みで省ける抜き出しの回数（reuse_estimate）。time_limit（分）を超えそうなら over を付ける。"""
+    cfg = cfg or load_config()
+    aspects = [a for a in r["plan"].get("aspects") or [] if not a.get("skip")]
+    web_on = websearch.enabled(cfg)
+    n_ext = sum(1 for a in aspects if needs_external(a, r.get("external") or {}, web_on))
+    n_web = sum(1 for a in aspects if web_on and a.get("web"))
+    form = r["form"] if r["form"] in FORMS else "overview"
+    planned = r["status"] not in ("planning",)
+    left = int(r.get("budget") or 0) - int(r.get("calls") or 0) if planned else int(r.get("budget") or 0)
+    counts = counts_for(r["depth"], len(aspects), n_ext, form, plan=not planned, limit=left)
+    pc = timing or timing_of(cfg, prof_of(r, cfg))
+    est = rtime.breakdown(pc, counts, saved=min(int(saved or 0), counts["extract"]), form=form,
+                          web_seconds=n_web * WEB_SECONDS, aspects=len(aspects))
+    limit = rtime.clean_limit(r["plan"].get("time_limit"))
+    if limit:
+        est["time_limit"] = limit
+        est["over"] = est["seconds"] > limit * 60
+    return est
+
+
 def depth_catalog(cfg: dict) -> list[dict]:
-    spc = seconds_per_call()
+    """深さの選択肢。minutes はプロファイルごとの見込み（v0.27.0: 仕事の種類ごとの記録の中央値。記録が少なければ目安）。"""
+    timing = {p: timing_of(cfg, p) for p in SECONDS_PER_CALL}
     out = []
     for key in RESEARCH_DEPTHS:
         d = DEPTHS[key]
         calls = budget_for(cfg, key)
         extra = d["aspects"] * web_calls(key)        # すべての観点で Web を使ったときに増える回数
+        est = {p: rtime.breakdown(pc, counts_for(key, d["aspects"], limit=calls), aspects=d["aspects"])
+               for p, pc in timing.items()}
         out.append({"id": key, "label": d["label"], "aspects": d["aspects"], "chunks": d["chunks"],
                     "followups": d["followups"], "calls": calls, "web_calls": extra, "web_per": web_calls(key),
                     "web_pages": d["web_pages"],
-                    "minutes": {p: max(1, round(calls * s / 60)) for p, s in spc.items()},
-                    "web_minutes": {p: max(1, round((extra * s + d["aspects"] * WEB_SECONDS) / 60))
-                                    for p, s in spc.items()}})
+                    "minutes": {p: e["minutes"] for p, e in est.items()},
+                    "estimate": est,
+                    "web_minutes": {p: max(1, round((extra * pc["kinds"]["extract"]["sec"] / pc["parallel"]
+                                                     if pc["parallel"] >= 2 else extra * pc["kinds"]["extract"]["sec"])
+                                                    / 60 + d["aspects"] * WEB_SECONDS / 60))
+                                    for p, pc in timing.items()}})
     return out
 
 
@@ -426,11 +498,16 @@ _GROWN_LOGGED: set[tuple] = set()
 
 class Caller:
     """調査の LLM 呼び出し: 回数を数えて上限を守り、相談を優先し、取り込みと LLM の枠を分け合い、
-    待てば通るエラーはやり直す（取り込みの Patient と同じ）。"""
+    待てば通るエラーはやり直す（取り込みの Patient と同じ）。
+
+    v0.27.0: 観点を 2 つずつ並べて読む・節を並べて書くため、2 つのスレッドから呼べる。回数・失敗の数は共有し（鍵）、
+    Patient（やり直しの数・枠の待ち）と check（観点を飛ばす指示の見張り）はスレッドごとに持つ。
+    read_deadline（時間の上限から執筆の分を引いた時刻）を過ぎたら、計画・抜き出しの呼び出しの前に TimeUp を出す。
+    think_off（プロファイルの「調査での思考: 止める」）なら、計画・抜き出しの呼び出しにだけ思考を止める指定を付ける。"""
 
     def __init__(self, rid: str, cfg: dict, prof: str, budget: int, used: int, check, *, count: bool = True,
                  pause_config: int = PAUSE_CONFIG, pause_any: int = PAUSE_ANY):
-        from .indexer import Patient, llm_slots
+        from .indexer import llm_slots
         self.rid = rid
         self.count = count               # False: 調査の回数（上限）に数えない（報告書の書き直し）
         # 失敗が続いたら止める（v0.24.0）: streak は最後に読めてから続いた失敗の種類（config / chance）。
@@ -441,50 +518,101 @@ class Caller:
         self.streak: list[str] = []
         self.failures = 0
         self.last_failure: dict | None = None
-        self.model = str((cfg["profiles"].get(prof) or {}).get("model") or "")
+        prof_cfg = cfg["profiles"].get(prof) or {}
+        self.model = str(prof_cfg.get("model") or "")
         self.prof = prof
+        self.llm_key = reuse.llm_key(prof, self.model)
         self.budget = int(budget)
         self.used = int(used)
-        self.check = check
         self.llm = LLM(cfg)
-        base = float(cfg["profiles"][prof].get("timeout") or 180)
-        self.patient = Patient(self.llm, base, check=check, slots=llm_slots(cfg, prof), priority=1)
+        self._timeout = float(prof_cfg.get("timeout") or 180)
+        self._slots = llm_slots(cfg, prof)
+        self._lock = threading.RLock()
+        self._tl = threading.local()
+        self._check0 = check
         self.fact_nums = bool(cfg["research"].get("fact_nums", True))
         self.reuse: Reuse | None = None  # 読みの使い回し（v0.26.0。調査・調べ直し・更新で run が入れる）
+        self.read_deadline: float | None = None      # 時間の上限（v0.27.0）: この時刻を過ぎたら読まない
+        self.think_off = think_setting(cfg, prof) == "off"
+        self.by_aspect: dict[str, int] = {}          # 観点ごとに使った回数（並べて読むときの割り当て）
+
+    @property
+    def check(self):
+        return getattr(self._tl, "check", None) or self._check0
+
+    @check.setter
+    def check(self, fn) -> None:
+        self._tl.check = fn
+
+    @property
+    def patient(self):
+        """このスレッドの Patient（やり直し・枠の待ちの数はスレッドごと）。"""
+        from .indexer import Patient
+        p = getattr(self._tl, "patient", None)
+        if p is None:
+            p = self._tl.patient = Patient(self.llm, self._timeout, check=self.check, slots=self._slots, priority=1)
+        return p
+
+    @property
+    def aspect(self) -> str:
+        return getattr(self._tl, "aspect", "")
+
+    @aspect.setter
+    def aspect(self, aid: str) -> None:
+        self._tl.aspect = aid
 
     @property
     def left(self) -> int:
         return self.budget - self.used
 
-    def _record(self, prompt: str, started: float, got: int, shape: str, note: str = "") -> None:
-        """LLM を呼んだ記録（v0.19.0）: 仕事・秒数（枠が空くのを待った分を除く）・読み直し・字数・形。"""
+    def _record(self, prompt: str, started: float, got: int, shape: str, note: str = "", *, think: int = 0,
+                grown: bool = False) -> None:
+        """LLM を呼んだ記録（v0.19.0）: 仕事・秒数（枠が空くのを待った分を除く）・読み直し・字数・形。
+        v0.27.0: LLM（プロファイル:モデル。見込みを LLM ごとに出す）・思考の字数・上限を広げたか。"""
         m = _TASK.search(prompt)
+        pt = self.patient
         try:
-            db.write("INSERT INTO research_calls(research_id,at,task,seconds,retries,sent,got,shape,note) "
-                     "VALUES(?,?,?,?,?,?,?,?,?)",
+            db.write("INSERT INTO research_calls(research_id,at,task,seconds,retries,sent,got,shape,note,llm,think,grown) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                      (self.rid, db.now(), m.group(1) if m else "",
-                      round(max(0.0, time.time() - started - self.patient.wait_seconds), 2),
-                      max(0, int(self.patient.attempts) - 1), len(prompt), int(got or 0), shape, str(note or "")[:200]))
+                      round(max(0.0, time.time() - started - pt.wait_seconds), 2),
+                      max(0, int(pt.attempts) - 1), len(prompt), int(got or 0), shape, str(note or "")[:200],
+                      self.llm_key, int(think or 0), int(bool(grown))))
         except Exception:  # noqa: BLE001 - 記録に失敗しても調査は続ける
             traceback.print_exc()
 
-    def _before(self) -> None:
+    def _before(self, *, read: bool = False) -> None:
         self.check()
-        if self.used >= self.budget:
-            raise Budget()
-        _wait_for_chat(self.check)
-        self.used += 1
+        with self._lock:
+            if self.used >= self.budget:
+                raise Budget()
+            if read and self.read_deadline is not None and time.time() >= self.read_deadline:
+                raise TimeUp()
+            self.used += 1                       # 並べて呼んでも上限を超えないよう、待つ前に 1 回分を取る
+            aid = self.aspect
+            if aid:
+                self.by_aspect[aid] = self.by_aspect.get(aid, 0) + 1
+        try:
+            _wait_for_chat(self.check)
+        except BaseException:
+            with self._lock:
+                self.used -= 1
+                if aid:
+                    self.by_aspect[aid] -= 1
+            raise
         if self.count:
             update(self.rid, calls=self.used)
 
     def json(self, prompt: str, *, sensitivity: str, max_tokens: int | None = None):
         """JSON を書かせる。上限は設定の Max Tokens（v0.21.1。以前は 2048 に固定で、推論モデルが思考で使い切った）。
-        推論モデルが思考だけで上限に達したら llm.chat_json が上限を広げてやり直す。広げたら記録に 1 行残す。"""
-        self._before()
+        推論モデルが思考だけで上限に達したら llm.chat_json が上限を広げてやり直す。広げたら記録に 1 行残す。
+        計画・抜き出し（JSON の呼び出し）だけが読む呼び出し: 時間の上限・「調査での思考: 止める」はここにだけ効く。"""
+        self._before(read=True)
         started = time.time()
         try:
             data, info = self.patient.chat_json(self.prof, prompt, sensitivity=sensitivity, system=SYSTEM_JSON,
-                                                max_tokens=max_tokens, purpose="grade")
+                                                max_tokens=max_tokens, purpose="grade",
+                                                think=False if self.think_off else None)
         except LLMError as e:
             self._record(prompt, started, 0, "error", str(e))
             self._fail(classify_failure(err=e))
@@ -497,7 +625,8 @@ class Caller:
             before, after = info["grown"]
             note = note or f"思考で上限に達したため {before:,} → {after:,} トークンに広げてやり直した"
             self._log_grown(before, after)
-        self._record(prompt, started, info.get("content_chars") or 0, shape, note)
+        self._record(prompt, started, info.get("content_chars") or 0, shape, note,
+                     think=int(info.get("think_chars") or 0), grown=bool(info.get("grown")))
         if data is None:
             self._fail(classify_failure(info=info))
         else:
@@ -506,21 +635,23 @@ class Caller:
 
     def _fail(self, f: dict) -> None:
         """失敗を数え、続いたら Paused で止める（設定で直る失敗は pause_config 回・どれでも pause_any 回）。"""
-        self.failures += 1
-        self.last_failure = dict(f)
-        self.streak.append(f.get("kind") or "chance")
-        if not self.pause_on:
-            return
-        run = 0
-        for k in reversed(self.streak):
-            if k != "config":
-                break
-            run += 1
-        if run >= self.pause_config or len(self.streak) >= self.pause_any:
-            raise Paused(dict(f, count=len(self.streak)))
+        with self._lock:
+            self.failures += 1
+            self.last_failure = dict(f)
+            self.streak.append(f.get("kind") or "chance")
+            if not self.pause_on:
+                return
+            run = 0
+            for k in reversed(self.streak):
+                if k != "config":
+                    break
+                run += 1
+            if run >= self.pause_config or len(self.streak) >= self.pause_any:
+                raise Paused(dict(f, count=len(self.streak)))
 
     def _ok(self) -> None:
-        self.streak.clear()
+        with self._lock:
+            self.streak.clear()
 
     def _log_grown(self, before: int, after: int) -> None:
         """上限を広げたことを調査の記録に 1 回だけ残す（同じ広げ方は繰り返し書かない）。"""
@@ -549,6 +680,66 @@ class Caller:
         self._record(prompt, started, len(out or ""), "")
         self._ok()
         return out
+
+
+def think_setting(cfg: dict, prof: str) -> str:
+    """プロファイルの「調査での思考」（v0.27.0）: "" そのまま / "off" 止める（計画・抜き出しだけ。執筆では止めない）。"""
+    v = str(((cfg.get("profiles") or {}).get(prof) or {}).get("research_think") or "")
+    return "off" if v == "off" else ""
+
+
+def lanes_for(cfg: dict, prof: str) -> int:
+    """並べて読む観点・書く節の数（v0.27.0）: プロファイルの「同時に送る数」（取り込みと共用）が 2 以上なら 2。"""
+    from .indexer import ingest_parallel
+    return rtime.lanes(ingest_parallel(cfg, prof))
+
+
+class _LaneHalt(Exception):
+    """並べて読んでいるもう 1 つの観点が止まった・中止された: この観点は途中のまま抜ける（続きから読める）。"""
+
+
+def run_lanes(items: list, fn, n: int) -> None:
+    """items を fn で処理する。n が 2 以上なら n 本のスレッドで並べ、先頭から順に取る（観点の順は保つ）。
+    どれかが例外を出したら、ほかは次を取らずに今の観点の途中で抜け（_LaneHalt）、最初の例外を出し直す。"""
+    if n <= 1 or len(items) <= 1:
+        for it in items:
+            fn(it, None)
+        return
+    lock = threading.Lock()
+    queue = list(items)
+    errors: list[BaseException] = []
+    halt = threading.Event()
+
+    def halted() -> None:
+        if halt.is_set():
+            raise _LaneHalt()
+
+    def worker() -> None:
+        try:
+            while not halt.is_set():
+                with lock:
+                    if not queue:
+                        return
+                    it = queue.pop(0)
+                try:
+                    fn(it, halted)
+                except _LaneHalt:
+                    return
+                except BaseException as e:  # noqa: BLE001 - 呼んだ側で出し直す
+                    with lock:
+                        errors.append(e)
+                    halt.set()
+                    return
+        finally:
+            db.close()                   # このスレッドの DB の接続を閉じる
+
+    threads = [threading.Thread(target=worker, daemon=True, name=f"research-lane-{i}") for i in range(min(n, len(items)))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
 
 
 # ---------------------------------------------------------------- 読みの記録・止まった調査（v0.24.0）
@@ -793,14 +984,26 @@ def create(body: dict) -> dict:
               json.dumps(scope, ensure_ascii=False), form, depth, mode, "planning", budget_for(cfg, depth),
               data_sensitivity(allowed, doc_sens), int(bool(body.get("auto_start"))),
               json.dumps(origin, ensure_ascii=False), json.dumps(external, ensure_ascii=False), t, t))
-    if body.get("reread"):              # 前に読んだ段落も読み直す（v0.26.0。計画の画面でも変えられる）
-        update(rid, plan={"reread": True})
+    opts = plan_opts(body)
+    if opts:                            # 前に読んだ段落も読み直す（v0.26.0）・時間の上限（v0.27.0）。計画の画面でも変えられる
+        update(rid, plan=opts)
     log(rid, "依頼", f"テーマ「{theme[:80]}」・{DEPTHS[depth]['label']}・範囲 {len(allowed)} 文書"
         + (f"・相談「{origin['title'][:30]}」から" if origin else "")
         + (f"・指定資料（URL {len(external['urls'])} 件・ファイル {len(external['doc_ids'])} 件）"
            if external["urls"] or external["doc_ids"] else ""))
     _start_planning(rid)
     return get(rid)
+
+
+def plan_opts(body: dict) -> dict:
+    """依頼の選択のうち計画に残すもの: reread（前に読んだ段落も読み直す）・time_limit（時間の上限。分）。"""
+    out: dict = {}
+    if body.get("reread"):
+        out["reread"] = True
+    limit = rtime.clean_limit(body.get("time_limit"))
+    if limit:
+        out["time_limit"] = limit
+    return out
 
 
 def create_planned(body: dict, plan: dict, warnings: list[str], origin: dict) -> dict:
@@ -842,8 +1045,7 @@ def create_planned(body: dict, plan: dict, warnings: list[str], origin: dict) ->
              "origin,warnings,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
              (rid, theme.replace("\n", " ")[:40], theme, str(body.get("purpose") or "").strip()[:300],
               json.dumps(scope, ensure_ascii=False), form, depth, mode, "plan",
-              json.dumps({"aspects": aspects, **extra, **({"reread": True} if body.get("reread") else {})},
-                         ensure_ascii=False),
+              json.dumps({"aspects": aspects, **extra, **plan_opts(body)}, ensure_ascii=False),
               total_budget(cfg, depth, aspects, {}), sens, json.dumps(origin, ensure_ascii=False),
               json.dumps(list(warnings), ensure_ascii=False), t, t))
     unit = FORMS[form]["unit"]
@@ -976,7 +1178,7 @@ def _finish_plan(rid: str, r: dict, cfg: dict, *, title: str, aspects: list[dict
     cur = get(rid)
     if not cur or cur["status"] != "planning":          # 計画の作成中に中止・削除された
         return
-    keep = {"reread": True} if (cur.get("plan") or {}).get("reread") else {}
+    keep = {k: v for k, v in (cur.get("plan") or {}).items() if k in ("reread", "time_limit") and v}
     update(rid, title=title or r["title"], plan={"aspects": aspects, **extra, **keep}, calls=calls, sensitivity=sens,
            profile=prof or "", status="plan", warnings=warnings,
            budget=total_budget(cfg, r["depth"], aspects, r["external"]) + max(0, int(calls or 0) - 1))
@@ -1081,6 +1283,13 @@ def edit_plan(rid: str, body: dict) -> dict:
             plan["reread"] = True
         else:
             plan.pop("reread", None)
+        fields["plan"] = plan
+    if "time_limit" in body:                       # 時間の上限（v0.27.0。分。0・空は上限なし）
+        limit = rtime.clean_limit(body.get("time_limit"))
+        if limit:
+            plan["time_limit"] = limit
+        else:
+            plan.pop("time_limit", None)
         fields["plan"] = plan
     if isinstance(body.get("title"), str) and body["title"].strip():
         fields["title"] = body["title"].strip()[:60]
@@ -2552,12 +2761,52 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
         y["candidates"] = list(dict.fromkeys(list(y.get("candidates") or []) + list(ids)))
         return y
 
-    secs: list[dict] = []
+    secs: list[dict | None] = []
+    pending: list[tuple] = []        # 書く節（v0.27.0）: (secs の位置, プロンプト, 要る回数, 書けなかったときの注, 仕上げ)
+    n_lanes = lanes_for(load_config(), caller.prof) if caller is not None else 1
 
-    def draft(sec: dict) -> None:
-        secs.append(sec)
+    def draft(sec: dict, at: int | None = None) -> None:
+        if at is None:
+            secs.append(sec)
+        else:
+            secs[at] = sec
         if not job:                 # 調べ直しの間は、前の報告書を見せたままにする
-            update(rid, body={"sections": secs, "draft": True})
+            update(rid, body={"sections": [x for x in secs if x], "draft": True})
+
+    def later(prompt: str, need: int, fail: str, finish) -> None:
+        """LLM で書く節を予約する（並べて書くため。順番は予約した位置のまま）。finish(本文) が節を返す。"""
+        secs.append(None)
+        pending.append((len(secs) - 1, prompt, need, fail, finish))
+
+    def write_pending() -> None:
+        """予約した節を書く。同時に送る数が 2 以上なら 2 つずつ並べて LLM に送る（回数の使い方は 1 つずつと同じ:
+        どの節を LLM で書くかを、残りの回数から先に決める）。仕上げ（事実の番号の読み取り・保存）は順番どおり。"""
+        if not pending:
+            return
+        if n_lanes <= 1 or len(pending) <= 1:
+            for at, prompt, need, fail, finish in pending:
+                draft(finish(llm_text(prompt, need, fail)), at)
+            pending.clear()
+            return
+        left = caller.left if use_llm[0] and caller is not None else 0
+        ok = []
+        for _, _, need, _, _ in pending:
+            ok.append(left >= need)
+            if left >= need:
+                left -= 1
+
+        def one(prompt: str, fail: str) -> str:
+            try:
+                return llm_text(prompt, 0, fail) if use_llm[0] else ""
+            finally:
+                db.close()               # このスレッドの DB の接続を閉じる
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=n_lanes, thread_name_prefix="research-write") as ex:
+            futs = [ex.submit(one, prompt, fail) if go else None
+                    for (_, prompt, _, fail, _), go in zip(pending, ok)]
+            for (at, _, _, _, finish), fut in zip(pending, futs):
+                draft(finish(fut.result() if fut is not None else ""), at)
+        pending.clear()
 
     def aspect_notes() -> list[str]:
         out = []
@@ -2573,6 +2822,8 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
                 out.append(f"「{a['title']}」: LLM の回数の上限のため、調べる段落を減らしました")
             if a.get("halted"):
                 out.append(f"「{a['title']}」: LLM が止まったため、途中までに集めた事実で書きました")
+            if a.get("timeup"):
+                out.append(f"「{a['title']}」: {TIMEUP_NOTE}（［調べ直す］で足せます）")
             if a.get("web_note"):
                 out.append(f"「{a['title']}」: {a['web_note']}"
                            + ("。社内の資料だけで書きました" if a.get("web") and not a.get("web_facts") else ""))
@@ -2603,23 +2854,28 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
                             + "の節にまとめました。")
                 elif a.get("status") == "skipped" or a.get("skip"):
                     text = "（この観点は飛ばしました）"
+                elif a.get("timeup"):
+                    text = f"（{TIMEUP_NOTE}）"
                 else:
                     text = "資料からは分かりませんでした。"
                 secs.append(_section(a["id"], a["title"], "aspect", text, aspect=a["id"], question=a["question"],
-                                     facts=0))
+                                     facts=0, **({"timeup": True} if a.get("timeup") else {})))
                 continue
             fs = sorted(fs, key=lambda f: f.get("origin") == "web")          # 社内の事実を先に（外部は補い）
             lines = "\n".join(f"- {fn.tag(f['id'])} [{refs[fact_key(f)]}] {f['claim']}（引用: 「{f['quote'][:120]}」）"
                               for f in fs[:24])
             web_rules = SECTION_WEB_RULES if any(f.get("origin") == "web" for f in fs[:24]) else ""
-            text = llm_text(SECTION_PROMPT.format(title=a["title"], theme=r["theme"], question=a["question"],
-                                                  facts=lines, web_rules=web_rules), 2,       # この節と要旨の分
-                            f"節「{a['title']}」は LLM で書けなかったため事実の一覧にしました")
-            text, links = linked(text, _fact_list(fs, refs, fn))
-            draft(_section(a["id"], a["title"], "aspect", text, links=links,
-                           aspect=a["id"], question=a["question"], facts=len(fs),
-                           web_facts=sum(1 for f in fs if f.get("origin") == "web")))
-            log(rid, "執筆", f"節「{a['title']}」（事実 {len(fs)} 件）")
+
+            def done_overview(text: str, a=a, fs=fs) -> dict:
+                text, links = linked(text, _fact_list(fs, refs, fn))
+                log(rid, "執筆", f"節「{a['title']}」（事実 {len(fs)} 件）")
+                return _section(a["id"], a["title"], "aspect", text, links=links,
+                                aspect=a["id"], question=a["question"], facts=len(fs),
+                                web_facts=sum(1 for f in fs if f.get("origin") == "web"),
+                                **({"timeup": True} if a.get("timeup") else {}))
+            later(SECTION_PROMPT.format(title=a["title"], theme=r["theme"], question=a["question"],
+                                        facts=lines, web_rules=web_rules), 2,       # この節と要旨の分
+                  f"節「{a['title']}」は LLM で書けなかったため事実の一覧にしました", done_overview)
         kept = sum(len(v) for v in by.values())
         return aspect_notes(), {"merged": len(facts) - kept}, \
             lambda body: SUMMARY_PROMPT.format(theme=r["theme"], sections=body)
@@ -2663,21 +2919,24 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
             fs.sort(key=lambda f: (f.get("origin") == "web",
                                    items.index(f["data"]["item"]) if f["data"].get("item") in items else 99))
             if not fs:
-                text = "（この対象は飛ばしました）" if a.get("skip") else "資料からは分かりませんでした。"
+                text = ("（この対象は飛ばしました）" if a.get("skip") else f"（{TIMEUP_NOTE}）" if a.get("timeup")
+                        else "資料からは分かりませんでした。")
                 secs.append(_section(a["id"], a["title"], "aspect", text, aspect=a["id"], question=a["question"],
-                                     facts=0, target=a["title"]))
+                                     facts=0, target=a["title"], **({"timeup": True} if a.get("timeup") else {})))
                 continue
             lines = "\n".join(f"- {fn.tag(f['id'])} [{refs[fact_key(f)]}] 項目「{f['data']['item']}」: "
                               f"{f['data']['value']}（引用: 「{f['quote'][:120]}」）" for f in fs[:24])
-            text = llm_text(forms.TARGET_PROMPT.format(target=a["title"], theme=r["theme"], items="・".join(items),
-                                                       facts=lines), 2,
-                            f"節「{a['title']}」は LLM で書けなかったため値の一覧にしました")
-            text, links = linked(text, "\n".join(f"- {f['data']['item']}: {f['data']['value']} [{refs[fact_key(f)]}]"
-                                                 f"{{{fn.tag(f['id'])}}}" for f in fs[:24]))
-            draft(_section(a["id"], a["title"], "aspect", text, links=links,
-                           aspect=a["id"], question=a["question"], facts=len(fs), target=a["title"],
-                           web_facts=sum(1 for f in fs if f.get("origin") == "web")))
-            log(rid, "執筆", f"節「{a['title']}」（値 {len(fs)} 件）")
+            def done_target(text: str, a=a, fs=fs) -> dict:
+                text, links = linked(text, "\n".join(f"- {f['data']['item']}: {f['data']['value']} [{refs[fact_key(f)]}]"
+                                                     f"{{{fn.tag(f['id'])}}}" for f in fs[:24]))
+                log(rid, "執筆", f"節「{a['title']}」（値 {len(fs)} 件）")
+                return _section(a["id"], a["title"], "aspect", text, links=links,
+                                aspect=a["id"], question=a["question"], facts=len(fs), target=a["title"],
+                                web_facts=sum(1 for f in fs if f.get("origin") == "web"),
+                                **({"timeup": True} if a.get("timeup") else {}))
+            later(forms.TARGET_PROMPT.format(target=a["title"], theme=r["theme"], items="・".join(items),
+                                             facts=lines), 2,
+                  f"節「{a['title']}」は LLM で書けなかったため値の一覧にしました", done_target)
         missing = forms.empty_notes(names, items, cells) + aspect_notes()
         if n_conf:
             missing.append(f"資料によって値が食い違うマスが {n_conf} か所あります（両方の値と出典を載せ、「食い違い」の印を付けました）")
@@ -2730,13 +2989,14 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
             if kind == "update":
                 renewed.append(p["key"])
             lines = "\n".join(f"- {fn.tag(e['fact_ids'])} " + forms.event_line(e, ref_of) for e in p["events"])
-            text = llm_text(forms.PERIOD_PROMPT.format(label=p["label"], theme=r["theme"], events=lines), 2,
-                            f"時期「{p['label']}」は LLM で書けなかったため出来事の一覧にしました")
-            text, links = linked(text, "\n".join("- " + forms.event_line(e, ref_of) + f"{{{fn.tag(e['fact_ids'])}}}"
-                                                 for e in p["events"]))
-            draft(_section(p["key"], p["label"], "period", text, links=links, period=p["key"],
-                           rows=rows, sig=sig, facts=len(p["events"])))
-            log(rid, "執筆", f"時期「{p['label']}」（出来事 {len(p['events'])} 件）")
+            def done_period(text: str, p=p, rows=rows, sig=sig) -> dict:
+                text, links = linked(text, "\n".join("- " + forms.event_line(e, ref_of) + f"{{{fn.tag(e['fact_ids'])}}}"
+                                                     for e in p["events"]))
+                log(rid, "執筆", f"時期「{p['label']}」（出来事 {len(p['events'])} 件）")
+                return _section(p["key"], p["label"], "period", text, links=links, period=p["key"],
+                                rows=rows, sig=sig, facts=len(p["events"]))
+            later(forms.PERIOD_PROMPT.format(label=p["label"], theme=r["theme"], events=lines), 2,
+                  f"時期「{p['label']}」は LLM で書けなかったため出来事の一覧にしました", done_period)
         missing = []
         if undated:
             missing.append(f"日付を読めなかった事実 {len(undated)} 件は年表に載せていません: "
@@ -2758,6 +3018,7 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
 
     builder = {"compare": build_compare, "timeline": build_timeline}.get(form, build_overview)
     missing, form_stats, summary_prompt = builder()
+    write_pending()
 
     with_facts = [x for x in secs if x["kind"] in ("aspect", "period") and _cited(x["text"])]
     summary_heading = "違いの要旨" if form == "compare" else "要旨"
@@ -2844,6 +3105,9 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
             "form": form,
             "meta": {"calls": caller.used if caller is not None else r["calls"],
                      "at": time.strftime("%Y-%m-%d %H:%M"), "stopped": stopped,
+                     **({"timeup": [a["title"] for a in aspects if a.get("timeup")],
+                         "time_limit": rtime.clean_limit(r["plan"].get("time_limit"))}
+                        if any(a.get("timeup") for a in aspects) else {}),
                      **({"job": job.get("label") or ""} if job else {}),
                      **({"renewed": renewed, "version": int(job.get("to") or 0)} if kind == "update" else {})}}
     out = sent_of(rid)
@@ -2949,6 +3213,11 @@ def header_lines(r: dict) -> list[str]:
                    + (f"。社外秘の語を含む検索語 {st['blocked']} 件は送りませんでした" if st.get("blocked") else ""))
     if meta.get("stopped"):
         out.append("途中で中止したため、集めた事実だけで作った報告書です")
+    if meta.get("timeup"):
+        unit = FORMS.get(r.get("form"), FORMS["overview"])["unit"]
+        lim = rtime.limit_label(meta.get("time_limit") or 0)
+        out.append(f"時間の上限{f'（{lim}）' if meta.get('time_limit') else ''}のため読みきれなかった{unit}: "
+                   + "・".join(f"「{t}」" for t in meta["timeup"]) + "（調べ直しで足せます）")
     return out
 
 
@@ -3394,45 +3663,82 @@ def run(rid: str, runner: "Runner") -> None:
     if form == "compare" and resume_ids:
         sent_chunks.update(reads_of(rid))   # 続きから: 止まる前に読めた段落は、どの対象でも読み直さない
     halted: dict | None = None
+    unit = FORMS[form]["unit"]
+    n_lanes = lanes_for(cfg, prof) if form != "compare" else 1   # 比較表は対象どうしで段落を分け合うので 1 つずつ
+    timeup_ids: list[str] = []
+    # 時間の上限（v0.27.0）: 上限から執筆の分を引いた時刻を過ぎたら、残りの観点は読まずに執筆へ移る
+    t_limit = rtime.clean_limit(job.get("time_limit") if job else r["plan"].get("time_limit"))
+    if t_limit and not finish:
+        n_all = sum(1 for x in r["plan"].get("aspects") or [] if not x.get("skip"))
+        n_w = writing_calls(form, len(ids) if job and job.get("kind") != "item" else n_all)
+        w_sec = rtime.writing_seconds(timing_of(cfg, prof), n_w, n_w - 1)
+        t0 = time.time()
+        caller.read_deadline = t0 + t_limit * 60 - w_sec
+        log(rid, "時間", f"時間の上限 {rtime.limit_label(t_limit)}: {rtime.clock(t0 + t_limit * 60)} までに終えます"
+                       f"（執筆の分 約 {rtime.sec_label(w_sec)} を残し、{rtime.clock(caller.read_deadline)} を過ぎたら"
+                       f"残りの{unit}は読まずに書きます）")
+    if n_lanes >= 2 and not finish:
+        log(rid, "同時に読む", f"「同時に送る数」が 2 以上のため、{unit}を {n_lanes} つずつ並べて読みます")
+    running: dict[str, int] = {}          # 並べて読んでいる観点 → 割り当てた回数（外部の事実の分を含む）
+    alloc_lock = threading.Lock()
     try:
         materials = prepare_materials(rid, r, cfg, web_on, check) if not finish else []
         aspects = r["plan"].get("aspects") or []
-        for idx, a0 in enumerate(aspects):
-            if ids is not None and a0["id"] not in ids:
-                continue
+        todo = [a0 for a0 in aspects if ids is None or a0["id"] in ids]
+
+        def have_facts(a: dict) -> int:
+            return (len(_target_facts(rid, a["title"])) if form == "compare"
+                    else sum(1 for f in facts_of(rid) if f["aspect"] == a["id"]))
+
+        def do_aspect(a0: dict, halted_fn) -> None:
             plan_now = get(rid)["plan"].get("aspects") or []
             a = next((x for x in plan_now if x["id"] == a0["id"]), a0)
             if a.get("status") in ("done", "skipped"):
-                continue
+                return
             if finish:                     # ［ここまでで書く］: 残りは読まずに、集めた事実で書く
-                n_have = (len(_target_facts(rid, a["title"])) if form == "compare"
-                          else sum(1 for f in facts_of(rid) if f["aspect"] == a["id"]))
-                patch_aspect(rid, a["id"], status="done", halted=True, facts=n_have)
-                continue
+                patch_aspect(rid, a["id"], status="done", halted=True, facts=have_facts(a))
+                return
             resume = a["id"] in resume_ids
             if a.get("skip"):
                 patch_aspect(rid, a["id"], status="skipped")
-                continue
-            rest = [x for x in plan_now[idx:] if (ids is None or x["id"] in ids) and not x.get("skip")
-                    and x.get("status") not in ("done", "skipped")]
-            n_active = sum(1 for x in plan_now if not x.get("skip"))
-            writing = writing_calls(form, len(ids) if job and job.get("kind") != "item" else n_active)
-            ext_of = {x["id"]: (web_on and bool(x.get("web"))) or bool(materials) for x in rest}
-            ext_rest = ext_per * sum(1 for v in ext_of.values() if v)        # 外部の事実の分（観点ごと）
-            free = caller.left - writing - ext_rest
-            allowance = max(0, free // max(1, len(rest)))
-            if free > 0 and allowance == 0:
-                allowance = 1
+                return
+            if caller.read_deadline is not None and time.time() >= caller.read_deadline:
+                patch_aspect(rid, a["id"], status="done", timeup=True, facts=have_facts(a))
+                timeup_ids.append(a["id"])
+                return
+            with alloc_lock:                 # 回数の分け方はいまと同じ（並べて読む観点の残りの割り当ては取り置く）
+                others = dict(running)
+                rest = [x for x in plan_now if (ids is None or x["id"] in ids) and not x.get("skip")
+                        and x.get("status") not in ("done", "skipped") and x["id"] not in others]
+                if not any(x["id"] == a["id"] for x in rest):
+                    rest.append(a)
+                n_active = sum(1 for x in plan_now if not x.get("skip"))
+                writing = writing_calls(form, len(ids) if job and job.get("kind") != "item" else n_active)
+                ext_of = {x["id"]: (web_on and bool(x.get("web"))) or bool(materials) for x in rest}
+                ext_rest = ext_per * sum(1 for v in ext_of.values() if v)        # 外部の事実の分（観点ごと）
+
+                def reserved() -> int:
+                    return sum(max(0, n - caller.by_aspect.get(k, 0)) for k, n in running.items() if k != a["id"])
+                free = caller.left - writing - ext_rest - reserved()
+                allowance = max(0, free // max(1, len(rest)))
+                if free > 0 and allowance == 0:
+                    allowance = 1
+                caller.by_aspect[a["id"]] = 0
+                running[a["id"]] = allowance + (ext_per if ext_of.get(a["id"]) else 0)
             patch_aspect(rid, a["id"], status="running", started=db.now(),
-                         **({} if resume else {"unread": 0, "reused": 0, "reused_calls": 0}))
+                         **({} if resume else {"unread": 0, "reused": 0, "reused_calls": 0, "timeup": False}))
 
             def check_aspect(aid=a["id"]) -> None:
                 check()
+                if halted_fn:
+                    halted_fn()
                 cur = get(rid)
                 if cur and any(x["id"] == aid and x.get("skip") for x in cur["plan"].get("aspects") or []):
                     raise Skipped()
             caller.check = check_aspect
             caller.patient.check = check_aspect
+            caller.aspect = a["id"]
+            timed = False
             try:
                 if form == "compare":
                     res = research_target(rid, r, a, ctx, allowed, doc_sens, caller, allowance,
@@ -3441,7 +3747,8 @@ def run(rid: str, runner: "Runner") -> None:
                 else:
                     res = research_aspect(rid, r, a, ctx, allowed, doc_sens, caller, allowance, resume=resume)
                 if ext_of.get(a["id"]):
-                    ext_allow = min(ext_per, max(0, caller.left - writing - (ext_rest - ext_per)))
+                    with alloc_lock:
+                        ext_allow = min(ext_per, max(0, caller.left - writing - (ext_rest - ext_per) - reserved()))
                     if ext_allow > 0:
                         got = research_external(rid, r, a, cfg, materials, caller, ext_allow, web_on, items=job_items,
                                                 skip=set(reads_of(rid, a["id"])) if resume else None)
@@ -3451,18 +3758,31 @@ def run(rid: str, runner: "Runner") -> None:
                         patch_aspect(rid, a["id"], web_note="LLM の回数の上限のため、外部の事実は調べませんでした")
             except Skipped:
                 patch_aspect(rid, a["id"], status="skipped")
-                log(rid, "指示", f"{FORMS[form]['unit']}「{a['title']}」を飛ばしました")
-                continue
+                log(rid, "指示", f"{unit}「{a['title']}」を飛ばしました")
+                return
+            except TimeUp:                   # 時間の上限: この観点は読めた分まで（集めた事実はそのまま）
+                cur_a = next((x for x in get(rid)["plan"].get("aspects") or [] if x["id"] == a["id"]), a)
+                res = {"facts": have_facts(a), "cut": False, "missing": str(cur_a.get("missing") or ""),
+                       "chunks": int(cur_a.get("chunks") or 0), "calls": int(cur_a.get("calls") or 0)}
+                timed = True
             except Budget:
                 res = {"facts": len([f for f in facts_of(rid) if f["aspect"] == a["id"]]), "cut": True,
                        "missing": "", "chunks": 0}
             finally:
                 caller.check = check
                 caller.patient.check = check
+                caller.aspect = ""
+                with alloc_lock:
+                    running.pop(a["id"], None)
             if form == "compare":
                 res["facts"] = len(_target_facts(rid, a["title"]))
             patch_aspect(rid, a["id"], status="done", facts=res["facts"], chunks=res["chunks"],
-                         missing=res["missing"], cut=bool(res["cut"]), calls=res.get("calls", 0))
+                         missing=res["missing"], cut=bool(res["cut"]), calls=res.get("calls", 0),
+                         **({"timeup": True} if timed else {}))
+            if timed:
+                timeup_ids.append(a["id"])
+
+        run_lanes(todo, do_aspect, n_lanes if not finish else 1)
         for w in ctx.warnings:
             if w not in warnings:
                 warnings.append(w)
@@ -3474,6 +3794,12 @@ def run(rid: str, runner: "Runner") -> None:
         log(rid, "中止", f"{job.get('label') or '調査'}を中止しました（集めた事実で報告書を作ります）")
     except Paused as pz:
         halted = pz.info
+    caller.read_deadline = None
+    if timeup_ids:
+        log(rid, "時間", f"時間の上限のため、{unit} {len(timeup_ids)} 個は読みきれませんでした"
+                       f"（読めた分で書きます。報告書の［調べ直す］で足せます）: "
+                       + "・".join(f"「{a['title']}」" for a in get(rid)["plan"].get("aspects") or []
+                                  if a["id"] in timeup_ids))
     if caller.reuse.chunks:
         log(rid, "使い回し", f"前に読んだ段落 {caller.reuse.chunks} 件は読み直さずに使いました"
                           f"（LLM {caller.reuse.calls} 回分）")
@@ -3909,6 +4235,9 @@ def start_update(rid: str, body: dict, *, auto: dict | None = None) -> dict:
                "prev": {a["id"]: a.get("status") for a in r["plan"].get("aspects") or [] if a["id"] in active}}
         if per:
             job["per"] = per
+        t_limit = rtime.clean_limit((body or {}).get("time_limit"))
+        if t_limit:
+            job["time_limit"] = t_limit
         if auto is not None:
             job["auto"] = {"slot": auto.get("slot"), "late": bool(auto.get("late")), "now": auto.get("now")}
         for a in r["plan"].get("aspects") or []:
@@ -4070,13 +4399,26 @@ def run_update(rid: str, r: dict, runner: "Runner", cfg: dict) -> None:
     writing = writing_calls(form, len(active))
     read = {f["chunk_id"] for f in facts_of(rid, verified=None)}
     sent_chunks: set[str] = set()         # 比較表だけ観点をまたいで共有する（概要・時系列は観点ごとに読む）
+    timeup_ids: list[str] = []
+    t_limit = rtime.clean_limit(job.get("time_limit"))      # 時間の上限（v0.27.0。自動の更新で付けられる）
+    if caller is not None and t_limit:
+        w_sec = rtime.writing_seconds(timing_of(cfg, prof), writing, writing - 1)
+        t0 = time.time()
+        caller.read_deadline = t0 + t_limit * 60 - w_sec
+        log(rid, "時間", f"時間の上限 {rtime.limit_label(t_limit)}: {rtime.clock(t0 + t_limit * 60)} までに終えます"
+                       f"（{rtime.clock(caller.read_deadline)} を過ぎたら、残りの{FORMS[form]['unit']}は新しい文書を読まずに書きます）")
     try:
         materials = prepare_materials(rid, r, cfg, True, check) if web else []
         for idx, a0 in enumerate(active):
             a = next((x for x in get(rid)["plan"].get("aspects") or [] if x["id"] == a0["id"]), a0)
             if a.get("status") == "done":
                 continue
-            patch_aspect(rid, a["id"], status="running", started=db.now())
+            if caller is not None and caller.read_deadline is not None and time.time() >= caller.read_deadline:
+                patch_aspect(rid, a["id"], status="done", timeup=True, new_facts=0)
+                timeup_ids.append(a["id"])
+                continue
+            patch_aspect(rid, a["id"], status="running", started=db.now(), timeup=False)
+            timed = False
             web_rest = sum(1 for x in active[idx:] if web and x.get("web")) * ext_per
             try:
                 left = caller.left - writing - web_rest if caller else 0
@@ -4089,13 +4431,24 @@ def run_update(rid: str, r: dict, runner: "Runner", cfg: dict) -> None:
                                                 items=list(r["plan"].get("items") or []) if form == "compare" else None,
                                                 skip=read)
                         res["facts"] += got["facts"]
+            except TimeUp:
+                res = {"facts": 0, "cut": False}
+                timed = True
             except Budget:
                 res = {"facts": 0, "cut": True}
             total = len(_target_facts(rid, a["title"])) if form == "compare" else \
                 sum(1 for f in facts_of(rid) if f["aspect"] == a["id"])
             fresh = sum(1 for f in facts_of(rid) if f["version"] == to and (
                 (f.get("data") or {}).get("target") == a["title"] if form == "compare" else f["aspect"] == a["id"]))
-            patch_aspect(rid, a["id"], status="done", facts=total, new_facts=fresh)
+            patch_aspect(rid, a["id"], status="done", facts=total, new_facts=fresh, **({"timeup": True} if timed else {}))
+            if timed:
+                timeup_ids.append(a["id"])
+        if caller is not None:
+            caller.read_deadline = None
+        if timeup_ids:
+            log(rid, "時間", f"時間の上限のため、{FORMS[form]['unit']} {len(timeup_ids)} 個は新しい文書を読みきれませんでした"
+                           "（報告書の［調べ直す］で足せます）: "
+                           + "・".join(f"「{a['title']}」" for a in active if a["id"] in timeup_ids))
         for w in ctx.warnings:
             if w not in r["warnings"]:
                 r["warnings"].append(w)
@@ -4705,6 +5058,11 @@ def detail(rid: str) -> dict | None:
     r["materials"] = [dict(ext[d], status=(db.get_doc(d) or {}).get("status", "deleted")) for d in mats if d in ext]
     r["depth_label"] = DEPTHS[r["depth"]]["label"]
     r["seconds_per_call"] = seconds_per_call()
+    # 見込み（v0.27.0）: LLM 1 回の時間（仕事の種類ごとの記録の中央値）。計画の画面はこれで内訳を出す
+    r["timing"] = timing_of(cfg, prof_of(r, cfg))
+    r["time_limits"] = list(rtime.LIMITS)
+    if r["status"] == "plan":
+        r["estimate"] = estimate_of(r, cfg, timing=r["timing"])
     r["progress"] = progress_of(r)
     r["queue_position"] = (RUNNER.status()["queue"].index(rid) + 1) if rid in RUNNER.status()["queue"] else 0
     ledger.ready()                      # 事実の台帳（v0.20.0）: 鍵・印の移し替え（一度だけ）・元の文書が変わった

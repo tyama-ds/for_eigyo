@@ -390,7 +390,7 @@ CREATE TABLE IF NOT EXISTS research_auto_usage (
 );
 -- 調査が LLM を呼んだ記録（v0.19.0）: 何の仕事か・かかった秒数（枠の待ちを除く）・読み直し（待てば通るエラーの
 -- やり直し）・送った字数と返った字数・形（'' 崩れなし / salvaged 途中まで取り出した / cut 上限で切れた /
--- unreadable JSON が読めない / error 呼べなかった）
+-- unreadable JSON が読めない / error 呼べなかった）。v0.27.0: LLM（プロファイル:モデル）・思考の字数・上限を広げたか
 CREATE TABLE IF NOT EXISTS research_calls (
   research_id TEXT NOT NULL,
   at REAL NOT NULL,
@@ -400,7 +400,10 @@ CREATE TABLE IF NOT EXISTS research_calls (
   sent INTEGER NOT NULL DEFAULT 0,
   got INTEGER NOT NULL DEFAULT 0,
   shape TEXT NOT NULL DEFAULT '',
-  note TEXT NOT NULL DEFAULT ''
+  note TEXT NOT NULL DEFAULT '',
+  llm TEXT NOT NULL DEFAULT '',
+  think INTEGER NOT NULL DEFAULT 0,
+  grown INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_rc_research ON research_calls(research_id, at);
 -- 調査で LLM が読めた段落（v0.24.0）: 止まったあとの［続きから］で、読めた段落は読み直さない。
@@ -535,6 +538,16 @@ def _migrate(c: sqlite3.Connection) -> None:
             c.execute(f"ALTER TABLE research_facts ADD COLUMN {col} {decl}")
     if "ledger" not in fcols:            # v0.20.0: 事実の台帳の鍵（文書と正規化した引用から作る。起動時に埋める）
         c.execute("ALTER TABLE research_facts ADD COLUMN ledger TEXT NOT NULL DEFAULT ''")
+    ccols = {r[1] for r in c.execute("PRAGMA table_info(research_calls)")}
+    for col, decl in (("llm", "TEXT NOT NULL DEFAULT ''"),       # v0.27.0: LLM（プロファイル:モデル。見込みを LLM ごとに出す）
+                      ("think", "INTEGER NOT NULL DEFAULT 0"),    # 思考の字数（計画・抜き出しの JSON の呼び出し）
+                      ("grown", "INTEGER NOT NULL DEFAULT 0")):   # 思考で上限に達して上限を広げた
+        if col not in ccols:
+            c.execute(f"ALTER TABLE research_calls ADD COLUMN {col} {decl}")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_rc_llm ON research_calls(llm, at)")
+    scols = {r[1] for r in c.execute("PRAGMA table_info(research_schedules)")}
+    if "time_limit" not in scols:        # v0.27.0: 自動の更新の時間の上限（分。0 は上限なし）
+        c.execute("ALTER TABLE research_schedules ADD COLUMN time_limit REAL NOT NULL DEFAULT 0")
     c.execute("CREATE INDEX IF NOT EXISTS idx_rf_ledger ON research_facts(ledger)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_em_reading ON entity_mentions(reading_id)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_rm_reading ON relation_mentions(reading_id)")
