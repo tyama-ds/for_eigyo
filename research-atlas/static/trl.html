@@ -2,7 +2,7 @@
 <header><b>Research Atlas　/　技術成熟度</b><a href="lineage.html">研究系譜へ →</a></header>
 <main><details><summary id="sourcesToggle">データを変更　/　Scopus CSV・保存集合</summary><fieldset id="src"><input type="file" id="scFile" accept=".csv"><button id="scSave">CSVを保存</button><select id="sets" aria-label="保存集合"></select><button id="allTrl">全件を分析</button><button id="demo">EVの例に戻す</button></fieldset></details>
 <div id="msg" role="status"></div><p id="origin"></p><h1>技術成熟度の分布</h1><div id="metrics"></div>
-<div id="citationChart"></div><div class="layout"><div><section><div class="bar"><button id="byTech">技術別</button><button id="byOrg">組織別</button><input id="query" placeholder="論文名・組織名を検索"><button id="export">CSV ↓</button></div>
+<section id="parts" style="margin-top:16px"><h2>要素技術別の年次評価</h2><p>EV向け辞書で抽出。総説を除外し、論文全体のTRLは引き継ぎません。数値は判定済みの中央値、未は証拠不足、– は記録なし。セルを選んで個別に評価できます。</p><div id="partCount"></div><div class="scroll"><table id="partGrid"></table></div><div id="partProof"></div></section><div id="citationChart"></div><div class="layout"><div><section><div class="bar"><button id="byTech">技術別</button><button id="byOrg">組織別</button><input id="query" placeholder="論文名・組織名を検索"><button id="export">CSV ↓</button></div>
 <p>セルは出版年別の推定TRL中央値。色が濃いほど高い段階です。技術はタイトルから仮分類。共著は所属先ごとに集計します。</p><div id="trend" style="display:flex;align-items:end;overflow:auto;gap:6px;margin:15px 0"></div><div class="scroll"><table id="grid"></table></div>
 <p>未＝未判定。総説は分布から除外。中央値は判定済みのみ（偶数時は低い方）。</p>
 <details><summary>TRL の目安と判定の限界</summary>1 原理 ／ 2 概念・シミュレーション ／ 3 概念実証 ／ 4 実験室 ／ 5 関連環境で検証 ／ 6 関連環境で試作機を実証 ／ 7 運用環境で実証 ／ 8 適格性確認 ／ 9 実運用。語句だけでは試験環境や性能は保証できません。組織や製品の認定値ではありません。</details></section>
