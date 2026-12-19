@@ -362,7 +362,7 @@ class TestResearchFlow(unittest.TestCase):
 
     def test_06_stop_keeps_collected_facts(self):
         """中止したら、それまでに集めた事実で（LLM を使わずに）報告書を作る。"""
-        d = self.new_plan(depth="standard")
+        d = self.new_plan(depth="standard", reread=True)    # 前の調査と同じ問い: 使い回さずに LLM で読む（v0.26.0）
         rid = d["research"]["id"]
         research.update(rid, status="queued", budget=26)
         start = len(mock_llm.RESEARCH_CALLS)
@@ -579,7 +579,7 @@ class TestResearchFlow(unittest.TestCase):
         mock_llm.THINK_TOKENS[0] = 6000            # 設定の Max Tokens（4096）では足りず、2 倍（8192）なら足りる
         try:
             before = len(mock_llm.REQUESTS)
-            d = self.new_plan(depth="shallow")
+            d = self.new_plan(depth="shallow", reread=True)     # 抜き出しも LLM で読む（前の調査の読みを使い回さない）
             r = d["research"]
             self.assertEqual(r["status"], "plan")
             self.assertEqual([a["title"] for a in r["plan"]["aspects"]], ["概要", "経緯", "関係者", "品質"])

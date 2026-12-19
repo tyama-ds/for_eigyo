@@ -30,8 +30,8 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 from docvault import (__version__, config, db, decision_api, entitydict, folders, graph, rag,  # noqa: E402
-                      ragopts, readings, research, research_auto, research_check, research_ledger, research_share,
-                      speech, websearch)
+                      ragopts, readings, research, research_auto, research_check, research_ledger, research_reuse,
+                      research_share, speech, websearch)
 from docvault.extract import SUPPORTED  # noqa: E402
 from docvault.indexer import ALL_STAGES, INDEXER, register_upload, resume_pending  # noqa: E402
 from docvault.llm import LLM, LLMError  # noqa: E402
@@ -623,6 +623,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json(research.list_all())
         elif route == "/api/research/selftest":
             self._json(research_check.list_all())
+        elif route == "/api/research/reads":           # 読みの記録（v0.26.0）の件数（設定 › 調査）
+            self._json({"reads": research_reuse.stats()})
+        elif len(parts) == 4 and parts[:2] == ["api", "research"] and parts[3] == "reuse":
+            # 計画の見込み: 最初に読む段落のうち、前に同じ問い・同じ LLM で読んだ段落（v0.26.0）
+            try:
+                self._json({"reuse": research.reuse_estimate(parts[2])})
+            except LookupError as e:
+                self._json({"error": str(e)}, 404)
         elif len(parts) == 4 and parts[:3] == ["api", "research", "selftest"]:
             try:
                 self._json({"selftest": research_check.get(parts[3])})
@@ -791,8 +799,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(dict(research.detail(rid), checked=res))
                 return
             if action == "aspects" and len(parts) in (4, 6):
-                if len(parts) == 6 and parts[5] == "rerun":
-                    research.rerun_aspect(rid, parts[4])
+                if len(parts) == 6 and parts[5] == "rerun":      # {"reread": true}: 前に読んだ段落も読み直す
+                    research.rerun_aspect(rid, parts[4], body)
                 elif len(parts) == 4:
                     research.add_aspect(rid, body)
                 else:
@@ -1037,6 +1045,8 @@ class Handler(BaseHTTPRequestHandler):
             # 依頼の画面: 範囲の文書にある、ほかの調査で確かめた事実の数（事実の台帳）
             scope = folders.clean_scope(body.get("scope") if isinstance(body.get("scope"), dict) else {})
             self._json(research_ledger.scope_count(scope, str(body.get("mode") or "")))
+        elif route == "/api/research/reads/clear":     # 読みの記録をすべて消す（v0.26.0）
+            self._json({"cleared": research_reuse.clear(), "reads": research_reuse.stats()})
         elif parts[:3] == ["api", "research", "selftest"] and len(parts) in (3, 5):
             # 実際の LLM の点検: 始める（POST /selftest）・おすすめを使う（POST /selftest/{id}/apply）
             try:

@@ -126,8 +126,9 @@ def _running() -> dict | None:
 
 
 def start(body: dict) -> dict:
-    """POST /api/research/selftest: {folder, templates: ["customer"|"compare"|"timeline", …], values: {key: {空欄: 言葉}}}。
-    ひな形ごとに浅い調査を作り、順番待ちに入れる（計画の確認は飛ばす）。"""
+    """POST /api/research/selftest: {folder, templates: ["customer"|"compare"|"timeline", …], values: {key: {空欄: 言葉}},
+    reread: 前に読んだ段落も読み直す}。ひな形ごとに浅い調査を作り、順番待ちに入れる（計画の確認は飛ばす）。
+    2 回目からは前に読んだ段落を使い回すので抜き出しがほぼ 0 回になる（v0.26.0）。設定を変えて比べたいときは reread。"""
     folder = str(body.get("folder") or "")
     have = {f["path"]: f for f in folders.tree()}
     if folder not in have or not have[folder]["count"]:
@@ -140,6 +141,7 @@ def start(body: dict) -> dict:
     if _running():
         raise ValueError("点検の途中です。終わってからお試しください")
     values = body.get("values") if isinstance(body.get("values"), dict) else {}
+    reread = bool(body.get("reread"))
     cfg = load_config()
     llm = LLM(cfg)
     sid = db.new_id("st")
@@ -149,7 +151,8 @@ def start(body: dict) -> dict:
         for key in keys:
             t = _template(key)
             r = auto.use_template(t["id"], {"values": values.get(key) if isinstance(values.get(key), dict) else {},
-                                            "scope": {"folders": [folder] if folder else []}, "depth": "shallow"})
+                                            "scope": {"folders": [folder] if folder else []}, "depth": "shallow",
+                                            "reread": reread})
             made.append(r["id"])
             R.update(r["id"], title=f"点検: {r['title']}"[:40], origin=dict(r["origin"], selftest=sid))
         for rid in made:
@@ -171,7 +174,7 @@ def start(body: dict) -> dict:
     p = cfg["profiles"].get(prof) or {}
     info = {"profile": prof, "label": {"local": "ローカル", "cloud": "クラウド"}.get(prof, prof),
             "provider": p.get("provider") or "", "model": p.get("model") or "",
-            "fact_nums": bool(cfg["research"].get("fact_nums", True)), "batch": R.batch_size(cfg)}
+            "fact_nums": bool(cfg["research"].get("fact_nums", True)), "batch": R.batch_size(cfg), "reread": reread}
     db.write("INSERT INTO research_selftests(id,folder,templates,research_ids,llm,created_at) VALUES(?,?,?,?,?,?)",
              (sid, folder, json.dumps(keys), json.dumps(made), json.dumps(info, ensure_ascii=False), db.now()))
     for rid in made:
@@ -209,7 +212,7 @@ def compute(st: dict) -> dict:
     """点検の数字とおすすめ。おすすめは {key, title, why, effect, applied}。"""
     cfg = load_config()
     rows, themes = [], []
-    facts_n = dropped = near_used = near_shown = num_llm = num_ref = no_src = 0
+    facts_n = dropped = near_used = near_shown = num_llm = num_ref = no_src = reused = 0
     for rid in st["research_ids"]:
         r = R.get(rid)
         if not r:
@@ -230,6 +233,7 @@ def compute(st: dict) -> dict:
         num_llm += a
         num_ref += b
         no_src += ns_
+        reused += int((r.get("stats") or {}).get("reused") or 0)      # 読み直さずに使った段落（v0.26.0）
         sm = summarize(cs)
         themes.append({"id": rid, "title": r["title"], "form": r["form"], "status": r["status"],
                        "status_label": r["status_label"], "calls": sm["n"], "seconds": sm["seconds"],
@@ -245,7 +249,7 @@ def compute(st: dict) -> dict:
            "near_ratio": round((near_used + near_shown) / miss, 3) if miss else 0.0,
            "sentences": num_llm + num_ref, "nums": num_llm,
            "nums_ratio": round(num_llm / (num_llm + num_ref), 3) if num_llm + num_ref else None,
-           "no_source": no_src}
+           "no_source": no_src, "reused": reused, "reread": bool((st.get("llm") or {}).get("reread"))}
     res["recommend"] = _recommend(st, res, cfg)
     return res
 

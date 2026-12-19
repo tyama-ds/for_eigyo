@@ -222,7 +222,7 @@ class TestPauseFlow(unittest.TestCase):
         self.assertFalse(any(a.get("cut") for a in r["plan"]["aspects"]))   # 失敗した計画の分も上限に足す
 
     def test_2_extract_cut_twice_pauses_and_continue_reads_only_unread(self):
-        d = self.new_plan(depth="shallow")
+        d = self.new_plan(depth="shallow", reread=True)    # 前の調査と同じ問い: 使い回さずに LLM で読む（v0.26.0）
         rid = d["research"]["id"]
         mock_llm.THINK_TASKS[0] = "research_extract"
         mock_llm.THINK_FROM[0] = 1                     # 最初の抜き出しは読め、2 回目から思考で切れる
@@ -266,7 +266,7 @@ class TestPauseFlow(unittest.TestCase):
         self.assertEqual(d["research"]["status"], "done")
 
     def test_4_llm_down_pauses_without_writing(self):
-        d = self.new_plan(depth="shallow")
+        d = self.new_plan(depth="shallow", reread=True)
         rid = d["research"]["id"]
         mock_llm.DOWN_TASKS[0] = "research_extract"    # 抜き出しに HTTP 503（やり直しても通らない）
         before = len(mock_llm.REQUESTS)
@@ -295,7 +295,8 @@ class TestPauseFlow(unittest.TestCase):
         report = d["research"]["report"]
         a1, a2 = d["research"]["plan"]["aspects"][:2]
         mock_llm.DOWN_TASKS[0] = "research_extract"
-        self.assertNotIn("error", self.api(f"/api/research/{rid}/aspects/{a1['id']}/rerun", {}))
+        # 読み直す（v0.26.0）: 使い回すと LLM を呼ばずに終わるので、前に読んだ段落も LLM で読む
+        self.assertNotIn("error", self.api(f"/api/research/{rid}/aspects/{a1['id']}/rerun", {"reread": True}))
         d = self.wait_status(rid, ("paused", "done", "failed"))
         r = d["research"]
         self.assertEqual(r["status"], "paused")

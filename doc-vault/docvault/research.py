@@ -58,6 +58,7 @@ from collections import deque
 from . import db, folders, rag, websearch
 from . import research_forms as forms
 from . import research_ledger as ledger
+from . import research_reuse as reuse
 from . import research_trace as trace
 from .config import RESEARCH_DEPTHS, load_config
 from .llm import LLM, LLMError, classify_failure
@@ -449,6 +450,7 @@ class Caller:
         base = float(cfg["profiles"][prof].get("timeout") or 180)
         self.patient = Patient(self.llm, base, check=check, slots=llm_slots(cfg, prof), priority=1)
         self.fact_nums = bool(cfg["research"].get("fact_nums", True))
+        self.reuse: Reuse | None = None  # 読みの使い回し（v0.26.0。調査・調べ直し・更新で run が入れる）
 
     @property
     def left(self) -> int:
@@ -552,7 +554,7 @@ class Caller:
 # ---------------------------------------------------------------- 読みの記録・止まった調査（v0.24.0）
 
 def chunk_hash(text: str) -> str:
-    return hashlib.sha1((text or "").encode("utf-8")).hexdigest()[:16]
+    return reuse.chunk_hash(text)
 
 
 def reads_of(rid: str, aid: str | None = None) -> dict[str, int]:
@@ -791,6 +793,8 @@ def create(body: dict) -> dict:
               json.dumps(scope, ensure_ascii=False), form, depth, mode, "planning", budget_for(cfg, depth),
               data_sensitivity(allowed, doc_sens), int(bool(body.get("auto_start"))),
               json.dumps(origin, ensure_ascii=False), json.dumps(external, ensure_ascii=False), t, t))
+    if body.get("reread"):              # 前に読んだ段落も読み直す（v0.26.0。計画の画面でも変えられる）
+        update(rid, plan={"reread": True})
     log(rid, "依頼", f"テーマ「{theme[:80]}」・{DEPTHS[depth]['label']}・範囲 {len(allowed)} 文書"
         + (f"・相談「{origin['title'][:30]}」から" if origin else "")
         + (f"・指定資料（URL {len(external['urls'])} 件・ファイル {len(external['doc_ids'])} 件）"
@@ -838,7 +842,8 @@ def create_planned(body: dict, plan: dict, warnings: list[str], origin: dict) ->
              "origin,warnings,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
              (rid, theme.replace("\n", " ")[:40], theme, str(body.get("purpose") or "").strip()[:300],
               json.dumps(scope, ensure_ascii=False), form, depth, mode, "plan",
-              json.dumps({"aspects": aspects, **extra}, ensure_ascii=False),
+              json.dumps({"aspects": aspects, **extra, **({"reread": True} if body.get("reread") else {})},
+                         ensure_ascii=False),
               total_budget(cfg, depth, aspects, {}), sens, json.dumps(origin, ensure_ascii=False),
               json.dumps(list(warnings), ensure_ascii=False), t, t))
     unit = FORMS[form]["unit"]
@@ -971,7 +976,8 @@ def _finish_plan(rid: str, r: dict, cfg: dict, *, title: str, aspects: list[dict
     cur = get(rid)
     if not cur or cur["status"] != "planning":          # 計画の作成中に中止・削除された
         return
-    update(rid, title=title or r["title"], plan={"aspects": aspects, **extra}, calls=calls, sensitivity=sens,
+    keep = {"reread": True} if (cur.get("plan") or {}).get("reread") else {}
+    update(rid, title=title or r["title"], plan={"aspects": aspects, **extra, **keep}, calls=calls, sensitivity=sens,
            profile=prof or "", status="plan", warnings=warnings,
            budget=total_budget(cfg, r["depth"], aspects, r["external"]) + max(0, int(calls or 0) - 1))
     n_web = sum(1 for a in aspects if a.get("web"))
@@ -1069,6 +1075,12 @@ def edit_plan(rid: str, body: dict) -> dict:
     if changed:
         fill_queries(r["theme"], aspects, websearch.enabled(cfg))
         plan["aspects"] = aspects
+        fields["plan"] = plan
+    if isinstance(body.get("reread"), bool):       # 前に読んだ段落も読み直す（v0.26.0）
+        if body["reread"]:
+            plan["reread"] = True
+        else:
+            plan.pop("reread", None)
         fields["plan"] = plan
     if isinstance(body.get("title"), str) and body["title"].strip():
         fields["title"] = body["title"].strip()[:60]
@@ -1488,7 +1500,7 @@ def _extract(caller: Caller, r: dict, a: dict, chunks: list[dict], known: list[s
     else:
         prompt = EXTRACT_PROMPT.format(theme=r["theme"], question=a["question"], known=known_block,
                                        passages=_passages(chunks), per_chunk=per_chunk)
-    out = {"facts": [], "missing": "", "query": "", "error": ""}
+    out = {"facts": [], "missing": "", "query": "", "error": "", "rows": [], "partial": False}
     try:
         data, info = caller.json(prompt, sensitivity=sens)
     except LLMError as e:
@@ -1497,8 +1509,29 @@ def _extract(caller: Caller, r: dict, a: dict, chunks: list[dict], known: list[s
     if not isinstance(data, dict):
         out["error"] = (info or {}).get("reason") or "結果（JSON）を読み取れませんでした"
         return out
+    info = info if isinstance(info, dict) else {}
+    rows = [row for row in (data.get("facts") if isinstance(data.get("facts"), list) else []) if isinstance(row, dict)]
+    out["rows"] = rows
+    # 途中で切れて取り出した結果（後ろの段落の事実が欠けているかもしれない）は、読みの記録に残さない（v0.26.0）
+    out["partial"] = bool(info.get("salvaged") or info.get("finish") == "length")
+    out["facts"] = _facts_from_rows(r, a, chunks, rows, items)
+    out["missing"] = str(data.get("missing") or "").strip()[:300]
+    out["query"] = str(data.get("query") or "").strip()[:200]
+    return out
+
+
+def _facts_from_rows(r: dict, a: dict, chunks: list[dict], rows: list[dict], items: list[str] | None = None) -> list[dict]:
+    """LLM が返した事実の行（i は段落の番号）を事実にする: 引用を本文で確かめ、形ごとの値（比較表の対象・項目・値、
+    時系列の日付）を読む。読みを使い回すとき（v0.26.0）も同じ処理で、引用はいまの本文でもう一度確かめる。"""
+    form = r.get("form") if r.get("form") in FORMS else "overview"
+    per_chunk = forms.PER_CHUNK.get(form, PER_CHUNK)
+    targets: list[str] = []
+    item_names: list[str] = []
+    if form == "compare":
+        targets = plan_targets(r) or [a["title"]]
+        item_names = list(items or r["plan"].get("items") or [])
+    facts: list[dict] = []
     per: dict[int, int] = {}
-    rows = data.get("facts") if isinstance(data.get("facts"), list) else []
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -1536,10 +1569,140 @@ def _extract(caller: Caller, r: dict, a: dict, chunks: list[dict], known: list[s
         if near:                                # 近い引用: LLM の言葉・近さ・本文の区間を残す（根拠の欄・落ちた事実に出す）
             extra["near"] = near
         per[i] = per.get(i, 0) + 1
-        out["facts"].append({"chunk": chunks[i], "claim": claim, "quote": quote, "verified": verified,
-                             "data": extra})
-    out["missing"] = str(data.get("missing") or "").strip()[:300]
-    out["query"] = str(data.get("query") or "").strip()[:200]
+        facts.append({"chunk": chunks[i], "claim": claim, "quote": quote, "verified": verified, "data": extra})
+    return facts
+
+
+# ---------------------------------------------------------------- 読んだ段落の使い回し（v0.26.0）
+
+def read_key(r: dict, a: dict, items: list[str] | None = None) -> str:
+    """読みを使い回す問いの鍵: 形・テーマ・観点の問い。比較表は対象と項目の組、時系列は対象と期間も入れる
+    （抜き出しの指示に入るものがすべて同じときだけ同じ鍵）。"""
+    form = r.get("form") if r.get("form") in FORMS else "overview"
+    if form == "compare":
+        targets = sorted(reuse.norm(t) for t in (plan_targets(r) or [a["title"]]))
+        names = sorted(reuse.norm(x) for x in (items or r["plan"].get("items") or []))
+        parts = [form, r["theme"], "|".join(targets), "|".join(names)]
+    elif form == "timeline":
+        p = r["plan"].get("period") or {}
+        parts = [form, r["theme"], r["plan"].get("subject") or r["theme"], a["question"],
+                 p.get("from") or "", p.get("to") or ""]
+    else:
+        parts = [form, r["theme"], a["question"]]
+    return reuse.key(parts)
+
+
+class Reuse:
+    """1 回の調査・調べ直し・更新での読みの使い回し。同じ段落（中身のハッシュ）・同じ問い・同じ形・同じ LLM で
+    読んだことがあれば、LLM に読ませ直さずにそのときの事実を使う。reread=True（「前に読んだ段落も読み直す」）は
+    使い回さずにすべて LLM で読む（読めた結果は記録を新しくする）。chunks は使い回した段落、calls は省いた回数の見積もり。"""
+
+    def __init__(self, rid: str, caller: "Caller", *, reread: bool = False):
+        self.rid = rid
+        self.reread = bool(reread)
+        self.model = caller.model
+        self.llm = reuse.llm_key(caller.prof, caller.model)
+        self.chunks = 0
+        self.calls = 0
+
+    def split(self, r: dict, a: dict, chunks: list[dict], items: list[str] | None = None,
+              per_call: int | None = None) -> tuple[list[dict], dict]:
+        """読み済みの段落を分ける: (LLM で読む段落, 使い回した結果)。結果は _extract と同じ形（facts・missing・query）に
+        chunks（使い回した段落）と saved（省いた回数。per_call は 1 回で読む段落の数）を足したもの。"""
+        got = {"facts": [], "missing": "", "query": "", "error": "", "chunks": [], "saved": 0}
+        if self.reread or not chunks:
+            return list(chunks), got
+        try:
+            memo = reuse.lookup(read_key(r, a, items), self.llm, chunks)
+        except Exception:  # noqa: BLE001 - 記録が読めなくても、LLM で読めばよい
+            traceback.print_exc()
+            return list(chunks), got
+        if not memo:
+            return list(chunks), got
+        hits = [c for c in chunks if c["id"] in memo]
+        rest = [c for c in chunks if c["id"] not in memo]
+        for c in hits:
+            m = memo[c["id"]]
+            facts = _facts_from_rows(r, a, [c], [dict(row, i=1) for row in m["rows"]], items)
+            for f in facts:
+                f["data"]["reuse"] = {"at": m["at"], "research_id": m["research_id"], "title": (m["title"] or "")[:60],
+                                      "model": self.model}
+            got["facts"].extend(facts)
+            if m["query"] and not got["query"]:         # まだ分からないこと・次の検索語: 上位の段落の記録から
+                got["missing"], got["query"] = m["missing"], m["query"]
+            elif m["missing"] and not got["missing"]:
+                got["missing"] = m["missing"]
+        n = max(1, int(per_call or batch_size()))
+        got["chunks"] = hits
+        got["saved"] = math.ceil(len(chunks) / n) - math.ceil(len(rest) / n)
+        self.chunks += len(hits)
+        self.calls += got["saved"]
+        return rest, got
+
+    def remember(self, r: dict, a: dict, batch: list[dict], got: dict, items: list[str] | None = None) -> None:
+        """LLM が読めた段落の結果を残す（読めなかった・途中で切れた読みは残さない）。事実の無かった段落も残す。"""
+        if got.get("error") or got.get("partial"):
+            return
+        per: dict[int, list[dict]] = {}
+        for row in got.get("rows") or []:
+            try:
+                i = int(row.get("i")) - 1
+            except (TypeError, ValueError):
+                continue
+            if 0 <= i < len(batch):
+                per.setdefault(i, []).append(row)
+        form = r.get("form") if r.get("form") in FORMS else "overview"
+        try:
+            reuse.save(read_key(r, a, items), self.llm, form, a.get("question") or a.get("title") or "",
+                       [(c, per.get(i, [])) for i, c in enumerate(batch)], got.get("missing") or "",
+                       got.get("query") or "", self.rid)
+        except Exception:  # noqa: BLE001 - 記録に失敗しても調査は続ける
+            traceback.print_exc()
+
+
+def reuse_estimate(rid: str) -> dict:
+    """計画の見込み（v0.26.0）: 最初の検索で読む段落（total）のうち、前に同じ問い・同じ LLM で読んだ段落（chunks）と、
+    省ける LLM の回数（calls）。記録の無い問いばかりなら検索もしない（LLM は 0 回）。reread は「読み直す」を選んだか。"""
+    r = get(rid)
+    if not r:
+        raise LookupError("調査が見つかりません")
+    out = {"chunks": 0, "total": 0, "calls": 0, "aspects": 0, "reread": bool(r["plan"].get("reread"))}
+    aspects = [a for a in r["plan"].get("aspects") or [] if not a.get("skip")]
+    if not aspects:
+        return out
+    cfg = load_config()
+    allowed, doc_sens = scope_docs(r["scope"], r["mode"])
+    if not allowed:
+        return out
+    sens = data_sensitivity(allowed, doc_sens)
+    prof = choose_profile(LLM(cfg), r["mode"], sens)
+    if not prof:
+        return out
+    llm_key = reuse.llm_key(prof, str((cfg["profiles"].get(prof) or {}).get("model") or ""))
+    items = list(r["plan"].get("items") or [])
+    keys = {a["id"]: read_key(r, a, items or None) for a in aspects}
+    have = reuse.known_keys(llm_key, keys.values())
+    if not have:
+        return out
+    depth = DEPTHS.get(r["depth"]) or DEPTHS["standard"]
+    bs = batch_size(cfg)
+    ctx = _search_ctx(r, cfg, sens)
+    sent: set[str] = set()
+    for a in aspects:
+        if r["form"] == "compare":              # 比較表は、ほかの対象で読む段落を除く（調査と同じ）
+            cands = _target_cands(ctx, a, items, depth["chunks"], sent, allowed, doc_sens)[0]
+            sent.update(c["id"] for c in cands)
+        else:
+            cands = _search(ctx, a["question"], a.get("keywords") or [], allowed, doc_sens)["passages"][:depth["chunks"]]
+        out["total"] += len(cands)
+        if keys[a["id"]] not in have or not cands:
+            continue
+        memo = reuse.lookup(keys[a["id"]], llm_key, cands)
+        n = sum(1 for c in cands if c["id"] in memo)
+        if n:
+            out["chunks"] += n
+            out["aspects"] += 1
+            out["calls"] += math.ceil(len(cands) / bs) - math.ceil((len(cands) - n) / bs)
     return out
 
 
@@ -1588,9 +1751,13 @@ def research_aspect(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
                     log_fn=log, *, resume: bool = False) -> dict:
     """1 つの観点を調べる: 検索 → 事実の抜き出し（6 段落ずつ）→ 引用の確認 → 追加の検索。
     allowance はこの観点に使ってよい呼び出しの回数。resume=True（止まった・再起動で途中だった観点の続き。v0.24.0）は、
-    集めた事実を消さず、読めた段落（research_reads）は読み直さず、追加の検索も済んだ回の次から続ける。"""
+    集めた事実を消さず、読めた段落（research_reads）は読み直さず、追加の検索も済んだ回の次から続ける。
+    前に同じ問い・同じ LLM で読んだ段落（v0.26.0。ほかの調査・調べ直し・前の版）は、LLM に読ませ直さずに使い回す。"""
     depth = DEPTHS.get(r["depth"]) or DEPTHS["standard"]
-    res = {"facts": 0, "dropped": 0, "chunks": 0, "calls": 0, "missing": "", "cut": False, "rounds": 0}
+    res = {"facts": 0, "dropped": 0, "chunks": 0, "calls": 0, "missing": "", "cut": False, "rounds": 0,
+           "reused": int(a.get("reused") or 0) if resume else 0,
+           "reused_calls": int(a.get("reused_calls") or 0) if resume else 0}
+    memo = caller.reuse
     known: list[str] = []
     done: dict[str, int] = reads_of(rid, a["id"]) if resume else {}
     if resume:
@@ -1613,6 +1780,27 @@ def research_aspect(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
     if resume:
         res["missing"] = str(a.get("missing") or "")
 
+    def use_memo(chunks: list[dict], round_: int, per_call: int | None = None) -> tuple[list[dict], dict | None]:
+        """前に読んだ段落を使い回す（LLM 0 回。引用はいまの本文で確かめ直す）。残りの段落と、使い回した結果を返す。"""
+        if memo is None:
+            return list(chunks), None
+        rest, got = memo.split(r, a, chunks, per_call=per_call)
+        hits = got["chunks"]
+        if not hits:
+            return rest, None
+        tested.update(c["id"] for c in hits)
+        mark_read(rid, a["id"], hits, round_, caller.model)
+        kept, dropped = _save_facts(rid, a["id"], got, rank, why, round_)
+        res["facts"] += kept
+        res["dropped"] += dropped
+        res["reused"] += len(hits)
+        res["reused_calls"] += got["saved"]
+        known.extend(f["claim"] for f in got["facts"] if f["verified"])
+        log_fn(rid, "使い回し", f"「{a['title']}」: 前に読んだ段落 {len(hits)} 件は読み直さずに使った（事実 {kept} 件）")
+        patch_aspect(rid, a["id"], facts=res["facts"], chunks=len(tested), reused=res["reused"],
+                     reused_calls=res["reused_calls"])
+        return rest, got
+
     def run_batch(batch: list[dict], round_: int, follow: bool) -> dict:
         got = _extract(caller, r, a, batch, known, follow)
         res["calls"] += 1
@@ -1621,6 +1809,8 @@ def research_aspect(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
             mark_read(rid, a["id"], batch, round_, caller.model)
         else:
             res["unread"] = res.get("unread", 0) + len(batch)
+        if memo is not None:
+            memo.remember(r, a, batch, got)
         kept, dropped = _save_facts(rid, a["id"], got, rank, why, round_)
         res["facts"] += kept
         res["dropped"] += dropped
@@ -1637,6 +1827,10 @@ def research_aspect(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
 
     bs = batch_size()
     first = [c for c in cands if c["id"] not in done]
+    first, mgot = use_memo(first, 0)
+    if mgot and (mgot["missing"] or mgot["query"]):       # すべて使い回したときは、記録の検索語で追加の検索をする
+        res["missing"], next_q = mgot["missing"], mgot["query"]
+        patch_aspect(rid, a["id"], next_q=next_q, missing=res["missing"])
     for i in range(0, len(first), bs):
         if res["calls"] >= allowance:
             res["cut"] = True
@@ -1666,7 +1860,13 @@ def research_aspect(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
             break
         log_fn(rid, "追加の検索", f"「{a['title']}」: まだ分からないこと「{res['missing'][:60]}」→「{next_q[:40]}」で検索")
         prev = next_q
-        got = run_batch(new, n + 1, True)
+        new, mgot = use_memo(new, n + 1, per_call=len(new))
+        if new:
+            got = run_batch(new, n + 1, True)
+            if got["error"] and mgot:
+                got = dict(got, missing=mgot["missing"], query=mgot["query"])
+        else:
+            got = mgot or {"facts": [], "missing": "", "query": "", "error": ""}
         res["rounds"] = n + 1
         res["missing"] = got["missing"] if (got["missing"] or not got["error"]) else res["missing"]
         next_q = got["query"] if got["query"] and got["query"] != prev else ""
@@ -1680,23 +1880,11 @@ def _target_facts(rid: str, name: str, item: str | None = None) -> list[dict]:
             and (item is None or f["data"].get("item") == item)]
 
 
-def research_target(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: Caller, allowance: int, *,
-                    items: list[str], keep: bool = False, sent: set[str] | None = None, log_fn=log,
-                    resume: bool = False) -> dict:
-    """比較表の対象 1 つを調べる: 「対象 + 項目」の組ごとに検索して段落を集め（LLM なし）、対象・項目・値・引用を
-    抜き出す。抜き出しにはすべての対象を渡すので、同じ段落は調査の中で 1 回だけ LLM に渡す（sent）。
-    空の項目が残れば、その項目で追加の検索。keep=True（項目を足した追調査）は、これまでの事実を消さない。
-    resume=True（止まった・再起動で途中だった対象の続き。v0.24.0）も事実を消さず、読めた段落（呼ぶ側が sent に入れる）は
-    読み直さない。"""
-    depth = DEPTHS.get(r["depth"]) or DEPTHS["standard"]
-    if not keep and not resume:
-        db.write("DELETE FROM research_facts WHERE research_id=? AND aspect=?", (rid, a["id"]))
-        clear_reads(rid, a["id"])
-    sent = sent if sent is not None else set()
+def _target_cands(ctx, a: dict, items: list[str], limit: int, sent: set[str], allowed, doc_sens) -> tuple:
+    """比較表の対象 1 つの段落: 「対象 + 項目」の組ごとに検索し（LLM なし）、項目ごとに上位から集める。
+    sent（ほかの対象で LLM に渡した段落）は除く。(段落, 順位, 選んだ理由, 検索の方式, 除いた数) を返す。"""
     name = a["title"]
-    res = {"facts": 0, "dropped": 0, "chunks": 0, "calls": 0, "missing": "", "cut": False, "rounds": 0}
     kw = [k for k in a.get("keywords") or [] if k != name][:3]
-    limit = min(depth["chunks"], batch_size() * max(1, len(items))) if keep else depth["chunks"]
     per_item = max(2, math.ceil(limit / max(1, len(items))))
     rank: dict[str, int] = {}
     why: dict[str, dict] = {}
@@ -1724,12 +1912,68 @@ def research_target(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
                 cands.append(p)
                 n += 1
     skipped = len({p["id"] for pool in pools for p in pool if p["id"] in sent} - seen)
+    return cands, rank, why, via, skipped
+
+
+def research_target(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: Caller, allowance: int, *,
+                    items: list[str], keep: bool = False, sent: set[str] | None = None, log_fn=log,
+                    resume: bool = False) -> dict:
+    """比較表の対象 1 つを調べる: 「対象 + 項目」の組ごとに検索して段落を集め（LLM なし）、対象・項目・値・引用を
+    抜き出す。抜き出しにはすべての対象を渡すので、同じ段落は調査の中で 1 回だけ LLM に渡す（sent）。
+    空の項目が残れば、その項目で追加の検索。keep=True（項目を足した追調査）は、これまでの事実を消さない。
+    resume=True（止まった・再起動で途中だった対象の続き。v0.24.0）も事実を消さず、読めた段落（呼ぶ側が sent に入れる）は
+    読み直さない。"""
+    depth = DEPTHS.get(r["depth"]) or DEPTHS["standard"]
+    if not keep and not resume:
+        db.write("DELETE FROM research_facts WHERE research_id=? AND aspect=?", (rid, a["id"]))
+        clear_reads(rid, a["id"])
+    sent = sent if sent is not None else set()
+    name = a["title"]
+    res = {"facts": 0, "dropped": 0, "chunks": 0, "calls": 0, "missing": "", "cut": False, "rounds": 0,
+           "reused": int(a.get("reused") or 0) if resume else 0,
+           "reused_calls": int(a.get("reused_calls") or 0) if resume else 0}
+    memo = caller.reuse
+    kw = [k for k in a.get("keywords") or [] if k != name][:3]
+    limit = min(depth["chunks"], batch_size() * max(1, len(items))) if keep else depth["chunks"]
+    cands, rank, why, via, skipped = _target_cands(ctx, a, items, limit, sent, allowed, doc_sens)
     log_fn(rid, "検索", f"「{name}」: 項目 {len(items)} 件で段落 {len(cands)} 件（{' + '.join(sorted(via)) or '該当なし'}）"
            + (f"・ほかの対象で読んだ段落 {skipped} 件は読み直さない" if skipped else ""))
     known = [f["claim"] for f in _target_facts(rid, name)][-12:]
     have = {(f["chunk_id"], f["data"].get("target"), f["data"].get("item"), forms.value_key(f["data"].get("value") or ""))
             for f in facts_of(rid, verified=None) if (f.get("data") or {}).get("target")}
     tested: set[str] = set()
+
+    def take(facts: list[dict]) -> list[dict]:
+        fresh = []
+        for f in facts:
+            d = f["data"]
+            k = (f["chunk"]["id"], d["target"], d["item"], forms.value_key(d["value"]))
+            if k not in have:                       # 同じ段落の同じ値（調べ直しで読み直した分）は入れない
+                have.add(k)
+                fresh.append(f)
+        return fresh
+
+    def use_memo(chunks: list[dict], round_: int, per_call: int | None = None) -> list[dict]:
+        """前に読んだ段落を使い回す（v0.26.0。LLM 0 回）。残りの段落（LLM で読む）を返す。"""
+        if memo is None:
+            return list(chunks)
+        rest, got = memo.split(r, a, chunks, items=items, per_call=per_call)
+        hits = got["chunks"]
+        if not hits:
+            return rest
+        sent.update(c["id"] for c in hits)
+        tested.update(c["id"] for c in hits)
+        mark_read(rid, a["id"], hits, round_, caller.model)
+        got["facts"] = take(got["facts"])
+        kept, dropped = _save_facts(rid, a["id"], got, rank, why, round_)
+        res["dropped"] += dropped
+        res["reused"] += len(hits)
+        res["reused_calls"] += got["saved"]
+        known.extend(f["claim"] for f in got["facts"] if f["verified"] and f["data"]["target"] == name)
+        log_fn(rid, "使い回し", f"「{name}」: 前に読んだ段落 {len(hits)} 件は読み直さずに使った（値 {kept} 件）")
+        patch_aspect(rid, a["id"], facts=len(_target_facts(rid, name)), chunks=len(tested), reused=res["reused"],
+                     reused_calls=res["reused_calls"])
+        return rest
 
     def run_batch(batch: list[dict], round_: int, follow: bool) -> dict:
         sent.update(c["id"] for c in batch)
@@ -1741,19 +1985,14 @@ def research_target(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
             res["unread"] = res.get("unread", 0) + len(batch)
         else:
             mark_read(rid, a["id"], batch, round_, caller.model)
-        fresh = []
-        for f in got["facts"]:
-            d = f["data"]
-            k = (f["chunk"]["id"], d["target"], d["item"], forms.value_key(d["value"]))
-            if k not in have:                       # 同じ段落の同じ値（調べ直しで読み直した分）は入れない
-                have.add(k)
-                fresh.append(f)
-        got["facts"] = fresh
+        if memo is not None:
+            memo.remember(r, a, batch, got, items)
+        got["facts"] = take(got["facts"])
         kept, dropped = _save_facts(rid, a["id"], got, rank, why, round_)
         res["facts"] += kept
         res["dropped"] += dropped
-        known.extend(f["claim"] for f in fresh if f["verified"] and f["data"]["target"] == name)
-        others = sum(1 for f in fresh if f["verified"] and f["data"]["target"] != name)
+        known.extend(f["claim"] for f in got["facts"] if f["verified"] and f["data"]["target"] == name)
+        others = sum(1 for f in got["facts"] if f["verified"] and f["data"]["target"] != name)
         msg = f"「{name}」: 段落 {len(batch)} 件から値 {kept} 件" + (f"（うちほかの対象 {others} 件）" if others else "")
         if dropped:
             msg += f"（引用や値を本文で確かめられなかった {dropped} 件は捨てた）"
@@ -1765,6 +2004,7 @@ def research_target(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
         return got
 
     bs = batch_size()
+    cands = use_memo(cands, 0)
     for i in range(0, len(cands), bs):
         if res["calls"] >= allowance:
             res["cut"] = True
@@ -1800,7 +2040,9 @@ def research_target(rid: str, r: dict, a: dict, ctx, allowed, doc_sens, caller: 
             log_fn(rid, "追加の検索", f"「{name}」: 空の項目（{'・'.join(empty)}）で新しい段落は見つかりませんでした")
             break
         log_fn(rid, "追加の検索", f"「{name}」: まだ分からない項目「{'・'.join(empty)}」で検索")
-        run_batch(new, n + 1, True)
+        new = use_memo(new, n + 1, per_call=len(new))
+        if new:
+            run_batch(new, n + 1, True)
         res["rounds"] = n + 1
     empty = empty_items()
     res["missing"] = ("・".join(f"「{x}」" for x in empty) + " は見つかりませんでした") if empty else ""
@@ -2023,6 +2265,22 @@ def research_external(rid: str, r: dict, a: dict, cfg: dict, materials: list[str
     known = [f["claim"] for f in facts_of(rid) if f["aspect"] == a["id"]][-12:]
     rank = {c["id"]: 10 + c["rank"] for c in chunks}
     bs = batch_size()
+    memo = caller.reuse
+    if memo is not None and chunks:              # 前に読んだページの段落（中身が同じ）は使い回す（v0.26.0）
+        chunks, mgot = memo.split(r, a, chunks, items=items)
+        hits = mgot["chunks"]
+        if hits:
+            mark_read(rid, a["id"], hits, 0, caller.model)
+            kept, dropped = _save_facts(rid, a["id"], mgot, rank, {}, 0)
+            res["facts"] += kept
+            res["dropped"] += dropped
+            res["reused"] = len(hits)
+            known.extend(f["claim"] for f in mgot["facts"] if f["verified"])
+            cur = next((x for x in get(rid)["plan"].get("aspects") or [] if x["id"] == a["id"]), {})
+            patch_aspect(rid, a["id"], reused=int(cur.get("reused") or 0) + len(hits),
+                         reused_calls=int(cur.get("reused_calls") or 0) + mgot["saved"])
+            log(rid, "使い回し", f"「{a['title']}」: 外部の資料の段落 {len(hits)} 件は前に読んだので読み直さずに使った"
+                              f"（事実 {kept} 件）")
     for i in range(0, len(chunks), bs):
         if res["calls"] >= allowance:
             notes.append("LLM の回数の上限のため、外部の資料の段落を減らしました")
@@ -2032,6 +2290,8 @@ def research_external(rid: str, r: dict, a: dict, cfg: dict, materials: list[str
         res["calls"] += 1
         if not got["error"]:
             mark_read(rid, a["id"], batch, 0, caller.model)
+        if memo is not None:
+            memo.remember(r, a, batch, got, items)
         kept, dropped = _save_facts(rid, a["id"], got, rank, {}, 0)
         res["facts"] += kept
         res["dropped"] += dropped
@@ -2599,7 +2859,11 @@ def write_report(rid: str, caller: Caller | None, *, stopped: bool = False, job:
              "web_sources": sum(1 for s in sources if s.get("kind") == "web"),
              "sent_queries": sum(1 for x in out if x["kind"] == "search"),
              "sent_urls": sum(1 for x in out if x["kind"] == "fetch"),
-             "blocked": sum(1 for x in out if x["kind"] == "blocked"), **form_stats}
+             "blocked": sum(1 for x in out if x["kind"] == "blocked"),
+             # 読みの使い回し（v0.26.0）: 読み直さずに使った段落・省いた LLM の回数・使い回した事実
+             "reused": sum(int(a.get("reused") or 0) for a in aspects),
+             "reused_calls": sum(int(a.get("reused_calls") or 0) for a in aspects),
+             "reused_facts": sum(1 for f in facts if (f.get("data") or {}).get("reuse")), **form_stats}
     r.update(body=body, sources=sources, stats=stats, sensitivity=report_sens)
     _recompose(r)
     update(rid, report=r["report"], body=body, sources=sources, stats=r["stats"], sensitivity=report_sens,
@@ -3115,6 +3379,10 @@ def run(rid: str, runner: "Runner") -> None:
             raise Stopped()
 
     caller = Caller(rid, cfg, prof, budget, r["calls"], check)
+    reread = bool(job.get("reread")) if job else bool(r["plan"].get("reread"))
+    caller.reuse = Reuse(rid, caller, reread=reread)
+    if reread and not finish:
+        log(rid, "使い回し", "前に読んだ段落も LLM で読み直します（「前に読んだ段落も読み直す」を選んだため）")
     ctx = _search_ctx(r, cfg, sens)
     stopped = False
     warnings = list(r["warnings"])
@@ -3155,7 +3423,8 @@ def run(rid: str, runner: "Runner") -> None:
             allowance = max(0, free // max(1, len(rest)))
             if free > 0 and allowance == 0:
                 allowance = 1
-            patch_aspect(rid, a["id"], status="running", started=db.now(), **({} if resume else {"unread": 0}))
+            patch_aspect(rid, a["id"], status="running", started=db.now(),
+                         **({} if resume else {"unread": 0, "reused": 0, "reused_calls": 0}))
 
             def check_aspect(aid=a["id"]) -> None:
                 check()
@@ -3205,6 +3474,9 @@ def run(rid: str, runner: "Runner") -> None:
         log(rid, "中止", f"{job.get('label') or '調査'}を中止しました（集めた事実で報告書を作ります）")
     except Paused as pz:
         halted = pz.info
+    if caller.reuse.chunks:
+        log(rid, "使い回し", f"前に読んだ段落 {caller.reuse.chunks} 件は読み直さずに使いました"
+                          f"（LLM {caller.reuse.calls} 回分）")
     if warnings != r["warnings"]:
         update(rid, warnings=warnings)
     # 事実が 1 件も無く、LLM の失敗があった: 空の報告書を書かずに止める（執筆の回数も使わない）
@@ -3269,8 +3541,8 @@ def job_allot(r: dict, ids: list[str], kind: str, web_on: bool) -> int:
     return per + writing_calls(r["form"], n_active if kind == "item" else len(ids))
 
 
-def _start_job(r: dict, kind: str, ids: list[str], label: str, item: str = "") -> dict:
-    """job を登録して順番待ちに入れる（r["plan"] は呼ぶ側で直したもの）。"""
+def _start_job(r: dict, kind: str, ids: list[str], label: str, item: str = "", reread: bool = False) -> dict:
+    """job を登録して順番待ちに入れる（r["plan"] は呼ぶ側で直したもの）。reread: 前に読んだ段落も読み直す。"""
     cfg = load_config()
     allowed, doc_sens = scope_docs(r["scope"], r["mode"])
     sens = data_sensitivity(allowed, doc_sens)
@@ -3279,7 +3551,8 @@ def _start_job(r: dict, kind: str, ids: list[str], label: str, item: str = "") -
         raise ValueError(no_llm_reason(llm, r["mode"], sens))
     allot = job_allot(r, ids, kind, websearch.enabled(cfg))
     job = {"kind": kind, "aspects": ids, "item": item, "allot": allot, "base": int(r["calls"]), "label": label,
-           "at": db.now(), "prev": {a["id"]: a.get("status") for a in r["plan"].get("aspects") or [] if a["id"] in ids}}
+           "at": db.now(), "prev": {a["id"]: a.get("status") for a in r["plan"].get("aspects") or [] if a["id"] in ids},
+           **({"reread": True} if reread else {})}
     for a in r["plan"].get("aspects") or []:
         if a["id"] in ids:
             a.update(status="waiting", skip=False, cut=False, web_note="")
@@ -3315,16 +3588,20 @@ def _cancel_job(rid: str, note: str = "") -> None:
                                note or "始まる前に取りやめました")
 
 
-def rerun_aspect(rid: str, aid: str) -> dict:
+def rerun_aspect(rid: str, aid: str, body: dict | None = None) -> dict:
     """観点 1 つ（比較表は対象 1 つ・時系列は出来事の種類 1 つ）を調べ直す。その観点の事実を集め直し、
-    その節と要旨だけを書き直す（ほかの観点の事実と節はそのまま）。回数はその観点の分だけ割り当てる。"""
+    その節と要旨だけを書き直す（ほかの観点の事実と節はそのまま）。回数はその観点の分だけ割り当てる。
+    前に読んだ段落は読み直さず、検索で新しく見つかった段落だけを LLM で読む（v0.26.0）。
+    body.reread=True（前に読んだ段落も読み直す）は、すべて LLM で読み直す。"""
+    reread = bool((body or {}).get("reread"))
     with db._write_lock:
         r = _job_ready(rid)
         a = next((x for x in r["plan"].get("aspects") or [] if x["id"] == aid), None)
         if not a:
             raise LookupError(f"{FORMS.get(r['form'], FORMS['overview'])['unit']}が見つかりません")
-        job = _start_job(r, "rerun", [aid], f"「{a['title']}」の調べ直し")
-    log(rid, "調べ直し", f"「{a['title']}」を調べ直します（この分の上限 {job['allot']} 回）")
+        job = _start_job(r, "rerun", [aid], f"「{a['title']}」の調べ直し", reread=reread)
+    log(rid, "調べ直し", f"「{a['title']}」を調べ直します（この分の上限 {job['allot']} 回"
+        + ("・前に読んだ段落も読み直す" if reread else "") + "）")
     RUNNER.enqueue(rid)
     return get(rid)
 
@@ -3674,7 +3951,7 @@ def update_aspect(rid: str, r: dict, a: dict, ctx, new_docs: set[str], doc_sens,
     無ければ LLM を使わない。read は事実を抜き出したことのある段落、sent はこの更新で LLM に渡した段落。"""
     depth = DEPTHS.get(r["depth"]) or DEPTHS["standard"]
     res = {"facts": 0, "dropped": 0, "chunks": 0, "calls": 0, "cut": False}
-    if not new_docs or caller is None or allowance <= 0:
+    if not new_docs or caller is None or (allowance <= 0 and caller.reuse is None):
         return res
     form = r["form"] if r["form"] in FORMS else "overview"
     items = list(r["plan"].get("items") or []) if form == "compare" else None
@@ -3684,7 +3961,7 @@ def update_aspect(rid: str, r: dict, a: dict, ctx, new_docs: set[str], doc_sens,
     cands = [p for p in ev["passages"] if p["doc_id"] in new_docs and p["id"] not in read and p["id"] not in sent
              and _anchored(p, anchors)]
     bs = batch_size()
-    cands = cands[:min(depth["chunks"], bs * allowance)]
+    cands = cands[:depth["chunks"]]
     if not cands:
         log(rid, "更新", f"「{a['title']}」: 新しい文書に関係する段落はありません（LLM は使いません）")
         return res
@@ -3694,6 +3971,36 @@ def update_aspect(rid: str, r: dict, a: dict, ctx, new_docs: set[str], doc_sens,
              or (form == "compare" and (f.get("data") or {}).get("target") == a["title"])][-12:]
     have = {(f["chunk_id"], f["data"].get("target"), f["data"].get("item"), forms.value_key(f["data"].get("value") or ""))
             for f in facts_of(rid, verified=None) if (f.get("data") or {}).get("target")} if form == "compare" else set()
+
+    def take(facts: list[dict]) -> list[dict]:
+        if form != "compare":
+            return facts
+        fresh = []
+        for f in facts:
+            d = f["data"]
+            k = (f["chunk"]["id"], d["target"], d["item"], forms.value_key(d["value"]))
+            if k not in have:
+                have.add(k)
+                fresh.append(f)
+        return fresh
+
+    memo = caller.reuse
+    if memo is not None:            # 前に読んだ段落（差し替えた文書の変わっていない段落など）は使い回す（v0.26.0）
+        cands, mgot = memo.split(r, a, cands, items=items)
+        hits = mgot["chunks"]
+        if hits:
+            sent.update(c["id"] for c in hits)
+            mgot["facts"] = take(mgot["facts"])
+            kept, dropped = _save_facts(rid, a["id"], mgot, rank, why, 0)
+            res["facts"] += kept
+            res["dropped"] += dropped
+            res["chunks"] += len(hits)
+            res["reused"] = len(hits)
+            known.extend(f["claim"] for f in mgot["facts"] if f["verified"])
+            log(rid, "使い回し", f"「{a['title']}」: 新しい文書の段落 {len(hits)} 件は前に読んだので読み直さずに使った"
+                              f"（事実 {kept} 件）")
+            patch_aspect(rid, a["id"], new_facts=res["facts"])
+    cands = cands[:bs * max(0, allowance)]
     for i in range(0, len(cands), bs):
         if res["calls"] >= allowance:
             res["cut"] = True
@@ -3702,15 +4009,9 @@ def update_aspect(rid: str, r: dict, a: dict, ctx, new_docs: set[str], doc_sens,
         sent.update(c["id"] for c in batch)
         got = _extract(caller, r, a, batch, known, False, items=items)
         res["calls"] += 1
-        if form == "compare":
-            fresh = []
-            for f in got["facts"]:
-                d = f["data"]
-                k = (f["chunk"]["id"], d["target"], d["item"], forms.value_key(d["value"]))
-                if k not in have:
-                    have.add(k)
-                    fresh.append(f)
-            got["facts"] = fresh
+        if memo is not None:
+            memo.remember(r, a, batch, got, items)
+        got["facts"] = take(got["facts"])
         kept, dropped = _save_facts(rid, a["id"], got, rank, why, 0)
         res["facts"] += kept
         res["dropped"] += dropped
@@ -3760,6 +4061,8 @@ def run_update(rid: str, r: dict, runner: "Runner", cfg: dict) -> None:
             raise Stopped()
 
     caller = Caller(rid, cfg, prof, budget, r["calls"], check) if prof else None
+    if caller is not None:
+        caller.reuse = Reuse(rid, caller)
     ctx = _search_ctx(r, cfg, sens)
     active = [a for a in r["plan"].get("aspects") or [] if a["id"] in set(job.get("aspects") or [])]
     per = int(job.get("per") or 0) or _update_per_aspect(r, len(new_docs))     # 自動の更新は上限で減らすことがある
@@ -3797,6 +4100,9 @@ def run_update(rid: str, r: dict, runner: "Runner", cfg: dict) -> None:
             if w not in r["warnings"]:
                 r["warnings"].append(w)
         n_fresh = sum(1 for f in facts_of(rid) if f["version"] == to)
+        if caller is not None and caller.reuse is not None and caller.reuse.chunks:
+            log(rid, "使い回し", f"前に読んだ段落 {caller.reuse.chunks} 件は読み直さずに使いました"
+                              f"（LLM {caller.reuse.calls} 回分）")
         log(rid, "執筆", f"新しい事実 {n_fresh} 件で報告書を書き直します" + (f"（残り {caller.left} 回）" if caller else ""))
         _freeze_version(rid, frm)
         cur = get(rid)

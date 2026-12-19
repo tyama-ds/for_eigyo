@@ -395,7 +395,7 @@ def use_template(tid: str, body: dict) -> dict:
                             + ("（範囲はすべての文書です）" if not scope["folders"] else ""))
     r = research.create_planned({"theme": fill(t["theme"]), "purpose": fill(t["purpose"]), "scope": scope,
                                  "form": t["form"], "depth": body.get("depth") or t["depth"],
-                                 "mode": body.get("mode") or t["mode"]},
+                                 "mode": body.get("mode") or t["mode"], "reread": bool(body.get("reread"))},
                                 plan, warnings, {"kind": "template", "template_id": t["id"], "title": t["name"]})
     db.write("UPDATE research_templates SET used_at=? WHERE id=?", (db.now(), tid))
     return r
