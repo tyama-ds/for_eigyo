@@ -23,6 +23,7 @@ from bridge.config import Config  # noqa: E402
 from bridge.edge import THROTTLE_FLAGS, EdgeWorker  # noqa: E402
 from bridge.pool import BridgeError  # noqa: E402
 from bridge.protocol import normalize_message, parse_reply, render_delta, render_opening  # noqa: E402
+from bridge.selector_cache import SelectorCache  # noqa: E402
 
 MOCK_URL = Path(__file__).with_name("copilot_mock.html").resolve().as_uri()
 BROWSER = os.environ.get("COPILOT_BRIDGE_TEST_BROWSER", "edge").lower()
@@ -260,6 +261,11 @@ class EdgeMockTests(unittest.TestCase):
 
     def test_ui_discovers_changed_composer_and_buttons(self):
         w = self._mock_composer()
+        # 共用の模擬画面は旧停止ボタンの id が同じ。初回検出を他のテストの記録と分離する。
+        path = self.tmp / "changed-ui.json"
+        self.addCleanup(setattr, w, "_cache", w._cache)
+        w._cache = SelectorCache(path)
+        self.assertFalse(path.exists())
         w.driver.execute_script("""
             editor.setAttribute('aria-label', 'メッセージを入力');
             editor.dataset.testid = 'new-composer';
@@ -276,7 +282,7 @@ class EdgeMockTests(unittest.TestCase):
             }).observe(log, {childList: true});
         """)
         self.assertIn("head=変更後の送信", w.send("変更後の送信"))
-        self.assertIn(w.describe()["ui"]["editor"], ("discovered", "learned"))
+        self.assertEqual(w.describe()["ui"]["editor"], "discovered")
         self.assertEqual(w.describe()["ui"]["copy_button"], "discovered")
         self.assertEqual(w.describe()["ui"]["stop_button"], "discovered")
         self.assertEqual(w._cache.get(MOCK_URL, "stop_button"), 'button[data-testid="new-stop-generation"]')
@@ -285,8 +291,17 @@ class EdgeMockTests(unittest.TestCase):
             return [window.enters, turn, document.querySelectorAll(
                 'button[data-testid="new-copy-response"][aria-label="回答をコピー"]').length];
         """), [1, 1, 1])
-        self.assertIsNotNone(w._editor(1.0))
-        self.assertEqual(w.describe()["ui"]["editor"], "learned")
+        # 同じ画面を新しい担当が開いたときもファイルから再利用する。
+        fresh = EdgeWorker(0, w.cfg)
+        fresh.driver = w.driver
+        fresh._cache = SelectorCache(path)
+        self.assertIsNotNone(fresh._editor(1.0))
+        self.assertEqual(fresh.describe()["ui"]["editor"], "learned")
+        self.assertEqual(len(fresh._controls("copy_button")), 1)
+        self.assertEqual(fresh.describe()["ui"]["copy_button"], "learned")
+        w.driver.execute_script("document.getElementById('stop').style.display='inline-block'")
+        self.assertEqual(len(fresh._controls("stop_button")), 1)
+        self.assertEqual(fresh.describe()["ui"]["stop_button"], "learned")
 
     def test_response_without_buttons_needs_a_completion_signal(self):
         w = self._mock_composer()
