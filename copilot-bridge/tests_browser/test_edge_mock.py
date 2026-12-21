@@ -57,7 +57,7 @@ class MockWorker(EdgeWorker):
 
 def _cfg(tmp: Path) -> Config:
     return Config(backend="edge", chat_url=MOCK_URL, reply_timeout_sec=30, login_timeout_sec=30,
-                  profile_dir=str(tmp / "profiles"),
+                  profile_dir=str(tmp / "profiles"), headless=HEADLESS, read_mode="dom" if HEADLESS else "clipboard",
                   driver_path=os.environ.get("COPILOT_BRIDGE_TEST_DRIVER") or Config().driver_path)
 
 
@@ -132,6 +132,27 @@ class EdgeMockTests(unittest.TestCase):
             self.assertNotIn("[user", r2)        # 自分の発言を含まない
         finally:
             w.close()
+
+    def test_home_editor_without_legacy_id(self):
+        """ホームの入力欄を、先にある一般のテキスト欄と取り違えずに送信できる。"""
+        w = self.workers[0]
+        w.new_chat()
+        expected, other = w.driver.execute_script("""
+            // 元の要素を親として残し、子から伝わる Enter を既存の送信処理で受け取る。
+            const parent = document.getElementById('m365-chat-editor-target-element');
+            parent.removeAttribute('id');
+            parent.removeAttribute('contenteditable');
+            parent.insertAdjacentHTML('beforebegin',
+                '<div role="textbox" contenteditable="true" style="min-height:40px"></div>');
+            parent.innerHTML = '<span role="textbox" contenteditable="true" aria-multiline="true" ' +
+                'aria-label="Copilot にメッセージしてください" data-lexical-editor="true" ' +
+                'style="display:block;min-height:40px"></span>';
+            window.editor = parent.firstElementChild;
+            return [window.editor, parent.previousElementSibling];
+        """)
+        self.assertEqual(w._editor(1.0), expected)  # 5 秒後の代替探索を待たない
+        self.assertIn("head=入力欄テスト", w.send("入力欄テスト"))
+        self.assertEqual(other.get_attribute("innerText"), "")
 
     def test_select_model(self):
         from selenium.webdriver.common.by import By

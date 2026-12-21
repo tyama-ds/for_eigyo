@@ -148,6 +148,7 @@ class EdgeWorker(Worker):
         self.editor_selector = cfg.selectors["editor"]   # いま入力欄として使っているセレクタ（代わりを使うと変わる）
         self._fallback_used = False
         self.driver = None
+        self._other_windows = set()  # 移動前から別タブに開いていた会話には切り替えない
         self.launch_mode = ""
         self.chat_turns = 0   # 今の Copilot 会話で送った回数（削除要否の判定用）
         self.current_model = ""   # 画面で選んだモデルの表示名
@@ -163,7 +164,7 @@ class EdgeWorker(Worker):
         from selenium.webdriver.edge.service import Service
 
         # manager: driver_path を使わず Selenium Manager に Edge の版に合う msedgedriver を取らせる
-        service = None if mode == "manager" else Service(self.cfg.driver_path)
+        service = None if mode == "manager" or not self.cfg.driver_path else Service(self.cfg.driver_path)
         if mode == "bare":
             return webdriver.Edge(service=service)
         opts = Options()
@@ -184,6 +185,8 @@ class EdgeWorker(Worker):
         # ことがある（"Chrome instance exited"）。profile_mode=auto なら separate → temp → bare の順に試す
         modes = (["separate", "temp", "bare", "manager"] if self.cfg.profile_mode == "auto"
                  else [self.cfg.profile_mode])
+        if self.cfg.profile_mode == "auto" and not self.cfg.driver_path:
+            modes.remove("manager")  # 既に各方式で自動取得する
         if self.cfg.headless:
             # bare は起動オプションを付けないので headless にならない
             modes = [m for m in modes if m != "bare"] or ["separate"]
@@ -243,8 +246,8 @@ class EdgeWorker(Worker):
                       or (caps.get("msedge") or caps.get("chrome") or {}).get("chromedriverVersion") or "?")
             drv_short = drv.split(" ")[0]
             self._log(f"Edge {browser} / msedgedriver {drv_short}")
-            if browser.split(".")[0] != drv_short.split(".")[0] and "?" not in (browser, drv_short):
-                self._log("警告: Edge と msedgedriver の大版が違います。接続切れの原因になります。"
+            if browser.split(".")[:3] != drv_short.split(".")[:3] and "?" not in (browser, drv_short):
+                self._log("警告: Edge と msedgedriver の版の先頭 3 項目が違います。接続切れの原因になります。"
                           "https://developer.microsoft.com/microsoft-edge/tools/webdriver/ から Edge と同じ版を"
                           "取得するか、--profile-mode manager で自動取得を試してください")
         except Exception:  # noqa: BLE001
@@ -267,17 +270,21 @@ class EdgeWorker(Worker):
         while True:
             try:
                 self.driver.switch_to.default_content()
+                on_chat = pagecheck.on_chat_host(_safe_url(self.driver), self.cfg.chat_url)
                 fallback = (time.monotonic() - started >= FALLBACK_AFTER_SEC
-                            and bool(self.cfg.editor_fallbacks or self.cfg.editor_guess)
-                            and pagecheck.on_chat_host(_safe_url(self.driver), self.cfg.chat_url))
-                el = self._find_editor_here(fallback)
+                            and bool(self.cfg.editor_fallbacks or self.cfg.editor_guess))
+                el = self._find_editor_here(fallback) if on_chat else None
                 if el is not None:
                     return el
-                frames = self.driver.find_elements(By.CSS_SELECTOR, "iframe")
+                frames = self.driver.find_elements(By.CSS_SELECTOR, "iframe") if on_chat else []
                 for i, fr in enumerate(frames):
                     try:
                         self.driver.switch_to.default_content()
                         self.driver.switch_to.frame(fr)
+                        # Selenium の current_url は枠の外を指す。埋め込まれた認証画面は対象外。
+                        frame_url = self.driver.execute_script("return window.location.href")
+                        if not pagecheck.on_chat_host(frame_url, self.cfg.chat_url):
+                            continue
                         el = self._find_editor_here(fallback)
                         if el is not None:
                             if not getattr(self, "_in_frame_logged", False):
@@ -289,6 +296,8 @@ class EdgeWorker(Worker):
                         if _is_disconnect(last_err):
                             raise
                 self.driver.switch_to.default_content()
+                # 認証後に元のタブを残したまま、別タブに入力欄が現れることがある。
+                self._focus_chat_window(check_editor=True, fallback=fallback)
             except Exception as e:  # noqa: BLE001
                 last_err = str(e).splitlines()[0] if str(e) else type(e).__name__
                 if _is_disconnect(last_err):
@@ -391,25 +400,35 @@ class EdgeWorker(Worker):
         self.close()
         self.start()
 
-    def _focus_chat_window(self) -> None:
+    def _navigate_chat(self, url: str) -> None:
+        handles = self.driver.window_handles
+        self._other_windows = set(handles) - {self.driver.current_window_handle} if len(handles) > 1 else set()
+        self.driver.get(url)
+        self._focus_chat_window()
+
+    def _focus_chat_window(self, *, check_editor=False, fallback=False) -> None:
         """タブ/ウインドウが複数あれば Copilot のタブへ切り替える（SSO 経由で増えることがある）。"""
         handles = self.driver.window_handles
         if len(handles) <= 1:
             return
-        host = self.cfg.chat_url.split("/")[2] if "//" in self.cfg.chat_url else ""
-        best = None
-        for h in handles:
+        # 新しい会話を開いたタブが有効なら、別の会話に移らない。認証 URL 内の戻り先も無視する。
+        if not check_editor and pagecheck.on_chat_host(_safe_url(self.driver), self.cfg.chat_url):
+            return
+        original = self.driver.current_window_handle
+        for h in reversed(handles):
+            if h == original or h in self._other_windows:
+                continue
             try:
                 self.driver.switch_to.window(h)
                 url = self.driver.current_url
             except Exception:  # noqa: BLE001
                 continue
-            if host and host in url:
-                best = h
-        if best is None:
-            best = handles[-1]
-        self.driver.switch_to.window(best)
-        self._log(f"タブが {len(handles)} 個あるため Copilot のタブへ切り替え: {self.driver.current_url}")
+            if pagecheck.on_chat_host(url, self.cfg.chat_url):
+                if check_editor and self._find_editor_here(fallback) is None:
+                    continue
+                self._log(f"タブが {len(handles)} 個あるため Copilot のタブへ切り替え: {pagecheck.place(url)}")
+                return
+        self.driver.switch_to.window(original)
 
     def _log(self, msg: str) -> None:
         print(f"[{self.id}] {msg}", flush=True)
@@ -594,8 +613,7 @@ class EdgeWorker(Worker):
             if not done:
                 self._log(f"会話を削除できませんでした: {why}")
         self.chat_turns = 0
-        self.driver.get(self.cfg.chat_url)
-        self._focus_chat_window()
+        self._navigate_chat(self.cfg.chat_url)
         try:
             self._editor(timeout or 60.0)
         except Exception as e:  # noqa: BLE001
@@ -613,7 +631,7 @@ class EdgeWorker(Worker):
             n = len(self.driver.window_handles)
         except Exception:  # noqa: BLE001
             n = -1
-        self._log(f"チャット画面の準備完了 tabs={n} url={_safe_url(self.driver)}")
+        self._log(f"チャット画面の準備完了 tabs={n} url={pagecheck.place(_safe_url(self.driver))}")
 
     def chat_address(self) -> str | None:
         """今の会話のアドレス。画面が会話ごとのアドレスを持たない（最初の画面と同じ）なら None。"""
@@ -621,18 +639,17 @@ class EdgeWorker(Worker):
             url = self.driver.current_url if self.driver is not None else ""
         except Exception:  # noqa: BLE001
             return None
-        if not url or _same_page(url, self.cfg.chat_url) or self.chat_turns == 0:
+        if not pagecheck.on_chat_host(url, self.cfg.chat_url) or _same_page(url, self.cfg.chat_url) or self.chat_turns == 0:
             return None
         return url
 
     def open_chat(self, address: str) -> bool:
         """前の会話を開き直す。アドレスがそのまま開き、これまでの回答が画面に出ていれば、続きを送れる。"""
         ok, _ = self._alive()
-        if not ok or not address or _same_page(address, self.cfg.chat_url):
+        if not ok or not pagecheck.on_chat_host(address, self.cfg.chat_url) or _same_page(address, self.cfg.chat_url):
             return False
         try:
-            self.driver.get(address)
-            self._focus_chat_window()
+            self._navigate_chat(address)
             self._editor(60.0)
             time.sleep(2.0)
             self._focus_chat_window()
@@ -645,10 +662,10 @@ class EdgeWorker(Worker):
             self._log(f"前の会話を開けませんでした: {e}")
             return False
         if not _same_page(here, address) or shown == 0:
-            self._log(f"前の会話を開き直せませんでした（別の画面になった／回答が出ていない）url={here} 回答 {shown} 件")
+            self._log(f"前の会話を開き直せませんでした（別の画面になった／回答が出ていない）url={pagecheck.place(here)} 回答 {shown} 件")
             return False
         self.chat_turns = max(1, shown)
-        self._log(f"前の会話を開き直しました（回答 {shown} 件）url={here}")
+        self._log(f"前の会話を開き直しました（回答 {shown} 件）url={pagecheck.place(here)}")
         return True
 
     # 入力方式。社内 Edge では DevTools 関連のポリシーで CDP（Input.insertText）が接続切れを招くことが
@@ -876,7 +893,7 @@ class EdgeWorker(Worker):
         from selenium.webdriver.common.keys import Keys
 
         self._focus_chat_window()
-        self._log(f"入力欄を探す url={_safe_url(self.driver)}")
+        self._log(f"入力欄を探す url={pagecheck.place(_safe_url(self.driver))}")
         editor = self._editor(30.0)
         self._log(f"入力 {len(text)} 文字")
         mode = self._type(editor, text)

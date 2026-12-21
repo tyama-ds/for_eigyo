@@ -11,4 +11,4 @@
 - ``integrity``: このフォルダのプログラムが配布版のままかを確かめる（``python tools/verify.py``）
 """
 
-__version__ = "0.1.2+loopfix3"
+__version__ = "0.1.3"

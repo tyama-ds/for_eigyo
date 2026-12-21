@@ -5,21 +5,26 @@
 何と知らせるかを確かめる。Selenium は入っていなくてよい（必要な名前だけを置き換える）。
 """
 
+import json
+import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bridge import edge, pagecheck  # noqa: E402
-from bridge.config import Config  # noqa: E402
+from bridge.config import Config, LEGACY_DRIVER_PATH, load_config  # noqa: E402
 from bridge.pool import BridgeError, ChatLost, Worker, WorkerPool, WorkerRestarted  # noqa: E402
 
 CHAT = "https://m365.cloud.microsoft/chat/?auth=2"
+HOME = "https://copilot.cloud.microsoft/home"
 SIGN_IN = ("https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
            "?client_id=abc&login_hint=someone%40example.com")
-EDITOR = "#m365-chat-editor-target-element"
+EDITOR = Config().selectors["editor"]
 TEXTBOX = "[role='textbox'][contenteditable='true']"
 
 
@@ -149,6 +154,69 @@ class EdgeCase(unittest.TestCase):
 
 
 class EditorTests(EdgeCase):
+    def test_legacy_url_redirects_to_home_and_finds_fallback(self):
+        box = Element("home")
+        driver = Driver(elements={TEXTBOX: [box]})
+        driver.after_get[CHAT] = HOME
+        w = self.worker(driver)
+        w.new_chat()
+        self.assertTrue(w._fallback_used)
+        self.assertIs(w._find_editor_here(True), box)
+
+    def test_sign_in_tab_with_return_url_is_not_the_chat(self):
+        driver = Driver(url=SIGN_IN)
+        tabs = {"start": SIGN_IN, "chat": HOME + "?private=1", "login": SIGN_IN + "&redirect_uri=" + CHAT}
+        driver.window_handles = list(tabs)
+        driver.current_window_handle = "start"
+
+        def switch(handle):
+            driver.current_window_handle = handle
+            driver.current_url = tabs[handle]
+
+        driver.switch_to.window = switch
+        w = self.worker(driver)
+        w._focus_chat_window()
+        self.assertEqual(driver.current_window_handle, "chat")
+        self.assertNotIn("private", str(self.logs))
+        tabs["login"] = CHAT
+        w._focus_chat_window()
+        self.assertEqual(driver.current_window_handle, "chat")  # 今の会話を優先
+        tabs["chat"] = tabs["login"] = "https://example.com/"
+        switch("start")
+        w._focus_chat_window()
+        self.assertEqual(driver.current_window_handle, "start")
+
+    def test_sso_opens_a_new_tab_while_an_older_conversation_is_already_open(self):
+        driver = Driver(url=CHAT)
+        driver.current_window_handle = "start"
+        driver.window_handles = ["start", "old"]
+        box = Element("new chat")
+        tabs = {"start": CHAT, "old": "https://copilot.cloud.microsoft/chat/old", "new": HOME}
+
+        def switch(handle):
+            driver.current_window_handle = handle
+            driver.current_url = tabs[handle]
+            driver.elements = {EDITOR: [box]} if handle == "new" else {EDITOR: [Element("old")]}
+
+        driver.switch_to.window = switch
+        w = self.worker(driver)
+        w._navigate_chat(CHAT)
+        driver.window_handles.insert(1, "new")  # 認証の途中で別タブが増えた
+        self.assertIs(w._editor(3), box)
+        self.assertEqual(driver.current_window_handle, "new")
+
+    def test_editor_selector_cannot_match_a_sign_in_form_or_external_frame(self):
+        for url in (SIGN_IN, "https://example.com/?return_to=" + HOME):
+            w = self.worker(Driver(url=url, elements={EDITOR: [Element("other")]}))
+            with self.assertRaises(edge.EditorMissing):
+                w._editor(6)
+        driver = Driver(url=HOME, elements={"iframe": [Element("embedded")]})
+        driver.switch_to.frame = lambda fr: driver.elements.update({EDITOR: [Element("foreign")]})
+        driver.switch_to.default_content = lambda: driver.elements.pop(EDITOR, None)
+        driver.execute_script = lambda script, *args: SIGN_IN if "location.href" in script else None
+        with self.assertRaises(edge.EditorMissing):
+            self.worker(driver)._editor(6)
+
     def test_the_configured_editor_is_used_at_once(self):
         box = Element("editor")
         w = self.worker(Driver(elements={EDITOR: [box], TEXTBOX: [Element("other")]}))
@@ -420,6 +488,46 @@ class DeleteTests(EdgeCase):
 
 
 class PageCheckTests(unittest.TestCase):
+    def test_allowed_redirects_and_unrelated_urls(self):
+        for url in (HOME, HOME + "?a=b", "https://copilot.cloud.microsoft/chat/123", CHAT):
+            for config in (CHAT, HOME):
+                self.assertTrue(pagecheck.on_chat_host(url, config), (url, config))
+                self.assertEqual(pagecheck.kind(url=url, title="", chat_url=config), "editor_missing")
+        for url in (SIGN_IN, "http://copilot.cloud.microsoft/home", "https://copilot.cloud.microsoft:444/home",
+                    "https://copilot.cloud.microsoft.example.org/home", "https://copilot.cloud.microsoft@example.org/",
+                    "https://m365.cloud.microsoft/apps", "https://example.org/?redirect=" + HOME, "https://[bad"):
+            self.assertFalse(pagecheck.on_chat_host(url, CHAT), url)
+        local = "http://localhost:8080/test"
+        self.assertTrue(pagecheck.on_chat_host(local, local))
+        self.assertFalse(pagecheck.on_chat_host(HOME, local))
+        self.assertFalse(pagecheck.on_chat_host("http://localhost:8000/test", local))
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_old_example_migrates_without_changing_custom_settings_or_file(self):
+        self.assertEqual(Config().chat_url, HOME)
+        self.assertIn("aria-label*='Copilot'", EDITOR)
+        self.assertIn("#m365-chat-editor-target-element", EDITOR)
+        example = load_config(Path(__file__).resolve().parents[1] / "config.example.json")
+        self.assertEqual((example.chat_url, example.selectors["editor"]), (HOME, EDITOR))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            old = json.dumps({"chat_url": CHAT, "driver_path": LEGACY_DRIVER_PATH,
+                              "selectors": {"editor": "#m365-chat-editor-target-element", "response": ".custom"}})
+            path.write_text(old, encoding="utf-8")
+            cfg = load_config(path)
+            self.assertEqual((cfg.chat_url, cfg.selectors["editor"]), (HOME, EDITOR))
+            self.assertEqual(cfg.selectors["response"], ".custom")
+            self.assertEqual(cfg.driver_path, Config().driver_path)
+            self.assertEqual(path.read_text(encoding="utf-8"), old)
+            custom = "https://example.org/my/chat"
+            path.write_text(json.dumps({"chat_url": custom, "selectors": {"editor": "#custom"},
+                                        "driver_path": "custom.exe"}), encoding="utf-8")
+            cfg = load_config(path)
+            self.assertEqual((cfg.chat_url, cfg.selectors["editor"], cfg.driver_path), (custom, "#custom", "custom.exe"))
+            os.environ["COPILOT_BRIDGE_CHAT_URL"] = CHAT
+            self.assertEqual(load_config(path).chat_url, CHAT)
+            self.assertEqual(load_config(path, {"chat_url": HOME}).chat_url, HOME)
+
     def test_place_drops_the_query(self):
         self.assertEqual(pagecheck.place(SIGN_IN), "login.microsoftonline.com/common/oauth2/v2.0/authorize")
         self.assertEqual(pagecheck.place(CHAT), "m365.cloud.microsoft/chat/")

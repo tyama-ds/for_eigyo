@@ -17,7 +17,11 @@ orrery ─ tmux ─ Codex CLI / Claude Code        (WSL2)
           └ edge     : Selenium で Edge の Copilot を操作（ウインドウごとに別プロファイル）
 ```
 
-**状態: 実機（Windows + Edge + M365 Copilot）で擬似エージェントの作業完遂を確認済み。** 次は Codex CLI の接続。
+**0.1.3 は [Copilot のホーム](https://copilot.cloud.microsoft/home) と、ID のない新しい入力欄に対応しています。**
+既存の設定ファイルに旧配布例の URL（`https://m365.cloud.microsoft/chat/?auth=2`）や入力欄の ID だけが
+残っていても、読み込み時にそれぞれ新しい既定値を使います。ファイル自体は書き換えません。
+独自の URL やセレクタはそのまま使います。旧 URL を明示的に使う場合は `--chat-url` または
+`COPILOT_BRIDGE_CHAT_URL` で指定してください。
 
 実機での実測（2026-10-16）: API 1 往復 OK、文脈の継続 OK、3 ウインドウ並列で取り違えなし、
 `probe.py toolcall` は 4 往復・5 回の操作（一覧→読む×3→書く）を言い直しなしで出し、作業を完遂（1 往復 9〜17 秒）。
@@ -25,10 +29,21 @@ orrery ─ tmux ─ Codex CLI / Claude Code        (WSL2)
 ## 使い方
 
 ```bat
-pip install selenium pyperclip
-start.bat                      :: 既定: Edge 2 ウインドウ, http://127.0.0.1:8800
-python server.py --backend fake  :: ブラウザ無しで API の動きだけ見る
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+start.bat --windows 1
 ```
+
+最初は 1 ウインドウで起動し、**Bridge が開いた Edge** にサインインします。普段の Chrome や Edge の
+ログイン状態は引き継ぎません。コンソールに `http://127.0.0.1:8800/v1` が表示されたら接続できます。
+次回は `start.bat` をダブルクリックできます（既定は 2 ウインドウ）。仮想環境があれば自動で使います。
+ブラウザなしで API の動きだけを見る場合は `start.bat --backend fake` を使います。
+
+旧版からの更新時も `.venv\Scripts\python.exe -m pip install -r requirements.txt` を実行してください。
+古い Selenium は EdgeDriver の旧配布先を参照するため、4.35 以上が必要です。
+既定では `C:\Driver\edgedriver_win32\msedgedriver.exe` があれば使い、無ければ Selenium Manager で取得します。
+自動取得を利用できない環境では、Edge と版番号の先頭 3 項目が一致する
+[EdgeDriver](https://developer.microsoft.com/microsoft-edge/tools/webdriver/) を用意し、`driver_path` で指定してください。
 
 設定は `config.json`（`config.example.json` を写す）、環境変数 `COPILOT_BRIDGE_*`、引数の順に上書き。
 主な項目: `windows`（起動時に開くウインドウ数）、`max_windows`（足りないときに増やす上限）、`driver_path`（msedgedriver）、`chat_url`、`selectors`（UI 改定時に直す）。うまく動かないときは「動かなくなったとき」を見る。
@@ -38,7 +53,7 @@ python server.py --backend fake  :: ブラウザ無しで API の動きだけ見
 （`--profile-mode temp` / `bare` で固定もできる）。
 
 初回起動では各ウインドウが自分のプロファイルで Edge を開く。社内 SSO が通れば自動でログインする。
-通らなければ `login_timeout_sec`（既定 5 分）の間に手でログインする（2 回目以降は不要）。
+通らなければ `login_timeout_sec`（既定 5 分）の間に手でログインする。一時プロファイルでは再起動時にもサインインが必要になる。
 
 ### 動作確認（1 回質問する）
 
@@ -295,7 +310,7 @@ SSO の Cookie は専用プロファイルに残るので、初回だけ画面�
 python tools\verify.py
 ```
 
-- 「配布版（0.1.2）のままです」と出れば、プログラムは変わっていない
+- 「配布版（0.1.3）のままです」と出れば、プログラムは変わっていない
 - 書き換えられた・無い・増えた・文法が壊れたファイルがあれば、名前が出る（改行だけの違いは数えない）
 - 中継の起動時にも同じ確認をして、違いがあればコンソールに「注意: このフォルダのプログラムは、配布版と違います」と出す
   （`GET /status` の `program` にも入る）。プログラムを読み込めないほど壊れているときは、違うファイルを挙げて終わる
@@ -315,7 +330,8 @@ python tools\verify.py
 
 ### 「入力欄が見つかりません」と出る
 
-入力欄（`selectors.editor`。既定は `#m365-chat-editor-target-element`）が見つからないとき、中継は **いまの画面が何か** を
+入力欄（`selectors.editor`）の既定は、旧 ID `#m365-chat-editor-target-element` と、編集可能で
+`aria-label` に「Copilot」を含む `role="textbox"` の両方に対応しています。見つからないとき、中継は **いまの画面が何か** を
 調べて、原因ごとに違う文を出す。呼び出し元（agent-workbench）には、理由を表す短い語（`error.code`）で伝える。
 
 | 理由の語 | いまの画面 | すること |
@@ -328,7 +344,7 @@ python tools\verify.py
 
 - **入力欄は 3 段階で探す**（メインの画面 → その中の枠 iframe の順に、それぞれで）:
   1. 設定の入力欄 `selectors.editor`（`"#a, #b"` のように、候補をカンマで並べてもよい）
-  2. 5 秒たっても無く、画面が Copilot のチャット画面（`chat_url` と同じホスト）なら、代わりの入力欄
+  2. 5 秒たっても無く、画面が Copilot のチャット画面なら、代わりの入力欄
      `editor_fallbacks`（既定は `[role='textbox'][contenteditable='true']` など。上から順）
   3. それでも無ければ、画面の中から **入力欄らしい要素** を探す（`editor_guess`。既定は有効）。文字を打てる要素
      （`textarea` / `contenteditable` / `role="textbox"`）を、部品の内側（shadow DOM）まで探し、検索欄・メニュー・
@@ -336,8 +352,9 @@ python tools\verify.py
      「メッセージ」などを含むものを選ぶ
 
   2・3 を使ったときは、コンソールに「設定の入力欄 … が見つからないため、代わりに … を使います」と出るので、
-  `selectors.editor` を直す。サインイン画面など別のホストの画面では、2・3 は使わない（別の画面の入力欄に
-  打ち込まないため）。`"editor_fallbacks": []`・`"editor_guess": false` で無効にできる
+  `selectors.editor` を直す。`https://copilot.cloud.microsoft` と `https://m365.cloud.microsoft` の
+  `/home`・`/chat`・`/chat/…` の間の転送に対応し、サインイン画面や無関係なタブでは入力欄を探さない。
+  `"editor_fallbacks": []`・`"editor_guess": false` で代替探索を無効にできる
 - **送る途中で入力欄が無くなった**（別の画面になった・会話が消えた・案内が出た）: チャット画面を開き直し、会話を作り直して
   1 回だけやり直す。それでも無ければ、上の理由を付けて失敗を返す
 - **起動時にウインドウの 1 つが使えなくても、中継は終了しない**（0.1.1 までは中継ごと終了していた）。使えなかった
@@ -362,6 +379,8 @@ python tools\verify.py
 ## 実機での試験（プロジェクトの成否を決める）
 
 Windows + Edge + msedgedriver で、順に実行する。
+仮想環境を使う場合は、下の `python` を `.venv\Scripts\python.exe` に読み替える。
+`probe.py` はサーバと別のプロファイルで起動するため、ここでのサインインはサーバに引き継がれない。
 
 ```bat
 python tools\probe.py login --windows 2   :: SSO が通りウインドウが並ぶか

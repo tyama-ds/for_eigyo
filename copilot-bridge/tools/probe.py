@@ -30,6 +30,7 @@ for _stream in (sys.stdout, sys.stderr):  # Windows コンソールで出せな�
     except (AttributeError, ValueError):
         pass
 
+from bridge import pagecheck  # noqa: E402
 from bridge.config import load_config  # noqa: E402
 from bridge.edge import EdgeWorker  # noqa: E402
 from bridge.protocol import (  # noqa: E402
@@ -72,11 +73,16 @@ def code_word(n=6) -> str:
 
 def start_workers(cfg, n: int) -> list[EdgeWorker]:
     ws = [EdgeWorker(i, cfg) for i in range(n)]
-    for w in ws:
-        t0 = time.time()
-        w.start()
-        print(f"[{w.id}] 起動（{w.launch_mode}）・入力欄確認 {time.time() - t0:.0f}s  url={w.driver.current_url}",
-              file=sys.stderr)
+    try:
+        for w in ws:
+            t0 = time.time()
+            w.start()
+            print(f"[{w.id}] 起動（{w.launch_mode}）・入力欄確認 {time.time() - t0:.0f}s  "
+                  f"url={pagecheck.place(w.driver.current_url)}", file=sys.stderr)
+    except BaseException:
+        for w in ws:
+            w.close()
+        raise
     return ws
 
 
@@ -84,11 +90,14 @@ def start_workers(cfg, n: int) -> list[EdgeWorker]:
 
 def probe_login(cfg, a):
     ws = start_workers(cfg, a.windows)
-    print(json.dumps({"ok": True, "windows": len(ws), "launch_mode": [w.launch_mode for w in ws],
-                      "urls": [w.driver.current_url for w in ws]}, ensure_ascii=False))
-    input("ウインドウを確認したら Enter で閉じます > ")
-    for w in ws:
-        w.close()
+    try:
+        print(json.dumps({"ok": True, "windows": len(ws), "launch_mode": [w.launch_mode for w in ws],
+                          "urls": [pagecheck.place(w.driver.current_url) for w in ws]}, ensure_ascii=False))
+        if not cfg.headless:
+            input("ウインドウを確認したら Enter で閉じます > ")
+    finally:
+        for w in ws:
+            w.close()
 
 
 def probe_long(cfg, a):

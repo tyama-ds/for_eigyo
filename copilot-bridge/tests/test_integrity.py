@@ -28,7 +28,7 @@ class IntegrityTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, base, ignore_errors=True)
         target = base / "copilot-bridge"
         shutil.copytree(ROOT, target, ignore=shutil.ignore_patterns(
-            "__pycache__", "logs", "config.json", "tests", "tests_browser", "*.pyc"))
+            "__pycache__", ".venv", "logs", "config.json", "tests", "tests_browser", "*.pyc"))
         return target
 
     def test_the_list_of_fingerprints_is_current(self):
