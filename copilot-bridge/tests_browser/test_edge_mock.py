@@ -29,6 +29,15 @@ MOCK_URL = Path(__file__).with_name("copilot_mock.html").resolve().as_uri()
 BROWSER = os.environ.get("COPILOT_BRIDGE_TEST_BROWSER", "edge").lower()
 HEADLESS = os.environ.get("COPILOT_BRIDGE_TEST_HEADLESS", "") == "1"
 
+LIMIT_BANNER = (
+    '<section aria-label="1 日の上限に達しました"><h2>1 日の上限に達しました</h2>'
+    '<p>今すぐ使用量を増やすか、午前9:00 にもう一度ご確認ください</p></section>'
+)
+LIMIT_TOOLTIP = (
+    '<div role="tooltip" id="msa-metering-composer-tooltip_r_1h_">'
+    '1 日のチャット制限に達しました。プランをアップグレードして、より多くの Copilot 機能と使用状況を取得します。</div>'
+)
+
 
 class MockWorker(EdgeWorker):
     """起動だけ差し替える（Chrome 指定時）。操作は EdgeWorker のまま。"""
@@ -225,6 +234,67 @@ class EdgeMockTests(unittest.TestCase):
         w.driver.execute_script("editor.textContent = '書きかけの文章'")
         self._assert_unsafe(w, typed=True)
         self.assertEqual(w.driver.execute_script("return [window.inputs,editor.innerText]"), [0, "書きかけの文章"])
+
+    def _assert_usage_limit(self, w, *, enters=0):
+        with self.assertRaises(BridgeError) as caught:
+            w.send("上限の動作確認")
+        self.assertEqual(caught.exception.code, "usage_limit")
+        self.assertEqual(w.describe()["ui"]["editor"], "usage_limit")
+        self.assertEqual(w.driver.execute_script("return [window.enters, turn]"), [enters, 0])
+        return str(caught.exception)
+
+    def test_usage_limit_before_typing(self):
+        """入力欄がまだ有効でも、利用上限が出ていれば下書きを作らない。"""
+        w = self._mock_composer()
+        w.driver.execute_script("editor.insertAdjacentHTML('beforebegin', arguments[0])", LIMIT_BANNER)
+        self.assertIn("9:00", self._assert_usage_limit(w))
+        self.assertEqual(w.driver.execute_script("return [window.inputs, editor.textContent]"), [0, ""])
+
+    def test_usage_limit_with_disabled_editor(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            editor.setAttribute('aria-disabled', 'true');
+            editor.insertAdjacentHTML('afterend', arguments[0]);
+        """, LIMIT_TOOLTIP)
+        self._assert_usage_limit(w)
+        self.assertEqual(w.driver.execute_script("return [window.inputs, editor.textContent]"), [0, ""])
+
+    def test_usage_limit_between_typing_and_enter(self):
+        """入力後に欄が無効化された実機のケースを再現する。"""
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            const tooltip = arguments[0];
+            editor.addEventListener('input', () => {
+                editor.setAttribute('aria-disabled', 'true');
+                editor.insertAdjacentHTML('afterend', tooltip);
+            }, {once: true});
+        """, LIMIT_TOOLTIP)
+        self._assert_usage_limit(w)
+        self.assertGreater(w.driver.execute_script("return window.inputs"), 0)
+
+    def test_usage_limit_after_enter(self):
+        """送信後、回答の代わりに表示された上限を検出し、再送しない。"""
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            const banner = arguments[0];
+            editor.addEventListener('keydown', e => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                editor.insertAdjacentHTML('beforebegin', banner);
+            }, true);
+        """, LIMIT_BANNER)
+        self._assert_usage_limit(w, enters=1)
+
+    def test_usage_limit_words_in_conversation_do_not_block(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            document.getElementById('log').innerHTML =
+                '<div class="assistant-message"><div data-testid="chat-message-content">' +
+                arguments[0] + '</div></div>';
+        """, LIMIT_BANNER)
+        self.assertIn("turn=1", w.send("「1 日のチャット制限に達しました」という表示について教えてください"))
+        self.assertEqual(w.driver.execute_script("return [window.enters, turn]"), [1, 1])
 
     def test_shadow_editor_with_nearby_send_button(self):
         w = self._mock_composer()

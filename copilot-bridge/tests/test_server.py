@@ -762,6 +762,26 @@ class FallbackTests(ServerTestCase):
         cls.cfg.model_fallbacks = ["opus", "gpt"]
         cls.cfg.model_cooldown_sec = 600
 
+    def test_usage_limit_is_429_without_changing_models_or_retrying(self):
+        from bridge.pool import BridgeError
+
+        seen = []
+
+        def limited(text, worker):
+            seen.append(worker.models_selected[-1])
+            raise BridgeError("1 日の上限に達しました。午前9:00 にもう一度ご確認ください。", code="usage_limit")
+
+        FakeWorker.responder = staticmethod(limited)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post({"model": "opus", "messages": [{"role": "user", "content": "quota check"}]})
+        self.assertEqual(caught.exception.code, 429)
+        error = json.loads(caught.exception.read())["error"]
+        self.assertEqual(error["type"], "rate_limit_error")
+        self.assertEqual(error["code"], "usage_limit")
+        self.assertIn("午前9:00", error["message"])
+        self.assertEqual(seen, ["Claude Opus"])
+        self.assertNotIn("Claude Opus", self.get("/status")["cooldown"])
+
     def test_stalled_model_falls_back_and_cools_down(self):
         from bridge.pool import ModelStalled
 

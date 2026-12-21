@@ -19,6 +19,7 @@ import time
 from . import controls, pagecheck
 from .editor import CHECK_TARGET_JS, FIND_EDITOR_JS
 from .pool import BridgeError, ChatLost, ModelStalled, Worker, WorkerPool, WorkerRestarted
+from .quota import QUOTA_JS
 from .selector_cache import SelectorCache
 
 THROTTLE_FLAGS = [
@@ -34,6 +35,10 @@ THROTTLE_FLAGS = [
 FALLBACK_AFTER_SEC = 5.0
 # 入力欄を待っている間、この秒数ごとに、いまの画面が何かをコンソールへ出す
 WAIT_NOTICE_SEC = 20.0
+# 実機では上限の案内が入力欄より数秒遅れ、Edge の初回起動ではさらに遅れる。
+# 新しい会話を開くときに限り、下記の時間内で確認する。既存会話の続きでは待たない。
+USAGE_NOTICE_WAIT_SEC = 4.0
+STARTUP_NOTICE_WAIT_SEC = 10.0
 
 # 入力欄が無いときに、画面の題名・入力できそうな要素・案内（ダイアログ）を集める。本文は読まない
 _PAGE_FACTS_JS = """
@@ -113,7 +118,24 @@ class EdgeWorker(Worker):
 
     def _unsafe(self, reason: str):
         self._ui["editor"] = "unsafe_editor"
-        raise BridgeError(f"{self.id}: {reason}。誤送信を防ぐため送信を中止しました", code="unsafe_editor")
+        self._ui.pop("retry_at", None)
+        self.error = f"{self.id}: {reason}。誤送信を防ぐため送信を中止しました"
+        raise BridgeError(self.error, code="unsafe_editor")
+
+    def _check_usage_limit(self) -> None:
+        """現在の Copilot 画面の案内を確認する。上限はモデルの切り替えや再送で解決しない。"""
+        info = self.driver.execute_script(QUOTA_JS)
+        if not isinstance(info, dict) or info.get("state") != "usage_limit":
+            return
+        retry = info.get("retry") or ""
+        self._ui["editor"] = "usage_limit"
+        self._ui.pop("retry_at", None)
+        message = f"{self.id}: Copilot の1日のチャット利用上限に達しました。"
+        if retry:
+            self._ui["retry_at"] = retry
+            message += f"画面の案内では {retry} にもう一度ご確認ください。"
+        self.error = message
+        raise BridgeError(message, code="usage_limit")
 
     def _controls(self, role: str) -> list:
         url = _safe_url(self.driver)
@@ -133,6 +155,20 @@ class EdgeWorker(Worker):
         if candidate and elements:
             self._proposals[role] = (url, candidate)
         return elements
+
+    def _wait_usage_notice(self, seconds: float) -> None:
+        """読み込み中の入力欄の状態だけで判断せず、遅れて表示される上限通知を確認する。"""
+        url = _safe_url(self.driver)
+        if not pagecheck.on_chat_host(url, self.cfg.chat_url):
+            return
+        wait = seconds if pagecheck.host(url) in pagecheck.COPILOT_HOSTS else 0
+        deadline = time.monotonic() + wait
+        self._check_usage_limit()
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            if _safe_url(self.driver) != url:
+                break
+            self._check_usage_limit()
 
     def _diagnose(self) -> None:
         """ホームの診断は読み取りだけ。送信後に現れる部品は未確認として扱う。"""
@@ -272,6 +308,9 @@ class EdgeWorker(Worker):
             try:
                 el = self._scan_editors(fallback)
                 if el is not None:
+                    # 上限解除・サインイン完了後に以前の診断を残さない。
+                    self._ui.pop("retry_at", None)
+                    self.error = ""
                     return el
                 self._focus_chat_window(check_editor=True, fallback=fallback)
             except BridgeError:
@@ -321,6 +360,7 @@ class EdgeWorker(Worker):
 
     def _find_editor_here(self, fallback: bool = False):
         url = _safe_url(self.driver)
+        self._check_usage_limit()
         learned = self._cache.get(url, "editor") if self.cfg.editor_guess or self.cfg.editor_fallbacks else ""
         got = self.driver.execute_script(FIND_EDITOR_JS, self.sel["editor"], learned,
                                          self.cfg.editor_fallbacks or [], self.cfg.editor_guess, fallback)
@@ -635,9 +675,15 @@ class EdgeWorker(Worker):
                 self._log(f"会話を削除できませんでした: {why}")
         self.chat_turns = 0
         self._navigate_chat(self.cfg.chat_url)
+        notice_wait = STARTUP_NOTICE_WAIT_SEC if timeout is not None else USAGE_NOTICE_WAIT_SEC
         try:
             self._editor(timeout or 60.0)
-        except BridgeError:
+        except BridgeError as exc:
+            if exc.code == "unsafe_editor":
+                # 読み込み中だけ複数の枠に入力欄が見える場合も、上限の表示を先に確認する。
+                # 案内が無ければ元の安全確認エラーを維持し、別の欄に送信しない。
+                self.driver.switch_to.default_content()
+                self._wait_usage_notice(2.0 + notice_wait)
             raise
         except Exception as e:  # noqa: BLE001
             msg = str(e).splitlines()[0] if str(e) else type(e).__name__
@@ -646,6 +692,7 @@ class EdgeWorker(Worker):
         # 読み込み直後にページが自分でタブを開き直すことがあるので、少し待ってもう一度 Copilot のタブへ寄せる
         time.sleep(2.0)
         self._focus_chat_window()
+        self._wait_usage_notice(notice_wait)
         self._diagnose()
         if model:
             done, why = self.select_model(model)
@@ -679,10 +726,13 @@ class EdgeWorker(Worker):
             self._focus_chat_window()
             deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline and not self._controls("copy_button"):
+                self._check_usage_limit()
                 time.sleep(0.5)
             here = self.driver.current_url
             shown = len(self._controls("copy_button"))
         except Exception as e:  # noqa: BLE001
+            if isinstance(e, BridgeError) and e.code == "usage_limit":
+                raise
             self._log(f"前の会話を開けませんでした: {e}")
             return False
         if not _same_page(here, address) or shown == 0:
@@ -704,6 +754,7 @@ class EdgeWorker(Worker):
         errors = []
         for mode in self.INPUT_ORDER.get(self.cfg.input_mode, self.INPUT_ORDER["auto"]):
             try:
+                self._check_usage_limit()
                 if not self.driver.execute_script(
                         "return arguments[0].getRootNode().activeElement === arguments[0]", editor):
                     self._unsafe("入力欄にフォーカスがありません")
@@ -797,6 +848,9 @@ class EdgeWorker(Worker):
                     # ボタンが両方消えても、生成の一時停止だけでは完了と判定しない。
                     rows = self._controls("response")[old_nodes:]
                     content = (rows[-1].get_attribute("innerText") or "").strip() if rows else ""
+                    # 最後の1回の正常な回答と、次回分の上限表示が同時に出ることもある。
+                    if not content:
+                        self._check_usage_limit()
                     complete = rows and self.driver.execute_script(
                         "const e=arguments[0]; return !e.closest('[aria-busy=true],[data-is-streaming=true]') && "
                         "!!e.closest('[data-is-streaming=false],[data-status=complete],[data-status=completed],"
@@ -931,6 +985,8 @@ class EdgeWorker(Worker):
                 break
             time.sleep(0.25)
         reply = (self._read_last_reply(before, old_nodes) or "").strip()
+        if not reply:
+            self._check_usage_limit()
         self._log(f"回答 {len(reply)} 文字（{time.monotonic() - t0:.0f} 秒）")
         self.turns += 1
         self.chat_turns += 1
@@ -938,6 +994,7 @@ class EdgeWorker(Worker):
             raise ModelStalled(f"{self.id}: 回答を読み取れませんでした（コピーボタン/DOM とも空）")
         for phrase in self.cfg.error_phrases:
             if phrase and phrase in reply:
+                self._check_usage_limit()
                 self.error = phrase
                 raise ModelStalled(f"{self.id}: Copilot が制限・障害を返しました（{phrase}）")
         here = _safe_url(self.driver)

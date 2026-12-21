@@ -80,11 +80,14 @@ class Driver:
         self.switch_to = types.SimpleNamespace(default_content=lambda: None, frame=lambda fr: None,
                                                window=lambda handle: None)
         self.after_get = {}
+        self.quota = None
 
     def find_elements(self, by, selector):
         return list(self.elements.get(selector, []))
 
     def execute_script(self, script, *args):
+        if script is edge.QUOTA_JS:
+            return self.quota
         if script == "return window.location.href":
             return self.current_url
         if script is edge._PAGE_FACTS_JS:
@@ -179,6 +182,74 @@ class EdgeCase(unittest.TestCase):
 
 
 class EditorTests(EdgeCase):
+    def delayed_limit(self, driver):
+        start = self.clock.now
+        original = driver.execute_script
+
+        def delayed(script, *args):
+            if script is edge.QUOTA_JS and self.clock.now - start >= 3.5:
+                return {"state": "usage_limit", "retry": "午前9:00"}
+            return original(script, *args)
+
+        return patch.object(driver, "execute_script", side_effect=delayed)
+
+    def test_early_ambiguity_does_not_hide_late_limit_or_allow_send(self):
+        boxes = [Element("first"), Element("second")]
+        driver = Driver(elements={EDITOR: boxes})
+        w = self.worker(driver)
+        with self.delayed_limit(driver):
+            with self.assertRaises(BridgeError) as caught:
+                w.new_chat()
+            self.assertEqual(caught.exception.code, "usage_limit")
+        with self.assertRaises(BridgeError) as caught:
+            w.new_chat()
+        self.assertEqual(caught.exception.code, "unsafe_editor")
+        self.assertFalse(any(box.clicks or box.keys for box in boxes))
+
+    def test_late_usage_notice_wins_over_an_initially_editable_composer(self):
+        box = Element("ready")
+        driver = Driver(elements={EDITOR: [box]})
+        w = self.worker(driver)
+        with self.delayed_limit(driver), self.assertRaises(BridgeError) as caught:
+            w.new_chat()
+        self.assertEqual(caught.exception.code, "usage_limit")
+        self.assertEqual(w.describe()["ui"]["retry_at"], "午前9:00")
+        self.assertEqual(box.clicks, 0)
+        self.assertEqual(box.keys, [])
+
+    def test_daily_limit_before_startup_and_recovery_without_restart(self):
+        box = Element("editor", enabled=False)
+        driver = Driver(elements={EDITOR: [box]})
+        driver.quota = {"state": "usage_limit", "retry": "午前9:00"}
+        w = self.worker(driver)
+        w.error = "以前のサインインエラー"
+        with patch.object(w, "start", side_effect=w.new_chat):
+            self.assertEqual(WorkerPool([w]).start_all(), [])
+        self.assertEqual(self.clock.now, 1000.0)
+        status = w.describe()
+        self.assertEqual(status["ui"]["editor"], "usage_limit")
+        self.assertEqual(status["ui"]["retry_at"], "午前9:00")
+        self.assertIn("午前9:00", status["error"])
+        self.assertEqual(box.clicks, 0)
+        self.assertEqual(box.keys, [])
+        driver.quota = None
+        box.enabled = True
+        w.new_chat()
+        status = w.describe()
+        self.assertEqual(status["ui"]["editor"], "configured")
+        self.assertNotIn("retry_at", status["ui"])
+        self.assertEqual(status["error"], "")
+
+    def test_quota_when_opening_previous_chat_must_not_fall_back_to_new_chat(self):
+        driver = Driver()
+        driver.quota = {"state": "usage_limit", "retry": ""}
+        w = self.worker(driver)
+        with self.assertRaises(BridgeError) as caught:
+            w.open_chat("https://copilot.cloud.microsoft/chat/old")
+        self.assertEqual(caught.exception.code, "usage_limit")
+        self.assertNotIn("retry_at", w.describe()["ui"])
+        self.assertEqual(len(driver.opened), 1)
+
     def test_legacy_url_redirects_to_home_and_finds_fallback(self):
         box = Element("home")
         driver = Driver(elements={TEXTBOX: [box]})
