@@ -75,6 +75,7 @@ class Driver:
         self.current_row = current_row
         self.guess = None   # 「入力欄らしい要素」を探す処理の結果（画面の代わり）
         self.window_handles = ["only"]
+        self.current_window_handle = "only"
         self.opened = []
         self.switch_to = types.SimpleNamespace(default_content=lambda: None, frame=lambda fr: None,
                                                window=lambda handle: None)
@@ -84,12 +85,34 @@ class Driver:
         return list(self.elements.get(selector, []))
 
     def execute_script(self, script, *args):
+        if script == "return window.location.href":
+            return self.current_url
         if script is edge._PAGE_FACTS_JS:
             return self.facts
         if script is edge._IS_CURRENT_ROW_JS:
             return self.current_row
-        if script is edge._GUESS_EDITOR_JS:
-            return self.guess
+        if script is edge.FIND_EDITOR_JS:
+            primary, learned, fallbacks, guess, allow = args
+            candidates = [(primary, "configured"), (learned, "learned")]
+            if allow:
+                candidates.extend((s, "discovered") for s in fallbacks)
+            for selector, source in candidates:
+                if not selector:
+                    continue
+                try:
+                    matches = [e for e in self.find_elements("css", selector) if e.is_displayed() and e.is_enabled()]
+                except ValueError:
+                    continue
+                if len(matches) > 1:
+                    return {"state": "ambiguous"}
+                if matches:
+                    return {"element": matches[0], "source": source, "selector": selector}
+            if allow and guess and self.guess:
+                ident = self.guess["id"]
+                return dict(self.guess, source="discovered", learn=f'span[id="{ident}"]' if ident else "")
+            return {"state": "missing"}
+        if script is edge.CHECK_TARGET_JS:
+            return {"url": self.current_url, "connected": True, "focused": True, "text": ""}
         return None
 
     def get(self, url):
@@ -133,7 +156,9 @@ class EdgeCase(unittest.TestCase):
         self.clock = Clock()
         self.real_time = edge.time
         edge.time = self.clock
-        self.cfg = Config(backend="edge", chat_url=CHAT)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cfg = Config(backend="edge", chat_url=CHAT, profile_dir=tmp.name)
         self.logs = []
 
     def tearDown(self):
@@ -301,7 +326,7 @@ class EditorTests(EdgeCase):
         w = self.worker(driver)
         self.assertIs(w._editor(30.0), box)
         self.assertGreaterEqual(self.clock.now - 1000.0, edge.FALLBACK_AFTER_SEC)
-        self.assertEqual(w.editor_selector, "[id='composer-1']")
+        self.assertEqual(w.editor_selector, 'span[id="composer-1"]')
         self.assertEqual(len(self.logs), 1)
         self.assertIn("入力欄らしい要素 span#composer-1[role=textbox]（メッセージを入力）", self.logs[0])
         self.assertIn("selectors.editor", self.logs[0])
@@ -345,11 +370,93 @@ class EditorTests(EdgeCase):
 
 
 class SendTests(EdgeCase):
+    def test_redirect_while_reading_is_not_a_model_failure(self):
+        w = self.worker(Driver(url=HOME))
+        w.driver.execute_script = lambda code, *args: SIGN_IN
+        with self.assertRaises(BridgeError) as caught:
+            w._controls("stop_button")
+        self.assertEqual(caught.exception.code, "sign_in_required")
+        self.assertNotIsInstance(caught.exception, edge.ModelStalled)
+        self.assertNotIn("login_hint", str(caught.exception))
+
+    def test_startup_diagnostics_do_not_send_or_learn(self):
+        box = Element("home")
+        w = self.worker(Driver(elements={EDITOR: [box]}))
+
+        def find(driver, role, configured, learned):
+            if role == "model_button":
+                return [Element()], "discovered", 'button[id="model"]'
+            return [], "missing", ""
+
+        with patch.object(edge.controls, "discover", side_effect=find):
+            w.new_chat()
+        ui = w.describe()["ui"]
+        self.assertEqual(ui["editor"], "configured")
+        self.assertEqual(ui["model_button"], "discovered")
+        self.assertEqual([ui[k] for k in ("copy_button", "stop_button", "response")], ["pending"] * 3)
+        self.assertEqual((box.clicks, box.keys), (0, []))
+        self.assertFalse(w._cache.path.exists())
+        self.assertNotIn('button[id="model"]', ui.values())
+
+    def test_recheck_rejects_changed_page_focus_content_or_existing_draft(self):
+        box = Element()
+        driver = Driver(url=HOME, elements={EDITOR: [box]})
+        w = self.worker(driver)
+        script = driver.execute_script
+        for url, handle, connected, focused, text, expected in (
+                (SIGN_IN, "only", True, True, "", None),
+                (HOME, "other", True, True, "", None),
+                (HOME, "only", True, True, "private-draft", None),
+                (HOME, "only", False, True, "test", "test"),
+                (HOME, "only", True, False, "test", "test"),
+                (HOME, "only", True, True, "違う本文", "test")):
+            driver.current_url, driver.current_window_handle = url, handle
+            state = {"url": url, "connected": connected, "focused": focused, "text": text}
+            driver.execute_script = lambda code, *args: state if code == edge.CHECK_TARGET_JS else script(code, *args)
+            with self.subTest(state=state, handle=handle), self.assertRaises(BridgeError) as caught:
+                w._check_target(box, HOME, "only", expected)
+            self.assertEqual(caught.exception.code, "unsafe_editor")
+            self.assertNotIsInstance(caught.exception, WorkerRestarted)
+            self.assertNotIn("private-draft", str(caught.exception))
+        self.assertEqual(box.keys, [])
+
+    def test_another_chat_in_the_same_tab_is_rejected_before_typing(self):
+        box = Element()
+        w = self.worker(Driver(url=HOME, elements={EDITOR: [box]}))
+        w._conversation_target = ("https://copilot.cloud.microsoft/chat/original", "only")
+        with self.assertRaises(BridgeError) as caught:
+            w.send("別の会話には送らない")
+        self.assertEqual(caught.exception.code, "unsafe_editor")
+        self.assertEqual((box.clicks, box.keys), (0, []))
+
+    def test_learning_requires_a_successful_fresh_reply(self):
+        from unittest.mock import Mock
+
+        for result in ("", "問題が発生しました", "正常な回答"):
+            w = self.worker(Driver(url=HOME))
+            w._check_target = Mock()
+            w._type = Mock(return_value="js")
+            w._wait_done = Mock()
+            w._controls = Mock(return_value=[])
+            w._read_last_reply = Mock(return_value=result)
+
+            def locate(timeout):
+                w._proposals["editor"] = (HOME, 'span[data-testid="new-composer"]')
+                return Element()
+
+            w._editor = locate
+            if result == "正常な回答":
+                self.assertEqual(w.send("check"), result)
+                self.assertEqual(w._cache.get(HOME, "editor"), 'span[data-testid="new-composer"]')
+            else:
+                with self.assertRaises(edge.ModelStalled):
+                    w.send("check")
+                self.assertFalse(w._cache.path.exists())
+
     def test_clipboard_clear_failure_never_returns_previous_clip(self):
         from unittest.mock import Mock, patch
         w = self.worker(Driver(url=CHAT), read_mode='clipboard')
-        w.driver = Mock()
-        w.driver.find_elements.return_value = [Mock()]
+        w._controls = Mock(return_value=[Mock()])
         with patch.object(edge, '_clipboard_read', return_value='unrelated'), \
                 patch.object(edge, '_clipboard_write', return_value=False), \
                 patch.object(w, '_read_last_reply_dom', return_value='new'):
@@ -367,8 +474,8 @@ class SendTests(EdgeCase):
                     old, new = Mock(), Mock()
                     old.get_attribute.return_value = new.get_attribute.return_value = 'same'
                     rows = [old]
-                    w.driver = Mock()
-                    w.driver.find_elements.side_effect = lambda by, sel: rows if sel == w.sel['response'] else []
+                    w._check_target = Mock()
+                    w._controls = Mock(side_effect=lambda role: rows if role == "response" else [])
                     w._wait_done = Mock(side_effect=lambda *args: rows.append(new) if appended else None)
                     if appended:
                         self.assertEqual(w._send('next'), 'same')

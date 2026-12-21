@@ -157,10 +157,10 @@ class Config:
     # 設定の入力欄（selectors.editor）が Copilot のチャット画面に無いときに、代わりに探す入力欄（CSS。上から順）。
     # Copilot の画面の作りが変わっても、selectors.editor を直すまで動かせるようにする。空にすると代わりを探さない
     editor_fallbacks: list = field(default_factory=lambda: list(DEFAULT_EDITOR_FALLBACKS))
-    # それでも無いとき、画面の中から「入力欄らしい要素」を探して使う（文字を打てる要素のうち、検索欄・メニュー・
-    # 案内の中のものを除き、幅が広く、画面の下の方にあり、名前に「メッセージ」などを含むものを選ぶ。部品の内側
-    # （shadow DOM）も探す）。チャット画面と同じホストの画面でだけ使う。false で無効
+    # 編集可能でチャット用と分かる要素を、開いた Shadow DOM も含めて探す。候補が複数なら送信しない。
     editor_guess: bool = True
+    # 送受信が成立した画面に限り、安定した識別子をプロファイル置き場に保存する。
+    selector_learning: bool = True
     error_phrases: list = field(default_factory=lambda: list(DEFAULT_ERROR_PHRASES))
 
     def resolved_profile_dir(self) -> Path:

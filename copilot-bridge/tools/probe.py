@@ -92,7 +92,8 @@ def probe_login(cfg, a):
     ws = start_workers(cfg, a.windows)
     try:
         print(json.dumps({"ok": True, "windows": len(ws), "launch_mode": [w.launch_mode for w in ws],
-                          "urls": [pagecheck.place(w.driver.current_url) for w in ws]}, ensure_ascii=False))
+                          "urls": [pagecheck.place(w.driver.current_url) for w in ws],
+                          "ui": [w.describe()["ui"] for w in ws]}, ensure_ascii=False))
         if not cfg.headless:
             input("ウインドウを確認したら Enter で閉じます > ")
     finally:
@@ -265,7 +266,7 @@ def probe_models(cfg, a):
     out = {"current": "", "menu_items": [], "button_aria_label": "", "switch": {}}
     try:
         out["current"] = w.current_model_label()
-        btn = w._find(cfg.selectors.get("model_button", ""), 5.0)
+        btn = w._model_button(5.0)
         if btn is None:
             out["error"] = "モデル選択ボタン（selectors.model_button）が見つからない。画面のボタンの aria-label を教えてください"
         else:

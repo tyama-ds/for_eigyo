@@ -288,6 +288,22 @@ class FailureReasonTests(ServerTestCase):
         self.assertEqual(error["type"], "server_error")
         self.assertIn("サインイン画面", error["message"])
 
+    def test_unsafe_editor_stops_without_retrying(self):
+        from bridge.pool import BridgeError
+
+        sent = []
+
+        def refuse(text, worker):
+            sent.append(worker.id)
+            raise BridgeError("送信を中止しました", code="unsafe_editor")
+
+        FakeWorker.responder = staticmethod(refuse)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post({"messages": [{"role": "user", "content": "送信テスト"}]})
+        self.assertEqual(caught.exception.code, 503)
+        self.assertEqual(json.loads(caught.exception.read())["error"]["code"], "unsafe_editor")
+        self.assertEqual(len(sent), 1)
+
     def test_a_failure_without_a_reason_word_keeps_the_status(self):
         from bridge.pool import BridgeError
 

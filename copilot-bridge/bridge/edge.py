@@ -9,15 +9,17 @@
 - 回答のコピーは ``clipboard_lock`` で全ウインドウ横断の順番待ちにし、取り違えを防ぐ
 - 背後のウインドウが省電力で遅くならないよう起動オプションを付ける
 
-セレクタは config の ``selectors`` で差し替えられる（UI 改定への対応はそこだけ）。
+設定、成功した画面から保存した候補、現在の画面の役割やラベルを使って操作対象を確認する。
 """
 
 from __future__ import annotations
 
 import time
 
-from . import pagecheck
+from . import controls, pagecheck
+from .editor import CHECK_TARGET_JS, FIND_EDITOR_JS
 from .pool import BridgeError, ChatLost, ModelStalled, Worker, WorkerPool, WorkerRestarted
+from .selector_cache import SelectorCache
 
 THROTTLE_FLAGS = [
     "--disable-background-timer-throttling",
@@ -52,61 +54,6 @@ for (var j = 0; j < boxes.length && out.dialogs.length < 2; j++) {
   out.dialogs.push((b.getAttribute('aria-label') || (head && head.innerText) || '').slice(0, 40));
 }
 return out;
-"""
-
-# 設定の入力欄も代わりの入力欄も無いときに、画面の中から「入力欄らしい要素」を 1 つ選ぶ。
-# 文字を打てる要素（textarea / contenteditable / role=textbox）を、部品の内側（開いた shadow DOM）まで探し、
-# 検索欄・メニュー・案内（ダイアログ）・見出し部分の中のものと、小さすぎるもの・見えないものを除く。
-# 残りから、幅が広い・画面の下の方にある・名前に「メッセージ」などを含むものを選ぶ。本文は読まない
-_GUESS_EDITOR_JS = r"""
-var want = /メッセージ|質問|入力|Copilot|message|ask|prompt|chat/i;
-function editable(e) {
-  if (!e.getAttribute) return false;
-  if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled;
-  if (e.tagName === 'INPUT') return false;
-  var ce = e.getAttribute('contenteditable');
-  if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
-  return e.getAttribute('role') === 'textbox' && e.getAttribute('aria-readonly') !== 'true'
-      && e.getAttribute('aria-disabled') !== 'true';
-}
-function walk(root, out, depth) {
-  var all = root.querySelectorAll('*');
-  for (var i = 0; i < all.length && out.length < 200; i++) {
-    var e = all[i];
-    if (editable(e)) out.push(e);
-    if (e.shadowRoot && depth < 6) walk(e.shadowRoot, out, depth + 1);
-  }
-}
-function outside(e) {
-  // 検索欄・メニュー・案内・見出し部分の中か（部品の境界 shadow DOM をまたいで親をたどる）
-  for (var n = e; n; n = n.parentNode || n.host) {
-    if (n.nodeType !== 1) continue;
-    var role = n.getAttribute('role') || '', tag = n.tagName;
-    if (role === 'search' || role === 'dialog' || role === 'alertdialog' || role === 'menu' || role === 'navigation'
-        || tag === 'NAV' || tag === 'HEADER') return true;
-  }
-  return false;
-}
-var found = [];
-walk(document, found, 0);
-var best = null, bestScore = -1;
-for (var i = 0; i < found.length; i++) {
-  var e = found[i], r = e.getBoundingClientRect();
-  if (r.width < 40 || r.height < 8) continue;
-  var style = window.getComputedStyle(e);
-  if (style.visibility === 'hidden' || style.display === 'none') continue;
-  if (outside(e)) continue;
-  var p = e.parentElement, nested = false;
-  for (; p; p = p.parentElement) { if (editable(p)) { nested = true; break; } }
-  if (nested) continue;   // 入力欄の中の入力欄は、外側を使う
-  var label = [e.getAttribute('aria-label'), e.getAttribute('placeholder'), e.getAttribute('data-placeholder'),
-               e.getAttribute('aria-placeholder'), e.id].join(' ');
-  var score = r.width + Math.max(0, r.top) + (want.test(label) ? 2000 : 0);
-  if (score > bestScore) { best = e; bestScore = score; }
-}
-if (!best) return null;
-return {element: best, tag: best.tagName.toLowerCase(), id: best.id || '', role: best.getAttribute('role') || '',
-        label: (best.getAttribute('aria-label') || best.getAttribute('placeholder') || '').slice(0, 30)};
 """
 
 # 会話一覧の行が「いま開いている会話」の行かを確かめる（そうだと分からない行は、削除しない）
@@ -154,6 +101,69 @@ class EdgeWorker(Worker):
         self.current_model = ""   # 画面で選んだモデルの表示名
         self.clipboard_lock = clipboard_lock or WorkerPool.clipboard_lock
         self.sel = cfg.selectors
+        self._cache = SelectorCache(cfg.resolved_profile_dir() / "selectors.json" if cfg.selector_learning else None)
+        self._ui = dict.fromkeys(("editor", "model_button", "stop_button", "copy_button", "response"), "pending")
+        self._ui["learning"] = "enabled" if cfg.selector_learning else "off"
+        self._proposals = {}
+        self._conversation_target = None
+
+    def describe(self) -> dict:
+        # /status は別のスレッドから呼ばれる。この場でブラウザや会話の本文には触らない。
+        return {**super().describe(), "ui": self._ui.copy()}
+
+    def _unsafe(self, reason: str):
+        self._ui["editor"] = "unsafe_editor"
+        raise BridgeError(f"{self.id}: {reason}。誤送信を防ぐため送信を中止しました", code="unsafe_editor")
+
+    def _controls(self, role: str) -> list:
+        url = _safe_url(self.driver)
+        for location in (url, self.driver.execute_script("return window.location.href")):
+            if not pagecheck.on_chat_host(location, self.cfg.chat_url):
+                code = pagecheck.kind(url=location, title="", chat_url=self.cfg.chat_url)
+                self._ui[role] = self._ui["editor"] = code
+                raise BridgeError(f"{self.id}: チャット画面を確認できません（{pagecheck.place(location)}）", code=code)
+        elements, source, candidate = controls.discover(
+            self.driver, role, self.sel.get(role, ""), self._cache.get(url, role))
+        if role == "stop_button" and source == "missing" and self._ui[role] == "ambiguous":
+            self._ui[role] = "pending"
+        elif source != "missing" or role != "stop_button":
+            self._ui[role] = source
+        if elements:
+            self._proposals.pop(role, None)
+        if candidate and elements:
+            self._proposals[role] = (url, candidate)
+        return elements
+
+    def _diagnose(self) -> None:
+        """ホームの診断は読み取りだけ。送信後に現れる部品は未確認として扱う。"""
+        for role in ("model_button", "stop_button", "copy_button", "response"):
+            self._ui[role] = "pending"
+            try:
+                self._controls(role)
+            except BridgeError:
+                raise
+            except Exception as exc:  # 任意のボタンが未対応でも入力欄の確認結果は残す
+                if _is_disconnect(str(exc)):
+                    raise
+                self._ui[role] = "unavailable"
+            if role != "model_button" and self._ui[role] == "missing":
+                self._ui[role] = "pending"
+        self._log("画面診断 " + " ".join(f"{key}={value}" for key, value in self._ui.items()))
+
+    def _remember(self, roles) -> None:
+        if not self.cfg.selector_learning:
+            return
+        by_url = {}
+        for role in roles:
+            if role in self._proposals:
+                url, selector = self._proposals[role]
+                by_url.setdefault(url, {})[role] = selector
+        for url, selectors in by_url.items():
+            if not self._cache.remember(url, selectors):
+                self._ui["learning"] = "write_failed"
+                self._log("入力欄やボタンの識別子を保存できませんでした。今回はそのまま続けます")
+                return
+            self._ui["learning"] = "saved"
 
     # ---------------------------------------------------------------- 起動
     def _launch(self, mode: str):
@@ -255,113 +265,110 @@ class EdgeWorker(Worker):
 
     # ---------------------------------------------------------------- 画面操作
     def _editor(self, timeout: float):
-        """入力欄を探す。メイン文書に無ければ iframe の中も順に探し、見つかった枠に切り替えたまま返す。
-
-        設定の入力欄（selectors.editor）がしばらく見つからず、画面が Copilot のチャット画面なら、代わりの
-        入力欄（editor_fallbacks）も探す。Copilot の画面の作りが変わっても、設定を直すまで動かせるようにする。
-        時間切れのときは、いまの画面が何か（サインイン画面・別の画面・作りが変わった）を調べて知らせる。
-        """
-        from selenium.webdriver.common.by import By
-
-        started = time.monotonic()
-        deadline = started + timeout
-        noticed = started
-        last_err = "見つからない"
+        """サインインを待ち、設定・学習済み・代替の順に安全な入力先を探す。"""
+        started = noticed = time.monotonic()
         while True:
+            fallback = time.monotonic() - started >= FALLBACK_AFTER_SEC
             try:
-                self.driver.switch_to.default_content()
-                on_chat = pagecheck.on_chat_host(_safe_url(self.driver), self.cfg.chat_url)
-                fallback = (time.monotonic() - started >= FALLBACK_AFTER_SEC
-                            and bool(self.cfg.editor_fallbacks or self.cfg.editor_guess))
-                el = self._find_editor_here(fallback) if on_chat else None
+                el = self._scan_editors(fallback)
                 if el is not None:
                     return el
-                frames = self.driver.find_elements(By.CSS_SELECTOR, "iframe") if on_chat else []
-                for i, fr in enumerate(frames):
-                    try:
-                        self.driver.switch_to.default_content()
-                        self.driver.switch_to.frame(fr)
-                        # Selenium の current_url は枠の外を指す。埋め込まれた認証画面は対象外。
-                        frame_url = self.driver.execute_script("return window.location.href")
-                        if not pagecheck.on_chat_host(frame_url, self.cfg.chat_url):
-                            continue
-                        el = self._find_editor_here(fallback)
-                        if el is not None:
-                            if not getattr(self, "_in_frame_logged", False):
-                                self._log(f"入力欄は iframe[{i}] の中にあります（枠に切り替えて操作）")
-                                self._in_frame_logged = True
-                            return el
-                    except Exception as e:  # noqa: BLE001
-                        last_err = str(e).splitlines()[0] if str(e) else type(e).__name__
-                        if _is_disconnect(last_err):
-                            raise
-                self.driver.switch_to.default_content()
-                # 認証後に元のタブを残したまま、別タブに入力欄が現れることがある。
                 self._focus_chat_window(check_editor=True, fallback=fallback)
-            except Exception as e:  # noqa: BLE001
-                last_err = str(e).splitlines()[0] if str(e) else type(e).__name__
-                if _is_disconnect(last_err):
+            except BridgeError:
+                raise
+            except Exception as exc:
+                if _is_disconnect(str(exc)):
                     raise
             now = time.monotonic()
-            if now > deadline:
+            if now > started + timeout:
                 what, text = self._page_state()
+                self._ui["editor"] = what
                 raise EditorMissing(f"{text}（{timeout:.0f} 秒待ちました）", what)
             if now - noticed >= WAIT_NOTICE_SEC:
                 noticed = now
-                self._log(f"入力欄を待っています（残り {max(0, deadline - now):.0f} 秒）: {self._page_state()[1]}")
+                self._log(f"入力欄を待っています（残り {max(0, started + timeout - now):.0f} 秒）: {self._page_state()[1]}")
             time.sleep(1.0)
 
-    def _find_editor_here(self, fallback: bool = False):
-        """いまの枠で、入力欄を 1 つ返す（無ければ None）。fallback なら、代わりの入力欄も順に探す。"""
+    def _scan_editors(self, fallback: bool):
+        """メイン文書と許可した枠を通して 1 つだけなら、その枠で返す。"""
         from selenium.webdriver.common.by import By
 
-        selectors = [self.sel["editor"]]
-        if fallback:
-            selectors += [str(x) for x in (self.cfg.editor_fallbacks or []) if x and x != self.sel["editor"]]
-        for index, selector in enumerate(selectors):
-            try:
-                found = self.driver.find_elements(By.CSS_SELECTOR, selector)
-            except Exception as e:  # noqa: BLE001
-                if index == 0 or _is_disconnect(str(e)):
-                    raise
-                continue   # 代わりのセレクタの書き方が悪いだけなら、次を試す
-            for el in found:
-                try:
-                    if el.is_displayed() and el.is_enabled():
-                        self._note_editor(selector, index > 0)
-                        return el
-                except Exception:  # noqa: BLE001
-                    continue
-        return self._guess_editor_here() if fallback and self.cfg.editor_guess else None
+        self.driver.switch_to.default_content()
+        if not pagecheck.on_chat_host(_safe_url(self.driver), self.cfg.chat_url):
+            return None
+        self._weak_editor = False
+        chosen = self._find_editor_here(fallback)
+        chosen_frame = None
+        frames = self.driver.find_elements(By.CSS_SELECTOR, "iframe")
+        for frame in frames:
+            self.driver.switch_to.default_content()
+            self.driver.switch_to.frame(frame)
+            frame_url = self.driver.execute_script("return window.location.href")
+            if not pagecheck.on_chat_host(frame_url, self.cfg.chat_url):
+                continue
+            el = self._find_editor_here(fallback)
+            if el is not None:
+                if chosen is not None:
+                    self._unsafe("複数の枠にチャット入力欄があります")
+                chosen, chosen_frame = el, frame
+        if frames:
+            self.driver.switch_to.default_content()
+            if chosen_frame is not None:
+                self.driver.switch_to.frame(chosen_frame)
+        if chosen is None and fallback and self._weak_editor:
+            self._unsafe("チャット用と確認できる入力欄がありません")
+        return chosen
 
-    def _guess_editor_here(self):
-        """セレクタでは見つからないとき、いまの枠の中から入力欄らしい要素を 1 つ選ぶ（無ければ None）。"""
-        try:
-            got = self.driver.execute_script(_GUESS_EDITOR_JS)
-        except Exception as e:  # noqa: BLE001
-            if _is_disconnect(str(e)):
-                raise
+    def _find_editor_here(self, fallback: bool = False):
+        url = _safe_url(self.driver)
+        learned = self._cache.get(url, "editor") if self.cfg.editor_guess or self.cfg.editor_fallbacks else ""
+        got = self.driver.execute_script(FIND_EDITOR_JS, self.sel["editor"], learned,
+                                         self.cfg.editor_fallbacks or [], self.cfg.editor_guess, fallback)
+        if not isinstance(got, dict):
             return None
-        el = got.get("element") if isinstance(got, dict) else None
-        if el is None:
+        if got.get("state") == "ambiguous":
+            self._unsafe("チャット入力欄の候補が複数あります")
+        if got.get("state") == "weak":
+            self._weak_editor = True
+        el = got.get("element")
+        if el is None or not el.is_displayed() or not el.is_enabled():
             return None
-        try:
-            if not (el.is_displayed() and el.is_enabled()):
-                return None
-        except Exception:  # noqa: BLE001
-            return None
-        ident = str(got.get("id") or "")
-        # 回答の読み取りで入力欄を除くのに使うセレクタ。id が無ければ、設定の値のまま（合わなくても害は無い）
-        selector = f"[id='{ident}']" if ident and "'" not in ident and "\\" not in ident else self.sel["editor"]
-        self._note_editor(selector, True, shown=pagecheck.candidate_label(got))
+        source = got["source"]
+        self._ui["editor"] = source
+        selector = got.get("selector") or got.get("learn") or self.sel["editor"]
+        shown = pagecheck.candidate_label(got) if not got.get("selector") else ""
+        self._note_editor(selector, source == "discovered", shown=shown)
+        self._proposals.pop("editor", None)
+        if got.get("learn"):
+            self._proposals["editor"] = (url, got["learn"])
         return el
+
+    def _check_target(self, editor, address, handle, expected=None):
+        """入力前と Enter の直前に同じタブ・アドレス・要素・本文を確認する。失敗時に代替送信しない。"""
+        try:
+            if (not pagecheck.on_chat_host(address, self.cfg.chat_url)
+                    or _safe_url(self.driver) != address or self.driver.current_window_handle != handle
+                    or self._scan_editors(True) != editor):
+                self._unsafe("入力先のタブ、画面または入力欄が変わりました")
+            state = self.driver.execute_script(CHECK_TARGET_JS, editor)
+            if (not state["connected"] or not pagecheck.on_chat_host(state["url"], self.cfg.chat_url)
+                    or _safe_url(self.driver) != address):
+                self._unsafe("入力欄が元の画面にありません")
+            if expected is None:
+                if state["text"].strip():
+                    self._unsafe("入力欄に既存の下書きがあります")
+            elif not state["focused"] or not _same_text(state["text"], expected):
+                self._unsafe("入力後にフォーカスまたは送信内容が変わりました")
+        except BridgeError:
+            raise
+        except Exception:
+            self._unsafe("入力先を再確認できませんでした")
 
     def _note_editor(self, selector: str, fallback: bool, shown: str = "") -> None:
         if fallback and (not self._fallback_used or selector != self.editor_selector):
-            self._log(f"設定の入力欄 {self.sel['editor']} が見つからないため、代わりに "
+            self._log("設定の入力欄（selectors.editor）が見つからないため、代わりに "
                       + (f"入力欄らしい要素 {shown} を探して使います。" if shown else f"{selector} を使います。")
-                      + "Copilot の画面の作りが変わった可能性があります。config.json の selectors.editor を、"
-                        "いまの入力欄に合わせて直してください")
+                      + "送信前に入力先をもう一度確認します")
         self._fallback_used = fallback
         self.editor_selector = selector
 
@@ -401,6 +408,7 @@ class EdgeWorker(Worker):
         self.start()
 
     def _navigate_chat(self, url: str) -> None:
+        self._conversation_target = None
         handles = self.driver.window_handles
         self._other_windows = set(handles) - {self.driver.current_window_handle} if len(handles) > 1 else set()
         self.driver.get(url)
@@ -543,11 +551,21 @@ class EdgeWorker(Worker):
         except Exception:  # noqa: BLE001
             pass
 
+    def _model_button(self, timeout: float):
+        deadline = time.monotonic() + timeout
+        while True:
+            buttons = self._controls("model_button")
+            if buttons:
+                return buttons[0]
+            if self._ui["model_button"] == "ambiguous" or time.monotonic() >= deadline:
+                return None
+            time.sleep(0.3)
+
     def current_model_label(self) -> str:
         """モデル選択ボタンの aria-label「<今のモデル>、モデル セレクター」から今のモデル名を読む（無ければ空）。"""
         try:
             self.driver.switch_to.default_content()
-            btn = self._find(self.sel.get("model_button", ""), 2.0) if self.sel.get("model_button") else None
+            btn = self._model_button(2.0)
             if btn is None:
                 return ""
             label = (btn.get_attribute("aria-label") or "").strip()
@@ -569,7 +587,7 @@ class EdgeWorker(Worker):
                 self.current_model = label
                 return True, ""
             self.driver.switch_to.default_content()
-            btn = self._find(self.sel.get("model_button", ""), 5.0) if self.sel.get("model_button") else None
+            btn = self._model_button(5.0)
             if btn is None:
                 return False, "モデル選択ボタン（selectors.model_button）が見つからない"
             btn.click()
@@ -589,6 +607,9 @@ class EdgeWorker(Worker):
                 return False, f"モデル項目「{label}」（selectors.model_item）が見つからない"
             item.click()
             time.sleep(0.8)
+            if self.current_model_label() != label:
+                return False, "モデル切り替え後の表示を確認できませんでした"
+            self._remember(["model_button"])
             self.current_model = label
             self._log(f"モデルを「{now or '?'}」から「{label}」に切り替えました")
             return True, ""
@@ -616,6 +637,8 @@ class EdgeWorker(Worker):
         self._navigate_chat(self.cfg.chat_url)
         try:
             self._editor(timeout or 60.0)
+        except BridgeError:
+            raise
         except Exception as e:  # noqa: BLE001
             msg = str(e).splitlines()[0] if str(e) else type(e).__name__
             raise BridgeError(f"{self.id}: 入力欄が見つかりません。{msg}",
@@ -623,6 +646,7 @@ class EdgeWorker(Worker):
         # 読み込み直後にページが自分でタブを開き直すことがあるので、少し待ってもう一度 Copilot のタブへ寄せる
         time.sleep(2.0)
         self._focus_chat_window()
+        self._diagnose()
         if model:
             done, why = self.select_model(model)
             if not done:
@@ -654,10 +678,10 @@ class EdgeWorker(Worker):
             time.sleep(2.0)
             self._focus_chat_window()
             deadline = time.monotonic() + 15.0
-            while time.monotonic() < deadline and self._count(self.sel["copy_button"]) == 0:
+            while time.monotonic() < deadline and not self._controls("copy_button"):
                 time.sleep(0.5)
             here = self.driver.current_url
-            shown = self._count(self.sel["copy_button"])
+            shown = len(self._controls("copy_button"))
         except Exception as e:  # noqa: BLE001
             self._log(f"前の会話を開けませんでした: {e}")
             return False
@@ -665,6 +689,7 @@ class EdgeWorker(Worker):
             self._log(f"前の会話を開き直せませんでした（別の画面になった／回答が出ていない）url={pagecheck.place(here)} 回答 {shown} 件")
             return False
         self.chat_turns = max(1, shown)
+        self._conversation_target = (here, self.driver.current_window_handle)
         self._log(f"前の会話を開き直しました（回答 {shown} 件）url={pagecheck.place(here)}")
         return True
 
@@ -679,54 +704,38 @@ class EdgeWorker(Worker):
         errors = []
         for mode in self.INPUT_ORDER.get(self.cfg.input_mode, self.INPUT_ORDER["auto"]):
             try:
+                if not self.driver.execute_script(
+                        "return arguments[0].getRootNode().activeElement === arguments[0]", editor):
+                    self._unsafe("入力欄にフォーカスがありません")
                 getattr(self, f"_type_{mode}")(editor, text)
-                ok, why = self._editor_text_ok(editor, text)
-                if not ok:
-                    errors.append(f"{mode}: {why}")
-                    self._log(f"入力方式 {mode} は不可（{why}）→ 次の方式を試します")
-                    self._clear_editor(editor)
-                    continue
-                return mode
+                entered = self._editor_text(editor)
+                if entered is None:
+                    self._unsafe("入力した本文を読み取れません")
+                if entered.strip():
+                    return mode
+                errors.append(f"{mode}: 入力欄が空のまま")
+            except BridgeError:
+                raise
             except Exception as e:  # noqa: BLE001
                 msg = str(e).splitlines()[0] if str(e) else type(e).__name__
                 if _is_disconnect(msg):
                     raise
+                if self._editor_text(editor) not in ("", "\n"):
+                    self._unsafe("入力処理に失敗し、入力欄が空だと確認できません")
                 errors.append(f"{mode}: {msg}")
         raise BridgeError(f"{self.id}: 入力欄に文字を入れられません（{' / '.join(errors)}）")
 
     def _editor_text(self, editor) -> str | None:
         try:
             return self.driver.execute_script(
-                "var e=arguments[0]; return (e.innerText||e.textContent||e.value||'');", editor)
+                "const e=arguments[0]; return e.value ?? e.innerText ?? '';", editor)
         except Exception:  # noqa: BLE001
             return None
-
-    def _editor_text_ok(self, editor, text: str) -> tuple[bool, str]:
-        """入力欄に本文が入ったか。日本語などが ? に化けていないかも確かめる（send_keys で起きることがある）。"""
-        got = self._editor_text(editor)
-        if got is None:
-            return True, ""  # 確認できなければ入ったものとして進む
-        if not got.strip():
-            return False, "入力欄が空のまま"
-        sample = [ch for ch in text if ord(ch) > 127][:8]
-        if sample and not any(ch in got for ch in sample):
-            return False, "日本語などが入力欄に入っていない（? に化けた可能性）"
-        return True, ""
-
-    def _clear_editor(self, editor) -> None:
-        from selenium.webdriver.common.keys import Keys
-
-        try:
-            editor.click()
-            editor.send_keys(Keys.CONTROL, "a")
-            editor.send_keys(Keys.BACKSPACE)
-        except Exception:  # noqa: BLE001
-            pass
 
     def _type_js(self, editor, text: str) -> None:
         """execCommand('insertText'): contenteditable に対して beforeinput/input を発生させる標準の経路。"""
         ok = self.driver.execute_script(
-            "var e=arguments[0], t=arguments[1]; e.focus();"
+            "var e=arguments[0], t=arguments[1]; if (e.getRootNode().activeElement !== e) return false;"
             "try{return document.execCommand('insertText', false, t);}catch(err){return false;}",
             editor, text)
         if not ok:
@@ -756,49 +765,55 @@ class EdgeWorker(Worker):
     def _type_cdp(self, editor, text: str) -> None:
         self.driver.execute_cdp_cmd("Input.insertText", {"text": text})
 
-    def _count(self, selector: str) -> int:
-        from selenium.webdriver.common.by import By
-
-        return len(self.driver.find_elements(By.CSS_SELECTOR, selector))
-
-    def _wait_done(self, copy_count_before: int, timeout: float) -> None:
-        """停止ボタンが「出た→消えた」になるまで待つ。出ないまま新しいコピーボタンが増えたら完了扱い。"""
+    def _wait_done(self, copy_count_before: int, old_nodes: int, timeout: float) -> None:
+        """生成停止、回答用コピー、回答本文の順に進捗を確認する。"""
         from selenium.common.exceptions import StaleElementReferenceException
-        from selenium.webdriver.common.by import By
 
         start = time.monotonic()
         saw_stop = False
         start_limit = float(self.cfg.start_timeout_sec or 0)
+        previous, stable_since = "", None
         while True:
             elapsed = time.monotonic() - start
             if elapsed > timeout:
+                if previous:
+                    raise BridgeError("回答の生成完了を確認できませんでした", code="reply_unconfirmed")
                 raise ModelStalled(f"{self.id}: {timeout:.0f} 秒以内に回答が終わりませんでした")
-            if start_limit and not saw_stop and elapsed > start_limit:
+            if start_limit and not saw_stop and not previous and elapsed > start_limit:
                 raise ModelStalled(f"{self.id}: {start_limit:.0f} 秒たっても生成が始まりません（モデルが詰まった可能性）")
             try:
-                visible = [e for e in self.driver.find_elements(By.CSS_SELECTOR, self.sel["stop_button"])
-                           if e.is_displayed()]
-                if visible:
+                if self._controls("stop_button"):
                     saw_stop = True
+                elif self._ui["stop_button"] == "ambiguous":
+                    raise BridgeError("停止ボタンの候補が複数あり、生成完了を確認できません", code="ambiguous_control")
                 elif saw_stop:
                     return
-                elif self._count(self.sel["copy_button"]) > copy_count_before:
-                    # 停止ボタンを見ずにコピーボタンが増えた（短い回答で見逃した等）。
-                    # 送った自分の発言分で増えただけの可能性があるので、少し待って停止ボタンが
-                    # 出ていないことを再確認してから完了とみなす
+                elif len(self._controls("copy_button")) > copy_count_before:
                     time.sleep(2.0)
-                    if not any(e.is_displayed() for e in
-                               self.driver.find_elements(By.CSS_SELECTOR, self.sel["stop_button"])):
+                    if not self._controls("stop_button") and self._ui["stop_button"] != "ambiguous":
                         return
                     saw_stop = True
+                else:
+                    # ボタンが両方消えても、生成の一時停止だけでは完了と判定しない。
+                    rows = self._controls("response")[old_nodes:]
+                    content = (rows[-1].get_attribute("innerText") or "").strip() if rows else ""
+                    complete = rows and self.driver.execute_script(
+                        "const e=arguments[0]; return !e.closest('[aria-busy=true],[data-is-streaming=true]') && "
+                        "!!e.closest('[data-is-streaming=false],[data-status=complete],[data-status=completed],"
+                        "[data-state=complete],[data-state=completed],[aria-busy=false]')", rows[-1])
+                    if not complete:
+                        stable_since = None
+                    elif not content or content != previous or stable_since is None:
+                        stable_since = time.monotonic()
+                    elif time.monotonic() - stable_since >= 2.0:
+                        return
+                    previous = content
             except StaleElementReferenceException:
-                pass
+                stable_since = None
             time.sleep(0.5)
 
     def _read_last_reply(self, old_buttons: int, old_nodes: int) -> str:
         """最後の回答本文を取る。コピーボタン（Markdown が保たれる）→ だめなら DOM の文字。"""
-        from selenium.webdriver.common.by import By
-
         if self.driver is None:
             raise BridgeError("回答取得時にブラウザがありません")
         mode = self.cfg.read_mode
@@ -807,7 +822,7 @@ class EdgeWorker(Worker):
             text = self._read_last_reply_dom(old_buttons, old_nodes)
             if text or mode == "dom":
                 return text
-        buttons = self.driver.find_elements(By.CSS_SELECTOR, self.sel["copy_button"])[old_buttons:]
+        buttons = self._controls("copy_button")[old_buttons:]
         if buttons:
             with self.clipboard_lock:
                 # 利用者のクリップボード（文字列）を退避し、読み終えたら戻す
@@ -835,35 +850,31 @@ class EdgeWorker(Worker):
     def _read_last_reply_dom(self, old_buttons: int, old_nodes: int) -> str:
         """画面の回答本文を読む。selectors.response で見つからなければ、最後の「応答のコピー」ボタンの
         祖先をたどって本文を含む要素を探す（セレクタが分からなくても読めるようにする）。"""
-        from selenium.webdriver.common.by import By
-
         if self.driver is None:
             raise BridgeError("回答取得時にブラウザがありません")
-        nodes = self.driver.find_elements(By.CSS_SELECTOR, self.sel["response"])[old_nodes:]
+        nodes = self._controls("response")[old_nodes:]
         if nodes:
             return nodes[-1].get_attribute("innerText") or nodes[-1].text or ""
-        buttons = self.driver.find_elements(By.CSS_SELECTOR, self.sel["copy_button"])[old_buttons:]
-        if not buttons:
+        buttons = self._controls("copy_button")
+        if len(buttons) <= old_buttons:
             return ""
         try:
             text = self.driver.execute_script(
                 """
-                var el = arguments[0], editorSel = arguments[1], copySel = arguments[2];
-                var editor = document.querySelector(editorSel);
-                var best = '';
+                var el = arguments[0], copies = arguments[1];
                 for (var i = 0; i < 12 && el; i++) {
                   el = el.parentElement;
                   if (!el) break;
-                  if (editor && el.contains(editor)) break;              // 入力欄まで含む大きさは行き過ぎ
-                  if (el.querySelectorAll(copySel).length > 1) break;    // 他の回答まで含んだら行き過ぎ
+                  if (el.querySelector('textarea,[contenteditable=true],[role=textbox]')) break;
+                  if (copies.filter(b => el.contains(b)).length > 1) break;
                   // ボタン類（コピー・いいね等）を除いた本文
                   var clone = el.cloneNode(true);
                   clone.querySelectorAll('button, [role=toolbar], [role=button]').forEach(function (b) { b.remove(); });
                   var body = (clone.innerText || '').trim();
-                  if (body.length > 0) best = body;                      // 広げられる限り広げた入れ物の本文
+                  if (body.length > 0) return body;
                 }
-                return best;
-                """, buttons[-1], self.editor_selector, self.sel["copy_button"])
+                return '';
+                """, buttons[-1], buttons)
             return text or ""
         except Exception:  # noqa: BLE001
             return ""
@@ -894,27 +905,29 @@ class EdgeWorker(Worker):
 
         self._focus_chat_window()
         self._log(f"入力欄を探す url={pagecheck.place(_safe_url(self.driver))}")
+        self._proposals.clear()
+        self._ui["stop_button"] = "pending"
         editor = self._editor(30.0)
+        address, handle = _safe_url(self.driver), self.driver.current_window_handle
+        if self._conversation_target and (address, handle) != self._conversation_target:
+            self._unsafe("前回の回答を取得した会話から移動しています")
+        self._check_target(editor, address, handle)
         self._log(f"入力 {len(text)} 文字")
         mode = self._type(editor, text)
         time.sleep(0.3)
-        # 再描画で参照が古くなることがあるので、送信前に入力欄を取り直す
-        try:
-            editor = self._find_editor_here(self._fallback_used) or editor
-        except Exception:  # noqa: BLE001
-            pass
-        # Capture both channels immediately before Enter. A stop button disappearing
-        # does not imply that the new answer or its copy control is mounted yet.
-        before = self._count(self.sel["copy_button"])
-        old_nodes = self._count(self.sel["response"])
+        before = len(self._controls("copy_button"))
+        old_nodes = len(self._controls("response"))
+        # 入力先を取り直して別の要素に Enter を送ることはしない。
+        self._check_target(editor, address, handle, text)
         editor.send_keys(Keys.ENTER)
         self._log(f"送信（入力方式 {mode}）。回答を待つ")
         t0 = time.monotonic()
-        self._wait_done(before, self.cfg.reply_timeout_sec)
+        self._wait_done(before, old_nodes, self.cfg.reply_timeout_sec)
         time.sleep(1.0)
         for _ in range(12):
-            if (self._count(self.sel["copy_button"]) > before
-                    or self._count(self.sel["response"]) > old_nodes):
+            new_copy = len(self._controls("copy_button")) > before
+            new_body = len(self._controls("response")) > old_nodes
+            if new_copy or new_body:
                 break
             time.sleep(0.25)
         reply = (self._read_last_reply(before, old_nodes) or "").strip()
@@ -927,6 +940,16 @@ class EdgeWorker(Worker):
             if phrase and phrase in reply:
                 self.error = phrase
                 raise ModelStalled(f"{self.id}: Copilot が制限・障害を返しました（{phrase}）")
+        here = _safe_url(self.driver)
+        if not pagecheck.on_chat_host(here, self.cfg.chat_url) or self.driver.current_window_handle != handle:
+            raise BridgeError("回答の取得中にチャット画面が変わりました", code="not_chat_page")
+        self._conversation_target = (here, handle)
+        verified = ["editor", "stop_button"]
+        if new_copy:
+            verified.append("copy_button")
+        if new_body:
+            verified.append("response")
+        self._remember(verified)
         self.error = ""
         return reply
 
@@ -939,6 +962,11 @@ _DISCONNECT_MARKS = ("not connected to devtools", "disconnected", "invalid sessi
 def _is_disconnect(msg: str) -> bool:
     m = msg.lower()
     return any(k in m for k in _DISCONNECT_MARKS)
+
+
+def _same_text(actual: str, expected: str) -> bool:
+    """DOM が改行や空白を正規化しても、全文の語順と内容を照合する。"""
+    return bool(expected.strip()) and actual.split() == expected.split()
 
 
 def _same_page(a: str, b: str) -> bool:

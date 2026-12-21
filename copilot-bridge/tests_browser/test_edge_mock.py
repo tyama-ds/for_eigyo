@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bridge.config import Config  # noqa: E402
 from bridge.edge import THROTTLE_FLAGS, EdgeWorker  # noqa: E402
+from bridge.pool import BridgeError  # noqa: E402
 from bridge.protocol import normalize_message, parse_reply, render_delta, render_opening  # noqa: E402
 
 MOCK_URL = Path(__file__).with_name("copilot_mock.html").resolve().as_uri()
@@ -153,6 +154,156 @@ class EdgeMockTests(unittest.TestCase):
         self.assertEqual(w._editor(1.0), expected)  # 5 秒後の代替探索を待たない
         self.assertIn("head=入力欄テスト", w.send("入力欄テスト"))
         self.assertEqual(other.get_attribute("innerText"), "")
+
+    def _mock_composer(self):
+        """画面ごとに入力と Enter を記録する。モックの送信処理はそのまま残す。"""
+        w = self.workers[0]
+        w.new_chat()
+        self.addCleanup(w.new_chat)
+        w.driver.execute_script("""
+            window.inputs = 0;
+            window.enters = 0;
+            document.addEventListener('input', () => ++window.inputs, true);
+            document.addEventListener('keydown', e => {
+                if (e.key === 'Enter') ++window.enters;
+            }, true);
+            editor.removeAttribute('id');
+            editor.style.minHeight = '48px';
+            editor.setAttribute('role', 'textbox');
+            editor.setAttribute('aria-multiline', 'true');
+            editor.setAttribute('aria-label', 'Copilot にメッセージしてください');
+        """)
+        return w
+
+    def _assert_unsafe(self, w, *, typed=False):
+        with self.assertRaises(BridgeError) as caught:
+            w.send("送信禁止")
+        self.assertEqual(caught.exception.code, "unsafe_editor")
+        self.assertEqual(w.driver.execute_script("return [window.enters, turn]"), [0, 0])
+        if not typed:
+            self.assertEqual(w.driver.execute_script("""
+                return [window.inputs, ...Array.from(document.querySelectorAll('[contenteditable=true]'),
+                                                    e => e.textContent)];
+            """), [0, "", ""])
+
+    def test_editor_rejects_two_copilot_composers(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            editor.after(editor.cloneNode(true));
+        """)
+        self._assert_unsafe(w)
+
+    def test_editor_rejects_search_and_dialog_only(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            const dialog = document.createElement('div');
+            dialog.setAttribute('role', 'dialog');
+            dialog.appendChild(editor.cloneNode(true));
+            editor.after(dialog);
+            editor.setAttribute('aria-label', '検索');
+            const search = document.createElement('div');
+            search.setAttribute('role', 'search');
+            editor.before(search);
+            search.appendChild(editor);
+        """)
+        self._assert_unsafe(w)
+
+    def test_editor_rejects_ambiguous_labels_and_cached_feedback_field(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            editor.setAttribute('aria-label', 'フィードバックメッセージ');
+            editor.dataset.testid = 'feedback-composer';
+            editor.insertAdjacentHTML('afterend', '<input type="text" aria-label="質問のタイトル">' +
+                '<div contenteditable="true" style="height:40px" aria-label="質問"></div>');
+        """)
+        self.assertTrue(w._cache.remember(MOCK_URL, {"editor": 'div[data-testid="feedback-composer"]'}))
+        self._assert_unsafe(w)
+
+    def test_existing_draft_is_not_overwritten(self):
+        w = self._mock_composer()
+        w.driver.execute_script("editor.textContent = '書きかけの文章'")
+        self._assert_unsafe(w, typed=True)
+        self.assertEqual(w.driver.execute_script("return [window.inputs,editor.innerText]"), [0, "書きかけの文章"])
+
+    def test_shadow_editor_with_nearby_send_button(self):
+        w = self._mock_composer()
+        expected = w.driver.execute_script("""
+            editor.remove();
+            const box = document.createElement('div');
+            document.body.appendChild(box);
+            const root = box.attachShadow({mode: 'open'});
+            root.innerHTML = '<form><textarea></textarea><button aria-label="メッセージを送信">↗</button></form>';
+            return root.querySelector('textarea');
+        """)
+        self.assertEqual(w._scan_editors(True), expected)
+        self.assertEqual(w.describe()["ui"]["editor"], "discovered")
+
+    def test_editor_replaced_before_enter(self):
+        """同じ属性と本文の別要素に差し替わっても、そこに Enter を送らない。"""
+        from unittest.mock import patch
+
+        w = self._mock_composer()
+        original_type = w._type
+
+        def replace_after_typing(element, text):
+            mode = original_type(element, text)
+            w.driver.execute_script("""
+                const replacement = arguments[0].cloneNode(true);
+                arguments[0].replaceWith(replacement);
+                window.replacedText = replacement.innerText;
+            """, element)
+            return mode
+
+        with patch.object(w, "_type", side_effect=replace_after_typing):
+            self._assert_unsafe(w, typed=True)
+        self.assertEqual(w.driver.execute_script("return window.replacedText"), "送信禁止")
+
+    def test_ui_discovers_changed_composer_and_buttons(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            editor.setAttribute('aria-label', 'メッセージを入力');
+            editor.dataset.testid = 'new-composer';
+            const stop = document.getElementById('stop');
+            stop.setAttribute('aria-label', '生成を停止');
+            stop.dataset.testid = 'new-stop-generation';
+            // 元のモックが回答を追加した直後にコピーの属性だけを変更する。
+            const log = document.getElementById('log');
+            new MutationObserver(() => {
+                for (const button of log.querySelectorAll('button[aria-label="応答のコピー"]')) {
+                    button.setAttribute('aria-label', '回答をコピー');
+                    button.dataset.testid = 'new-copy-response';
+                }
+            }).observe(log, {childList: true});
+        """)
+        self.assertIn("head=変更後の送信", w.send("変更後の送信"))
+        self.assertIn(w.describe()["ui"]["editor"], ("discovered", "learned"))
+        self.assertEqual(w.describe()["ui"]["copy_button"], "discovered")
+        self.assertEqual(w.describe()["ui"]["stop_button"], "discovered")
+        self.assertEqual(w._cache.get(MOCK_URL, "stop_button"), 'button[data-testid="new-stop-generation"]')
+        self.assertEqual(w._cache.get(MOCK_URL, "copy_button"), 'button[data-testid="new-copy-response"]')
+        self.assertEqual(w.driver.execute_script("""
+            return [window.enters, turn, document.querySelectorAll(
+                'button[data-testid="new-copy-response"][aria-label="回答をコピー"]').length];
+        """), [1, 1, 1])
+        self.assertIsNotNone(w._editor(1.0))
+        self.assertEqual(w.describe()["ui"]["editor"], "learned")
+
+    def test_response_without_buttons_needs_a_completion_signal(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            editor.addEventListener('keydown', e => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                const answer = document.createElement('div');
+                answer.dataset.testid = 'assistant-response-content';
+                answer.textContent = '途中';
+                document.getElementById('log').appendChild(answer);
+                setTimeout(() => {answer.textContent = '完了'; answer.dataset.status = 'complete';}, 2500);
+            }, true);
+        """)
+        self.assertEqual(w.send("動作確認"), "完了")
+        self.assertEqual(w.describe()["ui"]["response"], "discovered")
 
     def test_select_model(self):
         from selenium.webdriver.common.by import By

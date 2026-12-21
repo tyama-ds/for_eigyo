@@ -5,6 +5,7 @@
   "windows": 2,
   "max_windows": 6,
   "chat_url": "https://copilot.cloud.microsoft/home",
+  "selector_learning": true,
   "login_timeout_sec": 300,
   "reply_timeout_sec": 600,
   "log_dir": "logs",
