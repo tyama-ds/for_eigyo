@@ -79,6 +79,24 @@ main { padding: 16px 20px; }
 .muted { color: var(--muted); font-weight: normal; font-size: 12px; }
 .hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
 .field-label { display: block; color: var(--muted); font-size: 12px; margin-top: 8px; }
+/* 説明の i（v0.27.1）: 長い説明は i を押したときだけ出す */
+.info-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 16px; height: 16px; padding: 0; margin: 0 0 0 6px; vertical-align: -2px; border-radius: 50%;
+  border: 1px solid #4a5a80; background: transparent; color: var(--muted); cursor: pointer;
+  font: italic 700 11px/1 Georgia, "Times New Roman", serif; transition: color .15s, border-color .15s, background .15s; }
+.info-btn::before { content: ""; position: absolute; inset: -6px; }   /* 見た目は小さく、押せる範囲は広く */
+.info-btn:hover { color: var(--accent); border-color: var(--accent); }
+.info-btn[aria-expanded="true"] { color: var(--bg); background: var(--accent); border-color: var(--accent); }
+.info-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+h2 > .info-btn, h3 > .info-btn { vertical-align: 1px; }
+.info-body { margin: 6px 0 6px; padding: 7px 10px; border-left: 2px solid var(--accent); border-radius: 0 6px 6px 0;
+  background: rgba(90, 162, 255, .07); color: #b3bfd8; line-height: 1.6; font-size: 12px; font-weight: normal; }
+.info-body[hidden] { display: none !important; }
+.field-label:has(+ .info-btn) { display: inline-block; }
+/* チェックボックスの横の i: ラベルの中にボタンは置けないので、行にまとめる */
+.check-line { margin: 6px 0; font-size: 13px; }
+.check-line > .check { display: inline; margin: 0; }
+@media (prefers-reduced-motion: reduce) { .info-btn { transition: none; } }
 .mini { color: var(--muted); font-size: 12px; display: inline-flex; gap: 6px; align-items: center; }
 
 /* ---------------- forms ---------------- */
@@ -527,7 +545,7 @@ select.inline-select { max-width: 100%; }
   .chat-layout, .docs-layout, .graph-wrap { grid-template-columns: minmax(0, 1fr); height: auto; }
   .chat-list { max-height: 160px; }
   .chat-main { min-height: 70vh; }
-  .settings-grid { grid-template-columns: 1fr; }
+  .settings-grid { grid-template-columns: minmax(0, 1fr); }   /* 長い選択肢の select で横にはみ出さない */
   .doc-table .hide-sm { display: none; }
 }
 
@@ -637,12 +655,36 @@ select.inline-select { max-width: 100%; }
 .rs-band { position: sticky; top: -14px; z-index: 3; display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center;
   background: var(--card); padding: 10px 0; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
 .rs-est { color: var(--muted); font-size: 12px; }
+.rs-est b { color: var(--text); font-weight: 600; }
+/* 時間で決める（v0.27.0） */
+.rs-est-detail { flex: 1 1 100%; order: 11; margin: 0; }
+span.info-body { display: block; }
+.rs-limit { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.rs-limit select { width: auto; padding: 4px 8px; font-size: 12px; }
+.rs-limit-over { flex: 1 1 100%; order: 10; font-size: 12px; color: var(--warn); }
+.rs-limit-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.rs-limit-row select { width: auto; min-width: 110px; }
+.rs-limit-row .hint { flex: 1 1 260px; margin: 0; }
+.rs-limit-warn { color: var(--warn); }
+.rs-limit-run { font-size: 12px; color: var(--muted); margin-top: 6px; }
+.rs-timeup { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 13px; padding: 8px 10px; margin: 6px 0 8px;
+  border: 1px solid rgba(251, 191, 36, .4); border-radius: 8px; background: rgba(251, 191, 36, .08); }
+.rs-timeup > span:not(.rs-timeup-i):not(.rs-timeup-btns) { flex: 1 1 260px; }
+.rs-timeup-i { font-size: 15px; }
+.rs-timeup-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.rs-timeup-head > span:nth-child(2) { flex: 1 1 calc(100% - 40px); }
+.rs-timeup-head .rs-timeup-btns { flex: 1 1 100%; padding-left: 25px; }
+.rs-asp.as-timeup > summary .rs-asp-st { color: var(--warn); }
 /* 読みの使い回し（v0.26.0） */
 .rs-reuse { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 13px; padding: 8px 10px; margin-bottom: 8px;
   border: 1px solid rgba(52, 211, 153, .35); border-radius: 8px; background: rgba(52, 211, 153, .07); }
 .rs-reuse-t { flex: 1 1 320px; color: var(--muted); }
 .rs-reuse-t b { color: var(--ok); font-weight: 600; }
 .check.rs-reread { display: flex; flex-wrap: wrap; gap: 0 6px; align-items: center; margin: 10px 0 2px; }
+.check-line:has(> .rs-reread) { margin: 10px 0 2px; }
+.check-line > .check.rs-reread { display: inline; margin: 0; }
+.rc-note-line { display: flex; align-items: center; margin: 6px 0 0; }
+.rc-note-line > .hint { margin: 0; }
 .rs-reuse .check.rs-reread { display: inline-flex; margin: 0; white-space: nowrap; }
 .rs-reused { color: var(--ok); font-size: 12px; }
 
@@ -851,6 +893,8 @@ select.inline-select { max-width: 100%; }
 .rs-pf-label { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
 .rs-pf-label b { font-size: 14px; }
 .rs-pf-label .muted { font-size: 12px; }
+.rs-pf-label .info-btn { margin-left: -4px; }
+.rs-pf-label .info-body, .rs-edit-acts .info-body, .rs-cands-acts .info-body { flex: 1 1 100%; margin: 2px 0; }
 .rs-pf-in { width: 100%; max-width: 520px; margin: 0; }
 .rs-period { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .rs-period .rs-pf-in { width: 220px; max-width: 100%; }

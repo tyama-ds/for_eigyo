@@ -18,7 +18,7 @@ from . import db, folders
 from . import research as R
 from . import research_trace as trace
 from .config import load_config, save_config
-from .llm import LLM
+from .llm import LLM, THINK_METHODS, think_method
 
 BUILTINS = ("customer", "compare", "timeline")       # 点検に使う標準のひな形
 SLOW = 60.0             # 1 回の中央値がこれを超えたら「既定の深さを浅いに」「自動の更新は夜に」
@@ -26,6 +26,8 @@ NUMS_MIN = 0.5          # 事実の番号を付けた文がこれ未満なら「
 BROKEN_MAX = 0.2        # 形が崩れた呼び出しがこれを超えたら「1 回に渡す段落を減らす」
 SMALL_BATCH = 3         # 「1 回に渡す段落を減らす」で使う段落の数
 NIGHT = "21:00"         # 「自動の更新は夜に」の時刻
+THINK_MIN = 300         # 計画・抜き出しの思考の字数の中央値がこれ以上なら「調査では思考を止める」（推論モデル）
+THINK_RATIO = 0.3       # または、思考が答えとの合計のこの割合以上
 DAY_FROM, DAY_TO = 6, 21  # この時間帯（6:00〜20:59）の自動の更新を夜に移す
 KEEP = 10               # 一覧に返す点検の数
 
@@ -64,7 +66,14 @@ def summarize(calls: list[dict]) -> dict:
         x["seconds"] = round(x["seconds"] + float(c["seconds"]), 1)
         x["broken"] += int(_broken(c))
     shaped = [c for c in done if str(c["task"]).startswith(JSON_TASKS)]
+    # 思考（v0.27.0）: 計画・抜き出し（JSON の呼び出し）の思考の字数。中央値・答えとの合計に占める割合・上限を広げた回数
+    thinks = [int(c.get("think") or 0) for c in shaped]
+    t_sum, g_sum = sum(thinks), sum(int(c["got"] or 0) for c in shaped)
     return {"n": len(calls), "errors": len(calls) - len(done), "seconds": round(sum(secs), 1),
+            "think_median": int(statistics.median(thinks)) if thinks else 0,
+            "think_ratio": round(t_sum / (t_sum + g_sum), 3) if t_sum + g_sum else 0.0,
+            "think_calls": sum(1 for t in thinks if t > 0),
+            "grown": sum(1 for c in calls if int(c.get("grown") or 0)),
             "shaped": len(shaped), "broken_shaped": sum(1 for c in shaped if _broken(c)),
             "median": round(statistics.median(secs), 1) if secs else 0.0, "max": round(max(secs), 1) if secs else 0.0,
             "retries": sum(int(c["retries"] or 0) for c in calls), "broken": sum(1 for c in done if _broken(c)),
@@ -79,7 +88,8 @@ def calls_of(rid: str) -> dict:
     rows = _calls([rid])
     return {"calls": [{"at": c["at"], "task": c["task"], "label": TASKS.get(c["task"], c["task"] or "その他"),
                        "seconds": c["seconds"], "retries": c["retries"], "sent": c["sent"], "got": c["got"],
-                       "shape": c["shape"], "shape_label": SHAPES.get(c["shape"], ""), "note": c["note"]}
+                       "shape": c["shape"], "shape_label": SHAPES.get(c["shape"], ""), "note": c["note"],
+                       "think": int(c.get("think") or 0), "grown": bool(c.get("grown")), "llm": c.get("llm") or ""}
                       for c in rows],
             "summary": summarize(rows)}
 
@@ -174,7 +184,9 @@ def start(body: dict) -> dict:
     p = cfg["profiles"].get(prof) or {}
     info = {"profile": prof, "label": {"local": "ローカル", "cloud": "クラウド"}.get(prof, prof),
             "provider": p.get("provider") or "", "model": p.get("model") or "",
-            "fact_nums": bool(cfg["research"].get("fact_nums", True)), "batch": R.batch_size(cfg), "reread": reread}
+            "fact_nums": bool(cfg["research"].get("fact_nums", True)), "batch": R.batch_size(cfg), "reread": reread,
+            "think": R.think_setting(cfg, prof) if prof else "",
+            "think_method": think_method(p) if p else ""}
     db.write("INSERT INTO research_selftests(id,folder,templates,research_ids,llm,created_at) VALUES(?,?,?,?,?,?)",
              (sid, folder, json.dumps(keys), json.dumps(made), json.dumps(info, ensure_ascii=False), db.now()))
     for rid in made:
@@ -274,6 +286,23 @@ def _recommend(st: dict, res: dict, cfg: dict) -> list[dict]:
                     "why": f"LLM 1 回が中央値 {sm['median']:.0f} 秒で、昼に更新すると相談の回答が待たされます",
                     "effect": f"自動の更新を付けるときの時刻を {NIGHT} にし、いまの予定のうち昼（6:00〜20:59）のものも "
                               f"{NIGHT} に移します"})
+    info = st.get("llm") or {}
+    method = info.get("think_method") or ""
+    thinking = sm.get("think_calls", 0) and (sm.get("think_median", 0) >= THINK_MIN
+                                             or sm.get("think_ratio", 0) >= THINK_RATIO)
+    if thinking and info.get("think") != "off" and method != "none":
+        grown = f"・思考で上限に達して上限を広げた呼び出しが {sm['grown']} 回" if sm.get("grown") else ""
+        why = (f"計画・事実の抜き出しで、思考が中央値 {sm['think_median']:,} 字（答えとの合計の "
+               f"{round(sm['think_ratio'] * 100)}%）でした{grown}")
+        if method == "cannot":
+            out.append({"key": "think_off", "title": "調査では思考を止める（このモデルでは止められません）", "why": why,
+                        "effect": THINK_METHODS["cannot"] + "。速くするには、思考を止められるモデル（Qwen3 など）か"
+                                  "思考の短いモデルに替えてください", "can_apply": False})
+        else:
+            out.append({"key": "think_off", "title": "調査では思考を止める", "why": why,
+                        "effect": "計画・事実の抜き出しの呼び出しだけ、思考を止める指定を付けます（"
+                                  + THINK_METHODS.get(method, "") + "）。節・要旨の執筆では止めません。"
+                                  "点検をもう一度流すと、時間・事実の数・落ちた引用の割合を前と比べられます"})
     used_batch = int((st.get("llm") or {}).get("batch") or R.BATCH)
     if res["broken_ratio"] > BROKEN_MAX and used_batch > SMALL_BATCH:
         caps = _caps_for(SMALL_BATCH, cfg)
@@ -294,8 +323,9 @@ def flags(recs: list[dict], st: dict, cfg: dict) -> list[dict]:
     done = {"fact_nums": not cfg["research"].get("fact_nums", True),
             "depth_shallow": cfg["research"].get("depth") == "shallow",
             "auto_night": cfg["research"].get("auto_time") == NIGHT and not _day_schedules(),
-            "batch": R.batch_size(cfg) <= SMALL_BATCH}
-    return [dict(x, applied=x["key"] in applied, done=done.get(x["key"], False)) for x in recs]
+            "batch": R.batch_size(cfg) <= SMALL_BATCH,
+            "think_off": R.think_setting(cfg, (st.get("llm") or {}).get("profile") or "") == "off"}
+    return [{"can_apply": True, **x, "applied": x["key"] in applied, "done": done.get(x["key"], False)} for x in recs]
 
 
 def _caps_for(batch: int, cfg: dict) -> dict[str, int]:
@@ -399,6 +429,13 @@ def apply(sid: str, key: str) -> dict:
         save_config({"research": {"auto_time": NIGHT}})
         moved = _move_to_night()
         note = f"自動の更新の時刻を {NIGHT} にしました" + (f"（いまの予定 {moved} 件も移しました）" if moved else "")
+    elif key == "think_off":
+        prof = (st.get("llm") or {}).get("profile") or ""
+        if not rec.get("can_apply", True) or prof not in cfg["profiles"]:
+            raise ValueError("このモデルは思考を止められません")
+        save_config({"profiles": {prof: {"research_think": "off"}}})
+        note = (f"{'ローカル' if prof == 'local' else 'クラウド'} LLM の「調査での思考」を「止める」にしました"
+                "（計画・事実の抜き出しだけ。執筆では止めません）")
     elif key == "batch":
         caps = _caps_for(SMALL_BATCH, cfg)
         save_config({"research": {"batch": SMALL_BATCH, **{f"calls_{d}": n for d, n in caps.items()}}})

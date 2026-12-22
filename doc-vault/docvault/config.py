@@ -48,6 +48,9 @@ DEFAULT_PROFILE: dict = {
     # 取り込み（要約・グラフ抽出）で LLM に同時に送る数。1 でも複数の文書のチャンクを交互に送る。
     # 同時に処理できるサーバ（vLLM・OLLAMA_NUM_PARALLEL を設定した Ollama・クラウド）なら増やすと速くなる
     "ingest_parallel": 1,
+    # 調査での思考（v0.27.0）: "" そのまま / "off" 止める（計画・事実の抜き出しの呼び出しだけ。執筆では止めない）。
+    # 止め方は LLM に合わせる（llm.think_method: Qwen3 は /no_think・Ollama は think: false・vLLM は enable_thinking など）
+    "research_think": "",
     "use_proxy": False,        # False なら環境変数のプロキシも無視して直結
     "proxy_url": "",
 }
@@ -254,6 +257,8 @@ def save_config(update: dict) -> dict:
                     dst[key] = ""
             if "use_proxy" in src:
                 dst["use_proxy"] = bool(src["use_proxy"])
+            if src.get("research_think") in ("", "off"):
+                dst["research_think"] = src["research_think"]
             for key, lo, hi, cast in (("max_tokens", 256, 128000, int),
                                       ("context_window", 2048, 2_000_000, int),
                                       ("timeout", 5, 3600, float),

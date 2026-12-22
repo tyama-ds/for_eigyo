@@ -108,6 +108,53 @@ const nameTip = (() => {
   return { hide: reset };
 })();
 
+// 説明の i（v0.27.1）: いつも出さなくてよい長い説明は、i を押したときだけ出す。
+// 開いた説明はキーで覚え、画面を描き直しても開いたままにする（ページを開き直すと閉じる）。
+// 静的な HTML: <button type="button" class="info-btn" data-info="KEY"></button> と <p class="hint info-body" id="info-KEY" hidden>…</p>
+// 動的な HTML: infoBtn("KEY") と infoBody("KEY", html)
+const infoOpen = new Set();
+function infoBtn(key, label = "説明") {
+  const open = infoOpen.has(key);
+  return `<button type="button" class="info-btn" data-info="${esc(key)}" aria-controls="info-${esc(key)}" aria-expanded="${open}"`
+    + ` aria-label="${esc(label)}" title="${esc(label)}を${open ? "閉じる" : "見る"}">i</button>`;
+}
+function infoBody(key, html, tag = "p", cls = "") {
+  return `<${tag} class="hint info-body${cls ? ` ${cls}` : ""}" id="info-${esc(key)}"${infoOpen.has(key) ? "" : " hidden"}>${html}</${tag}>`;
+}
+function infoInit(root = document) {
+  for (const b of root.querySelectorAll(".info-btn:not([aria-controls])")) {
+    const key = b.dataset.info, label = b.dataset.label || "説明";
+    const open = infoOpen.has(key);
+    b.type = "button";
+    b.textContent = "i";
+    b.setAttribute("aria-controls", `info-${key}`);
+    b.setAttribute("aria-expanded", String(open));
+    b.setAttribute("aria-label", label);
+    b.title = `${label}を${open ? "閉じる" : "見る"}`;
+    const body = document.getElementById(`info-${key}`);
+    if (body) body.hidden = !open;
+  }
+}
+function infoToggle(key, open) {
+  const body = document.getElementById(`info-${key}`);
+  if (open === undefined) open = body ? body.hidden : !infoOpen.has(key);
+  if (open) infoOpen.add(key); else infoOpen.delete(key);
+  if (body) body.hidden = !open;
+  for (const b of document.querySelectorAll(`.info-btn[data-info="${CSS.escape(key)}"]`)) {
+    b.setAttribute("aria-expanded", String(open));
+    b.title = `${b.getAttribute("aria-label") || "説明"}を${open ? "閉じる" : "見る"}`;
+  }
+}
+// 先に受け取って、カードを押すと直す・行を押すと開くなど、外側の動きを起こさない
+document.addEventListener("click", (ev) => {
+  const b = ev.target.closest ? ev.target.closest(".info-btn") : null;
+  if (!b) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  infoToggle(b.dataset.info);
+}, true);
+infoInit();
+
 function fmtDate(t) {
   if (!t) return "";
   const d = new Date(t * 1000);
@@ -1165,7 +1212,7 @@ $("#mic").addEventListener("click", () => {
    知らせる。報告書は節ごとに直す・書き直す（LLM 1 回）・写すができ、Word で書き出す。 */
 const RS_ACTIVE = ["planning", "queued", "running"];
 const RS_STEP = { planning: 1, plan: 1, queued: 2, running: 2, paused: 2, done: 3, stopped: 3, failed: 3 };
-const RS_ASPECT_ICON = { waiting: "⏳", running: "🔎", done: "✅", skipped: "⏭", stopped: "⏹", skip: "⏭", paused: "⏸️" };
+const RS_ASPECT_ICON = { waiting: "⏳", running: "🔎", done: "✅", skipped: "⏭", stopped: "⏹", skip: "⏭", paused: "⏸️", timeup: "⏱" };
 const RS_PAUSE_SET = {        // 止まった理由から開く設定の欄（v0.24.0）
   "llm.max_tokens": ["max_tokens", "Max Tokens を開く"], "llm.timeout": ["timeout", "Timeout を開く"],
   "research.batch": ["", "1 回に送る段落の数を開く"], llm: ["model", "LLM の設定を開く"] };
@@ -1734,6 +1781,7 @@ async function openSchedule(rid) {
   const at = ((state.config || {}).research || {}).auto_time;     // 点検のおすすめ「自動の更新は夜に」で 21:00
   $("#sc-time").value = s.time || (at && at.length === 5 ? at : "08:00");
   $("#sc-web").checked = !!s.web;
+  $("#sc-limit").innerHTML = rsLimitOptions(Number(s.time_limit) || 0);   // 時間の上限（v0.27.0）
   $("#sc-export-on").checked = !!(s.export && s.export.dir);
   $("#sc-dir").value = (s.export && s.export.dir) || "";
   $("#sc-confirm-ok").checked = false;
@@ -1818,6 +1866,7 @@ $("#sc-ok").addEventListener("click", async () => {
   if (on && !dir) { $("#sc-msg").textContent = "置き場のフォルダを入れてください"; $("#sc-dir").focus(); return; }
   const body = { every: sc.every, weekday: Number($("#sc-weekday").value), day: Number($("#sc-day").value),
     time: $("#sc-time").value || "08:00", web: $("#sc-web").checked && !$("#sc-web").disabled,
+    time_limit: Number($("#sc-limit").value) || 0,
     export: on ? { dir, confirm: $("#sc-confirm-ok").checked } : {} };
   sc.busy = true; $("#sc-ok").disabled = true;
   const r = await scSend("PUT", body);
@@ -1984,14 +2033,17 @@ function renderResearchRequest() {
   const depth = rs.depths.find((d) => d.id === rs.depth) || {};
   const modeLabel = { auto: "自動", local: "ローカルのみ", cloud: "クラウド" }[mode] || mode;
   const purpose = $("#rs-purpose").value.trim();
+  const tl = Number($("#rs-time-limit").value) || 0;          // 時間の上限（分。v0.27.0）
+  const unitReq = (rs.forms[rs.form] || {}).unit || "観点";
   const nExt = rsUrls().length + rs.extFiles.filter((f) => !f.error).length;
   const webMin = rs.web.enabled || nExt ? (depth.web_minutes || {})[prof] || 0 : 0;
   $("#rs-summary").innerHTML = `<span class="rs-sum-i"><span class="rs-sum-k">範囲</span>${esc(clip(info.label, 26))}（${info.docs} 文書）</span>
-    <span class="rs-sum-i"><span class="rs-sum-k">深さ</span>${esc(depth.label || "")}${depth.minutes ? `・約 ${depth.minutes[prof]}${webMin ? `〜${depth.minutes[prof] + webMin}` : ""} 分` : ""}</span>
+    <span class="rs-sum-i"><span class="rs-sum-k">深さ</span>${esc(depth.label || "")}${depth.minutes ? `・${rsDepthRough(depth, prof) ? "目安 " : ""}約 ${depth.minutes[prof]}${webMin ? `〜${depth.minutes[prof] + webMin}` : ""} 分` : ""}</span>
     <span class="rs-sum-i"><span class="rs-sum-k">モード</span>${esc(modeLabel)}</span>
     <span class="rs-sum-i"><span class="rs-sum-k">外部</span>${rs.web.enabled ? "Web 検索あり" : "社内だけ"}${nExt ? `・資料 ${nExt} 件` : ""}</span>
     <span class="rs-sum-i"><span class="rs-sum-k">目的</span>${purpose ? esc(clip(purpose, 20)) : "なし"}</span>
     ${$("#rs-reread").checked ? '<span class="rs-sum-i"><span class="rs-sum-k">読み</span>前に読んだ段落も読み直す</span>' : ""}
+    ${tl ? `<span class="rs-sum-i"><span class="rs-sum-k">時間</span>上限 ${esc(rsLimitLabel(tl))}</span>` : ""}
     <span class="rs-sum-open">${rs.detailsOpen ? "たたむ ▴" : "変える ▾"}</span>`;
   $("#rs-summary").setAttribute("aria-expanded", String(rs.detailsOpen));
   $("#rs-details").classList.toggle("hidden", !rs.detailsOpen);
@@ -2000,8 +2052,9 @@ function renderResearchRequest() {
   $("#rs-scope-count").textContent = `${info.docs} 文書（社外秘 ${info.internal}・公開 ${info.public}）`;
   $("#rs-depths").innerHTML = rs.depths.map((d) => `
     <label class="mode-card ${rs.depth === d.id ? "on" : ""}"><input type="radio" name="rs-depth" value="${esc(d.id)}" ${rs.depth === d.id ? "checked" : ""}>
-      <b>${esc(d.label)}</b><span class="mode-speed">目安 約 ${d.minutes[prof]} 分・LLM 最大 ${d.calls} 回</span>
+      <b>${esc(d.label)}</b><span class="mode-speed" title="${esc(rsEstTitle((d.estimate || {})[prof]))}">${rsDepthRough(d, prof) ? "目安 " : ""}約 ${d.minutes[prof]} 分・LLM 最大 ${d.calls} 回</span>
       <span class="mode-desc">観点 ${d.aspects} 個・観点ごとに段落 ${d.chunks} 件${d.followups ? `・追加の検索 ${d.followups} 回` : ""}</span>
+      ${tl && d.minutes[prof] > tl ? `<span class="mode-desc rs-limit-warn">⏱ 上限 ${esc(rsLimitLabel(tl))}では、読みきれない${esc(unitReq)}が出そうです</span>` : ""}
       ${rs.web.enabled || nExt ? `<span class="mode-desc rs-web-est">🌐 外部の事実を使うと: 観点ごとにページ ${d.web_pages} 件まで・LLM 最大 +${d.web_calls} 回・約 +${(d.web_minutes || {})[prof]} 分</span>` : ""}</label>`).join("");
   const notes = [];                      // 気を付けることがあるときだけ出す
   if (o && o.note) notes.push(`🔒 ${esc(o.note)}`);
@@ -2049,9 +2102,8 @@ function showLedger(opts) {               // opts を渡すと絞り込みを入
   $("#rs-lg-open").setAttribute("aria-current", "page");
   renderResearchList();
   $("#rs-ledger").innerHTML = `<div class="lg">
-    <div class="lg-head"><h2>📒 事実の台帳</h2><span class="muted">LLM 0 回</span></div>
-    <p class="hint">すべての調査の事実を 1 つにまとめています。同じ文書の同じ引用は、どの調査で見つけても 1 つの事実です。
-      誤り・人が確かめたの印は台帳の事実に付くので、どの報告書から付けても外しても同じになります。</p>
+    <div class="lg-head"><h2>📒 事実の台帳${infoBtn("lg")}</h2><span class="muted">LLM 0 回</span></div>
+    ${infoBody("lg", "すべての調査の事実を 1 つにまとめています。同じ文書の同じ引用は、どの調査で見つけても 1 つの事実です。誤り・人が確かめたの印は台帳の事実に付くので、どの報告書から付けても外しても同じになります。")}
     <div class="lg-filters">
       <input type="search" id="lg-q" value="${esc(lg.q)}" placeholder="言葉で探す（主張・引用・文書名）" title="空白で区切ると、すべての言葉を含む事実" aria-label="言葉で探す">
       <select id="lg-folder" aria-label="フォルダで絞る"><option value="">すべてのフォルダ</option></select>
@@ -2236,13 +2288,15 @@ async function createResearch(autoStart) {
   const body = { theme, purpose: $("#rs-purpose").value.trim(), scope: rs.scope, form: rs.form, depth: rs.depth,
     mode: $("#rs-mode").value, auto_start: !!autoStart };
   if ($("#rs-reread").checked) body.reread = true;     // 前に読んだ段落も LLM で読み直す（v0.26.0）
+  const tl = Number($("#rs-time-limit").value) || 0;
+  if (tl) body.time_limit = tl;                         // 時間の上限（分。v0.27.0）
   const ext = { urls: rsUrls(), doc_ids: rs.extFiles.filter((f) => f.id && !f.error).map((f) => f.id) };
   if (ext.urls.length || ext.doc_ids.length) body.external = ext;
   if (rs.origin && rs.origin.chat_id) body.from_chat = { chat_id: rs.origin.chat_id, message_id: rs.origin.message_id };
   const r = await api("/api/research", body);
   $("#rs-plan").disabled = $("#rs-quick").disabled = false;
   if (r.error) { $("#rs-msg").textContent = `❌ ${r.error}`; return; }
-  $("#rs-theme").value = ""; $("#rs-purpose").value = ""; $("#rs-urls").value = ""; $("#rs-reread").checked = false;
+  $("#rs-theme").value = ""; $("#rs-purpose").value = ""; $("#rs-urls").value = ""; $("#rs-reread").checked = false; $("#rs-time-limit").value = "0";
   rs.origin = null; rs.formTouched = false; rs.extFiles = [];
   if (autoStart) rsAskNotify();
   rs.watch.add(r.research.id); rsSave();
@@ -2257,6 +2311,7 @@ $("#rs-quick").addEventListener("click", () => createResearch(true));
 $("#rs-mode").addEventListener("change", renderResearchRequest);
 $("#rs-purpose").addEventListener("input", renderResearchRequest);
 $("#rs-reread").addEventListener("change", renderResearchRequest);
+$("#rs-time-limit").addEventListener("change", renderResearchRequest);
 $("#rs-scope-change").addEventListener("click", () => openScopeModal("research"));
 $("#rs-theme").addEventListener("input", renderResearchRequest);
 $("#rs-theme").addEventListener("keydown", (ev) => {
@@ -2457,14 +2512,80 @@ function rsExtCount(r, aspects) {         // 外部の事実を調べる観点�
 
 function rsMinutes(r, calls) {
   const prof = r.profile || (r.sensitivity === "public" && r.mode !== "local" ? "cloud" : "local");
-  const sec = (r.seconds_per_call || {})[prof] || 20;
+  const k = r.timing && r.timing.kinds;      // v0.27.0: 記録の中央値があれば、いちばん多い仕事（抜き出し）の中央値
+  const sec = k && k.extract && k.extract.sec != null ? Number(k.extract.sec) : (r.seconds_per_call || {})[prof] || 20;
   return Math.max(0, calls) * sec / 60;
 }
 
-const RS_PLAN_HINT = {
-  overview: "観点ごとに文書を調べ、報告書の節にします。<b>カードを押すと直せます</b>（Enter で確定・Esc で取り消し）。ドラッグか Alt＋↑↓ で並べ替えます。",
-  compare: "表の<b>列（比べる対象）</b>と<b>行（比べる項目）</b>を選びます。名前を押すと直せます（Enter で確定・Esc で取り消し）。× で外し、Alt＋←→ で並べ替えます。対象ごとに資料を調べ、マスを資料の値で埋めます。",
-  timeline: "年表の<b>対象</b>・<b>期間</b>・<b>拾う出来事の種類</b>を選びます。種類ごとに資料を調べ、日付は資料の文から読みます（年の無い日付は文書の日付で補い「推定」の印を付けます）。" };
+// ---- 所要時間の見込み（v0.27.0）: research_time.breakdown と同じ式。pc は r.timing（LLM ごと・仕事の種類ごとの 1 回の中央値）
+const RS_KINDS = { plan: "計画", extract: "抜き出し", write: "執筆" };
+const RS_LIMITS = [0, 10, 30, 60];
+function rsSecLabel(s) {
+  s = Number(s) || 0;
+  if (s < 90) return s > 0 ? `${Math.max(1, Math.round(s))} 秒` : "0 秒";
+  if (s < 3600) return `${Math.round(s / 60)} 分`;
+  return `${(s / 3600).toFixed(1)} 時間`;
+}
+function rsLimitLabel(m) {
+  m = Number(m) || 0;
+  if (m <= 0) return "なし";
+  if (m >= 60 && m % 60 === 0) return `${m / 60} 時間`;
+  if (m < 1) return `${Math.round(m * 60)} 秒`;
+  return `${m} 分`;
+}
+function rsLimitOptions(cur) {
+  const list = RS_LIMITS.includes(cur) || !cur ? RS_LIMITS : RS_LIMITS.concat([cur]);
+  return list.map((m) => `<option value="${m}" ${m === (cur || 0) ? "selected" : ""}>${esc(rsLimitLabel(m))}</option>`).join("");
+}
+function rsDepthRough(d, prof) { return !!(((d || {}).estimate || {})[prof] || {}).rough; }
+function rsCountsFor(depthId, n, nExt, form, plan, limit) {   // research.counts_for と同じ
+  const d = rs.depths.find((x) => x.id === depthId) || {};
+  let ext = n * (Math.ceil((d.chunks || 0) / 6) + (d.followups || 0)) + nExt * (d.web_per || 0);
+  const write = form === "timeline" ? 6 : n + 1;
+  const p = plan ? 1 : 0;
+  if (limit != null) { const over = p + ext + write - Math.max(0, limit); if (over > 0) ext = Math.max(0, ext - over); }
+  return { plan: p, extract: ext, write, sections: Math.max(0, write - 1) };
+}
+function rsBreakdown(pc, counts, o = {}) {
+  const form = o.form || "overview", aspects = o.aspects || 0;
+  const ln = (pc.parallel || 1) >= 2 ? 2 : 1;
+  const saved = Math.max(0, Math.min(o.saved || 0, counts.extract || 0));
+  const calls = { plan: Math.max(0, counts.plan || 0), extract: Math.max(0, (counts.extract || 0) - saved), write: Math.max(0, counts.write || 0) };
+  const sections = Math.min(calls.write, Math.max(0, counts.sections || 0));
+  const parts = [];
+  let total = 0;
+  for (const [k, label] of Object.entries(RS_KINDS)) {
+    const got = ((pc.kinds || {})[k] || {}).sec, n = calls[k], each = got != null && !Number.isNaN(Number(got)) ? Number(got) : 20;
+    if (!n) continue;
+    let sec = n * each;
+    if (ln >= 2 && k === "extract" && form !== "compare" && aspects >= 2) sec /= ln;
+    if (ln >= 2 && k === "write" && sections >= 2) sec = (sections / ln + (n - sections)) * each;
+    total += sec;
+    parts.push({ kind: k, label, calls: n, each });
+  }
+  total += (o.webSec || 0) / (ln >= 2 && form !== "compare" && aspects >= 2 ? ln : 1);
+  const minutes = total > 0 ? Math.max(1, Math.round(total / 60)) : 0;
+  const inner = parts.map((x) => `${x.label} ${x.calls} 回 ${x.calls === 1 ? "" : "各 "}${rsSecLabel(x.each)}`).join("・");
+  const tail = [];
+  if (saved) tail.push(`読み済みで ${saved} 回分を省く`);
+  if (ln >= 2 && (aspects >= 2 || sections >= 2)) tail.push(`${ln} つずつ並べて${form === "compare" ? "書く" : "読む"}`);
+  const detail = inner ? `（${inner}${tail.length ? `。${tail.join("・")}` : ""}）` : "";
+  return { seconds: total, minutes, rough: !!pc.rough, records: pc.records || 0, parts, lanes: ln, saved, detail,
+    text: `${pc.rough ? "目安 " : ""}約 ${minutes} 分${detail}` };
+}
+function rsEstTitle(e) {
+  if (!e || !e.text) return "";
+  return e.text + (e.rough ? `\nこの LLM で調べた記録がまだ少ないため（${e.records || 0} 回）、点検の中央値か既定の秒数で見積もった目安です。`
+    : "\n調査で LLM を呼んだ記録の、仕事の種類（計画・抜き出し・執筆）ごとの中央値で見積もっています。");
+}
+
+const RS_PLAN_HINT = {                    // [いつも出す 1 文, i で出す続き]
+  overview: ["観点ごとに文書を調べ、報告書の節にします。<b>カードを押すと直せます</b>。",
+    "Enter で確定・Esc で取り消し。ドラッグか Alt＋↑↓ で並べ替えます。× で外せます。"],
+  compare: ["表の<b>列（比べる対象）</b>と<b>行（比べる項目）</b>を選びます。",
+    "名前を押すと直せます（Enter で確定・Esc で取り消し）。× で外し、Alt＋←→ で並べ替えます。対象ごとに資料を調べ、マスを資料の値で埋めます。"],
+  timeline: ["年表の<b>対象</b>・<b>期間</b>・<b>拾う出来事の種類</b>を選びます。",
+    "種類ごとに資料を調べ、日付は資料の文から読みます（年の無い日付は文書の日付で補い「推定」の印を付けます）。"] };
 const RS_ITEM_PICKS = ["価格・費用", "仕様・性能", "納期・時期", "保証・サポート", "実績"];   // 比べる項目の候補（generic_items の後ろに）
 
 function rsForm(r) { return ["compare", "timeline"].includes(r.form) ? r.form : "overview"; }
@@ -2481,7 +2602,8 @@ function renderPlanEditor() {
   $("#rs-body").innerHTML = `
     <div class="rs-band" id="rs-plan-band"></div>
     <div class="rs-reuse hidden" id="rs-reuse" role="status"></div>
-    <p class="hint rs-plan-hint">${RS_PLAN_HINT[form]}</p>
+    <p class="hint rs-plan-hint">${RS_PLAN_HINT[form][0]}${infoBtn(`plan-${form}`, "操作の説明")}</p>
+    ${infoBody(`plan-${form}`, RS_PLAN_HINT[form][1])}
     <div class="warn-text rs-plan-msg" id="rs-plan-msg" role="status"></div>
     <div class="rs-plan-ext" id="rs-plan-ext"></div>
     ${form === "overview" ? '<ol class="rs-cards" id="rs-aspects"></ol><div class="rs-add-card" id="rs-add-card"></div>'
@@ -2523,34 +2645,72 @@ function renderPlanExt() {                // Web の入り切り・送らない�
     lines.push(`<details class="rs-mats"><summary>📎 渡した資料 ${(ext.urls || []).length + files.length} 件（すべての観点で使います）</summary><ul>${items}</ul></details>`);
   }
   const unit = pe.form === "timeline" ? "出来事の種類" : rsUnit(r);
-  if (web) lines.push(`<div class="hint">🌐 「社内＋Web」の${unit}は、検索語で Web を調べ、ページを${unit}ごとに ${(r.web || {}).pages || 5} 件まで取ります（外へ送るのは検索語と URL だけ）。社内の事実を先に書き、外部の事実で補います。</div>`);
+  if (web) lines.push(`<div class="hint">🌐 「社内＋Web」の${unit}は、Web も調べます。${infoBtn("plan-web")}</div>`
+    + infoBody("plan-web", `検索語で Web を調べ、ページを${unit}ごとに ${(r.web || {}).pages || 5} 件まで取ります（外へ送るのは検索語と URL だけ）。社内の事実を先に書き、外部の事実で補います。`, "div"));
   el.innerHTML = lines.join("");
 }
 
 function renderPlanBand() {
   const r = rs.detail.research, pe = rs.planEdit;
   const n = pe.aspects.length;
-  const d = rs.depths.find((x) => x.id === r.depth) || {};
-  const nExt = rsExtCount(r, pe.aspects);
-  const nWeb = (r.web || {}).enabled ? pe.aspects.filter((a) => a.web).length : 0;
-  const limit = (d.calls || r.budget) + nExt * (d.web_per || 0);
-  const min = Math.max(1, Math.round(rsMinutes(r, Math.min(limit, rsCalls(r.depth, n, nExt, pe.form)) - r.calls) + nWeb * ((r.web || {}).seconds || 10) / 60));
   const why = rsPlanProblem(pe);
-  const what = pe.form === "compare" ? `対象 ${n}・項目 ${pe.items.length}` : pe.form === "timeline" ? `出来事 ${n} 種類` : `観点 ${n} 個`;
+  const tl = Number((r.plan || {}).time_limit) || 0;
+  const unit = pe.form === "timeline" ? "出来事の種類" : rsUnit(r);
   $("#rs-plan-band").innerHTML = `
     <button class="btn primary big" id="rs-start" type="button" ${pe.form === "overview" && !n ? "disabled" : ""} ${why ? 'aria-describedby="rs-why"' : ""}>この計画で調査を始める</button>
     <span class="seg-btns" role="radiogroup" aria-label="深さ">${rs.depths.map((x) => `<button type="button" role="radio" aria-checked="${x.id === r.depth}"
       class="seg ${x.id === r.depth ? "on" : ""}" data-depth="${esc(x.id)}" title="観点ごとに段落 ${x.chunks} 件${x.followups ? `・追加の検索 ${x.followups} 回` : ""}・LLM 最大 ${x.calls} 回">${esc(x.label)}</button>`).join("")}</span>
-    <span class="rs-est">${what}${nWeb ? `（うち社内＋Web ${nWeb}）` : ""}・目安 約 ${min} 分</span>
+    <span class="rs-est" id="rs-est"></span>
+    <label class="rs-limit" title="この時間で読むのをやめ、残りの${esc(unit)}は読まずに報告書を書きます（執筆の分は先に取り置きます）">⏱ 時間の上限
+      <select id="rs-plan-limit">${rsLimitOptions(tl)}</select></label>
+    <span class="rs-limit-over hidden" id="rs-limit-over" role="status"></span>
+    ${infoBody("plan-est", "", "span", "rs-est-detail")}
     ${why ? `<span class="rs-why" id="rs-why">${esc(why)}</span>` : ""}
     <span class="spacer"></span>
     <button class="btn" id="rs-cancel" type="button">取りやめる</button>`;
+  renderPlanEstimate();
   renderPlanExt();
   rsLoadReuse();
   if (pe.form !== "overview") return;
   const used = new Set(pe.aspects.map((a) => a.title));
   $("#rs-add-card").innerHTML = `<button class="btn" id="rs-add" type="button">＋ 観点を足す</button>
     ${RS_SUGGEST.filter(([t]) => !used.has(t)).map(([t]) => `<button class="pick" type="button" data-suggest="${esc(t)}" title="観点「${esc(t)}」を足す">＋ ${esc(t)}</button>`).join("")}`;
+}
+
+// 計画の見込み（v0.27.0）: 仕事の種類ごとの回数 × 記録の中央値。読み済みで省ける抜き出しは引く。時間の上限を超えそうなら出す
+function rsPlanEstimate() {
+  const r = rs.detail.research, pe = rs.planEdit;
+  const n = pe.aspects.length;
+  const d = rs.depths.find((x) => x.id === r.depth) || {};
+  const nExt = rsExtCount(r, pe.aspects);
+  const nWeb = (r.web || {}).enabled ? pe.aspects.filter((a) => a.web).length : 0;
+  const limit = (d.calls || r.budget) + nExt * (d.web_per || 0);
+  const counts = rsCountsFor(r.depth, n, nExt, pe.form, r.status === "planning", limit - r.calls);
+  const u = rs.reuse && rs.reuse.id === r.id && !(r.plan || {}).reread ? rs.reuse : null;
+  return rsBreakdown(r.timing || { kinds: {}, parallel: 1, rough: true }, counts,
+    { saved: u ? u.calls || 0 : 0, form: pe.form, webSec: nWeb * ((r.web || {}).seconds || 10), aspects: n });
+}
+
+function renderPlanEstimate() {
+  const el = $("#rs-est"), r = rs.detail && rs.detail.research, pe = rs.planEdit;
+  if (!el || !r || !pe) return;
+  const n = pe.aspects.length;
+  const nWeb = (r.web || {}).enabled ? pe.aspects.filter((a) => a.web).length : 0;
+  const what = pe.form === "compare" ? `対象 ${n}・項目 ${pe.items.length}` : pe.form === "timeline" ? `出来事 ${n} 種類` : `観点 ${n} 個`;
+  const e = rsPlanEstimate();
+  el.innerHTML = `${what}${nWeb ? `（うち社内＋Web ${nWeb}）` : ""}・<b>${e.rough ? "目安 " : ""}約 ${e.minutes} 分</b>${e.detail ? infoBtn("plan-est", "見込みの内訳") : ""}`;
+  el.title = rsEstTitle(e);
+  const ed = $("#info-plan-est");
+  if (ed) {
+    ed.textContent = e.detail ? `見込みの内訳: ${e.detail.replace(/^（|）$/g, "")}${e.rough ? "。記録が少ないあいだは目安です" : ""}` : "";
+    if (!e.detail) ed.hidden = true;
+  }
+  const tl = Number((r.plan || {}).time_limit) || 0;
+  const over = $("#rs-limit-over");
+  const isOver = !!tl && e.seconds > tl * 60;
+  const unit = pe.form === "timeline" ? "出来事の種類" : rsUnit(r);
+  over.classList.toggle("hidden", !isOver);
+  over.textContent = isOver ? `⏱ 見込みが上限 ${rsLimitLabel(tl)}を超えます。上限で読むのをやめ、残りの${unit}は読まずに書きます（あとで調べ直せます）` : "";
 }
 
 // 読みの使い回し（v0.26.0）: 計画の段階で「読む段落のうち何件は読み済みか」を出す。保存した計画（r.plan）と深さが変わったときだけ聞き直す
@@ -2564,7 +2724,7 @@ async function rsLoadReuse(force) {
   const out = await api(`/api/research/${r.id}/reuse`);
   if (seq !== rs.reuseSeq) return;
   rs.reuse = out.error ? null : { ...out.reuse, id: r.id };
-  renderPlanReuse();
+  renderPlanReuse(); renderPlanEstimate();
 }
 
 function renderPlanReuse() {
@@ -2576,15 +2736,16 @@ function renderPlanReuse() {
   if (!(u && u.chunks) && !reread) { el.innerHTML = ""; return; }
   const text = !u || !u.chunks ? "前に読んだ段落も LLM で読み直します。"
     : reread ? `読む段落 ${u.total} 件のうち ${u.chunks} 件は前にも読んでいますが、今回は LLM で読み直します（LLM 約 ${u.calls} 回分多くかかります）。`
-    : `読む段落 ${u.total} 件のうち <b>${u.chunks} 件は読み済み</b>（LLM 約 ${u.calls} 回分を省けます）。同じ問い・同じ形・同じ LLM で前に読んだ段落は、前の読みを使います（引用は今の本文で確かめ直します）。`;
-  el.innerHTML = `<span class="rs-reuse-i" aria-hidden="true">♻️</span><span class="rs-reuse-t">${text}</span>
+    : `読む段落 ${u.total} 件のうち <b>${u.chunks} 件は読み済み</b>（LLM 約 ${u.calls} 回分を省けます）。`;
+  el.innerHTML = `<span class="rs-reuse-i" aria-hidden="true">♻️</span><span class="rs-reuse-t">${text}${infoBtn("plan-reuse")}
+    ${infoBody("plan-reuse", "同じ問い・同じ形・同じ LLM で前に読んだ段落は、LLM で読み直さずに前の読みを使います（引用は今の本文で確かめ直します）。モデルのつまずきを確かめたいとき・文書の読み方を変えたときは「前に読んだ段落も読み直す」を入れます。", "span")}</span>
     <label class="check rs-reread" title="モデルのつまずきを確かめたいとき・文書の読み方を変えたときなどに入れます"><input type="checkbox" id="rs-plan-reread" ${reread ? "checked" : ""}> 前に読んだ段落も読み直す</label>`;
   $("#rs-plan-reread").onchange = async (ev) => {
     const on = ev.target.checked;
     const out = await api(`/api/research/${r.id}/plan`, { reread: on });
     if (out.error) { toast(out.error); ev.target.checked = !on; return; }
     r.plan = out.research.plan;
-    renderPlanReuse(); renderResearchHead();
+    renderPlanReuse(); renderPlanEstimate(); renderResearchHead();
     const box = $("#rs-plan-reread"); if (box) box.focus();
   };
 }
@@ -2721,7 +2882,7 @@ function renderPlanForm() {
         ${rsChipsHtml("items", pe.items, "比べる項目", { max: 30, limit: L.items[1], placeholder: "＋ 項目を足す（Enter・「、」で区切って複数）" })}
         ${pe.items.length < L.items[1] ? rsPicksHtml("items", rs.genericItems.concat(RS_ITEM_PICKS), pe.items) : ""}</div>
       <div class="rs-pf-row">
-        <div class="rs-pf-label"><b>できあがる表</b><span class="muted">マスは資料の値で埋めます。資料に無いマスは「${RS_EMPTY}」、資料によって値が違うマスは「食い違い」と印を付けます</span></div>
+        <div class="rs-pf-label"><b>できあがる表</b>${infoBtn("pf-table")}${infoBody("pf-table", `マスは資料の値で埋めます。資料に無いマスは「${RS_EMPTY}」、資料によって値が違うマスは「食い違い」と印を付けます。`, "span")}</div>
         ${rsPreviewTable(names, pe.items)}</div>
       ${web && names.length ? rsWebRows(pe, "対象") : ""}`;
   } else {
@@ -2740,7 +2901,7 @@ function renderPlanForm() {
         ${rsChipsHtml("events", names, "拾う出来事", { max: 40, limit: L.events[1], placeholder: "＋ 出来事の種類を足す（Enter）" })}
         ${names.length < L.events[1] ? rsPicksHtml("events", rs.eventSuggest, names) : ""}</div>
       <div class="rs-pf-row">
-        <div class="rs-pf-label"><b>できあがる年表</b><span class="muted">日付の順に並べ、1 年を超えるときは四半期ごとにまとめます。資料での書き方も残します</span></div>
+        <div class="rs-pf-label"><b>できあがる年表</b>${infoBtn("pf-tl")}${infoBody("pf-tl", "日付の順に並べ、1 年を超えるときは四半期ごとにまとめます。資料での書き方も残します。", "span")}</div>
         ${rsPreviewTimeline(names)}</div>
       ${web && names.length ? rsWebRows(pe, "出来事") : ""}`;
     rsPeriodMsg();
@@ -3040,22 +3201,26 @@ function renderResearchProgress() {
   const ask = rsNotifyReady() && Notification.permission === "default"
     ? ' <button class="link-btn" type="button" id="rs-allow-notify">ブラウザの通知も受け取る</button>' : "";
   const paused = r.status === "paused";
+  const tlog = r.status === "running" ? [...log].reverse().find((x) => x.stage === "時間") : null;   // 時間の上限（v0.27.0）
+  const lanes = r.status === "running" ? [...log].reverse().find((x) => x.stage === "同時に読む") : null;
   $("#rs-body").innerHTML = `${paused ? rsPauseCard(r) : `
     <div class="rs-progress">
       <div class="rs-big">${esc(head)}${r.status === "running" ? `<span class="rs-remain">・${esc(rsRemaining(r))}</span>` : ""}</div>
       <div class="rs-bar" title="${Math.round((r.progress || 0) * 100)}%"><span style="width:${Math.round((r.progress || 0) * 100)}%"></span></div>
+      ${tlog ? `<div class="rs-limit-run">⏱ ${esc(tlog.text)}</div>` : ""}${lanes ? `<div class="rs-limit-run">⇉ ${esc(lanes.text)}</div>` : ""}
       <div class="rs-keep">ほかの画面へ移っても調査は続きます。終わったらお知らせします。${ask}</div>
       <div class="row wrap gap-s"><button class="btn danger" id="rs-stop" type="button">中止（集めた事実で報告書を作る）</button>
         <span class="muted">事実 ${kept.length} 件${dropped ? `（引用を本文で確かめられず捨てた ${dropped} 件）` : ""}・LLM ${r.calls}/${r.budget} 回</span></div>
     </div>`}
     <div class="rs-asps">${aspects.map((a, i) => {
       const fs = kept.filter((f) => (f.group || f.aspect) === a.id);
-      const st = a.skip && a.status !== "skipped" ? "skip" : a.status || "waiting";
+      const st0 = a.skip && a.status !== "skipped" ? "skip" : a.status || "waiting";
+      const st = st0 === "done" && a.timeup ? "timeup" : st0;
       const nWeb = fs.filter((f) => f.origin === "web").length;
-      const label = { running: "調べています", skip: "飛ばす予定", skipped: "飛ばした", done: `事実 ${fs.length} 件${nWeb ? `（外部 ${nWeb}）` : ""}`, stopped: "中止", waiting: "待ち",
+      const label = { timeup: `時間の上限で読みきれなかった${fs.length ? `・事実 ${fs.length} 件` : ""}`, running: "調べています", skip: "飛ばす予定", skipped: "飛ばした", done: `事実 ${fs.length} 件${nWeb ? `（外部 ${nWeb}）` : ""}`, stopped: "中止", waiting: "待ち",
         paused: `止まった・事実 ${fs.length} 件${a.unread ? `・読めなかった段落 ${a.unread}` : ""}` }[st] || st;
       const webLine = a.web && (r.web || {}).enabled ? `<div class="rs-asp-web muted">🌐 社内＋Web${a.web_pages != null ? `・ページ ${a.web_pages} 件` : ""}${a.web_facts != null ? `・外部の事実 ${a.web_facts} 件` : ""}${a.web_note ? `・${esc(a.web_note)}` : ""}</div>` : "";
-      const canSkip = !paused && !a.skip && ["waiting", "running"].includes(a.status || "waiting");
+      const canSkip = !paused && !a.skip && !a.timeup && ["waiting", "running"].includes(a.status || "waiting");
       return `<details class="rs-asp as-${esc(st)}" data-aid="${esc(a.id)}" ${rs.openAspects.has(a.id) ? "open" : ""}>
         <summary><span class="rs-asp-ic" aria-hidden="true">${RS_ASPECT_ICON[st] || "⏳"}</span><span class="rs-asp-no">${i + 1}</span>
           <span class="rs-asp-t">${esc(a.title)}${a.web && (r.web || {}).enabled ? ' <span class="rs-asp-wb" title="社内＋Web">🌐</span>' : ""}</span><span class="muted rs-asp-st">${esc(label)}${a.cut ? "・上限のため段落を減らした" : ""}${st === "running" && fs.length ? `・事実 ${fs.length} 件` : ""}</span>${a.reused ? `<span class="rs-reused" title="同じ問い・同じ形・同じ LLM で前に読んだ段落は、LLM で読み直さずに前の読みを使いました（引用は今の本文で確かめ直しています）">♻ 前に読んだ ${a.reused} 件${a.reused_calls ? `・LLM ${a.reused_calls} 回分` : ""}</span>` : ""}
@@ -3380,7 +3545,7 @@ function renderUpdateBand() {             // 範囲に文書が増えた・無�
   const show = !RS_ACTIVE.includes(r.status) && !rs.ver && (nNew || nGone || nWait);
   el.classList.toggle("hidden", !show);
   if (!show) { el.innerHTML = ""; return; }
-  if (!rs.upd || rs.upd.id !== r.id) rs.upd = { id: r.id, open: false, docs: false, web: false };
+  if (!rs.upd || rs.upd.id !== r.id) rs.upd = { id: r.id, open: false, docs: false, web: false, limit: 0 };
   const u = rs.upd, e = n.estimate || {};
   const goneFacts = (n.gone || []).reduce((s, g) => s + (g.facts || 0), 0);
   const what = [nNew ? `範囲の文書が <b>${nNew} 件</b>増えました` : "",
@@ -3404,6 +3569,8 @@ function renderUpdateBand() {             // 範囲に文書が増えた・無�
     ${u.open && can ? `<div class="rs-upd-panel" id="rs-upd-panel">
       <div><b>${esc(plan)}</b> <span id="rs-upd-est">${calls ? esc(rsCallsText(r, calls)) : "LLM は使いません"}</span></div>
       ${webOn ? `<label class="check"><input type="checkbox" id="rs-upd-web" ${u.web ? "checked" : ""}> 🌐 Web も検索し直す（「社内＋Web」の ${e.web_aspects} ${esc(unit)}・前に読んだページの段落は読み直しません）</label>` : ""}
+      <label class="rs-limit" title="この時間で新しい文書を読むのをやめ、残りの${esc(unit)}は読まずに書きます">⏱ 時間の上限
+        <select id="rs-upd-limit">${rsLimitOptions(u.limit || 0)}</select></label>
       <ul class="rs-upd-notes">
         <li>新しい文書に${esc(unit)}の言葉を含む段落が無ければ、その${esc(unit)}では LLM を使いません。</li>
         <li>新しい事実の入る節と要旨だけを書き直します${rsForm(r) === "overview" ? "" : "（表・年表はプログラムで組み直します）"}。<b>人が直した節は書き直さず</b>、入れられる事実を節の下に出します。</li>
@@ -3418,7 +3585,7 @@ async function rsUpdateGo() {
   const r = rs.detail.research, u = rs.upd || {};
   const b = $("#rs-upd-go");
   if (b) b.disabled = true;
-  const out = await api(`/api/research/${r.id}/update`, { web: !!u.web });
+  const out = await api(`/api/research/${r.id}/update`, { web: !!u.web, ...(u.limit ? { time_limit: u.limit } : {}) });
   if (out.error) { const m = $("#rs-upd-msg2"); if (m) m.textContent = `❌ ${out.error}`; if (b) b.disabled = false; return; }
   rs.upd = null;
   rs.watch.add(r.id); rsSave();
@@ -3493,7 +3660,7 @@ function rsCandsHtml(x) {                 // 人が直した節の「足せる�
     <div class="rs-cands-acts">${table ? `<button class="btn small" type="button" data-cand="rebuild" title="事実から${what}をプログラムで組み直します（手直しは消えます）">${what}を組み直す</button>
         <span class="muted">組み直すと、この${what}の手直しは消えます（LLM は使いません）。</span>`
       : `<button class="btn small" type="button" data-cand="rewrite" title="足せる事実を入れて、LLM に節を書き直させます（LLM 1 回）">事実を入れて書き直す</button>
-        <span class="muted">入れる: 末尾に箇条書きで足します。書き直す: ${r.sensitivity === "public" ? "" : "ローカル LLM で"}LLM 1 回（調査の回数には数えません・元の文に戻せます）。</span>`}</div></div>`;
+        ${infoBtn(`rs-cands-${x.key}`)}${infoBody(`rs-cands-${x.key}`, `入れる: 末尾に箇条書きで足します。書き直す: ${r.sensitivity === "public" ? "" : "ローカル LLM で"}LLM 1 回（調査の回数には数えません・元の文に戻せます）。`, "span")}`}</div></div>`;
 }
 
 async function rsCandAction(t) {
@@ -3582,7 +3749,8 @@ function renderVersionView() {            // 前の版（読むだけ）と、�
       <b>版を比べる</b> <select id="rs-diff-a" aria-label="前の版">${rsVerOptions(r, d.a)}</select> <span aria-hidden="true">→</span> <select id="rs-diff-b" aria-label="後の版">${rsVerOptions(r, d.b)}</select>
       <label class="check"><input type="checkbox" id="rs-diff-changed" ${v.changed ? "checked" : ""}> 違いのある節だけ（${d.changed}/${(d.sections || []).length} 節）</label>
       <span class="spacer"></span><button class="btn primary small" type="button" id="rs-ver-back">いまの版に戻る</button></div>
-    <p class="hint">文の単位で比べます。<span class="rs-d add">＋ 足した文</span> <span class="rs-d del">－ 消えた文</span>　出典の番号は第 ${d.b} 版のものです（第 ${d.b} 版に無い出典は「第 ${d.a} 版 S3」のように示します）。番号の振り直しは違いに数えません。</p>
+    <p class="hint"><span class="rs-d add">＋ 足した文</span> <span class="rs-d del">－ 消えた文</span>${infoBtn("rs-diff", "比べ方の説明")}</p>
+    ${infoBody("rs-diff", `文の単位で比べます。出典の番号は第 ${d.b} 版のものです（第 ${d.b} 版に無い出典は「第 ${d.a} 版 S3」のように示します）。番号の振り直しは違いに数えません。`)}
     ${shown.length ? shown.map((x) => `<section class="rs-dsec"><h3>${esc(x.heading)} <span class="muted">${x.only === "a" ? `（第 ${d.b} 版には無い節）` : x.only === "b" ? `（第 ${d.a} 版には無い節）` : ""}${x.added || x.removed ? `＋${x.added} －${x.removed}` : "違いなし"}</span></h3>
       <ul class="rs-dops">${rsDiffOps(x.ops)}</ul></section>`).join("") : `<p class="hint">第 ${d.a} 版と第 ${d.b} 版の本文に違いはありません。</p>`}`;
 }
@@ -3639,12 +3807,36 @@ function renderResearchReport() {
     <div id="rs-lg-band">${rsLedgerBand()}</div>
     ${rsSentHtml()}${rsCallsHtml()}<div id="rs-exp-wrap">${rsExportsHtml()}</div>
     ${(r.warnings || []).length ? `<div class="rs-warn">${r.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join("")}</div>` : ""}
+    ${rsTimeupHead(r)}
     ${r.status === "failed" ? `<p class="warn-text">調査は途中で失敗しました。集めた事実で作った報告書です。${esc(r.error || "")}</p>` : ""}
     ${r.sensitivity === "public" ? "" : '<div class="rs-secret">【社外秘】この報告書は社外秘の資料を含みます。社外へ出さないでください（書き出した Word・Excel・PowerPoint・共有用の HTML・Markdown にも印が入ります）。</div>'}
     <div id="rs-view-body"></div>`;
   renderJobBand(); renderAddPanel(); renderUpdateBand();
   rsRenderStatline();
   renderRsViewBody();
+}
+
+// 時間の上限で読みきれなかった観点（v0.27.0）: 報告書の頭と、その節に出す。節の［この観点を調べ直す］で足せる
+const RS_TIMEUP = "時間の上限のため読みきれませんでした";
+function rsTimeupHead(r) {
+  const as = (r.plan.aspects || []).filter((a) => a.timeup && !a.skip);
+  if (!as.length) return "";
+  const limit = ((r.body || {}).meta || {}).time_limit || (r.plan || {}).time_limit;
+  const unit = rsForm(r) === "timeline" ? "出来事の種類" : rsUnit(r);
+  const can = !RS_ACTIVE.includes(r.status) && r.status !== "paused";
+  return `<div class="rs-timeup rs-timeup-head" role="note"><span class="rs-timeup-i" aria-hidden="true">⏱</span>
+    <span>${RS_TIMEUP}${limit ? `（上限 ${esc(rsLimitLabel(limit))}）` : ""}: ${as.map((a) => `「${esc(a.title)}」`).join("・")}。${can ? infoBtn("timeup-head")
+      + infoBody("timeup-head", `調べ直すと、その${esc(unit)}だけを読んで節と要旨を書き直します（時間の上限は付けません）。`, "span") : ""}</span>
+    ${can ? `<span class="rs-timeup-btns">${as.map((a) => `<button class="btn small" type="button" data-rerun="${esc(a.id)}">「${esc(clip(a.title, 14))}」を調べ直す</button>`).join("")}</span>` : ""}</div>`;
+}
+function rsSecTimeup(x, canRerun, unit) {
+  const r = rs.detail.research;
+  const a = x.aspect ? (r.plan.aspects || []).find((y) => y.id === x.aspect) : null;
+  if (!(a ? a.timeup : x.timeup)) return "";
+  const n = Math.max(Number((a || {}).facts) || 0, Number(x.facts) || 0);     // 読めた分の事実（ほかの節にまとめた分も数える）
+  return `<div class="rs-timeup" role="note"><span class="rs-timeup-i" aria-hidden="true">⏱</span>
+    <span>${RS_TIMEUP}。${n ? `読めた段落の事実（${n} 件）だけで書いています。` : `この${esc(unit)}は、段落を読む前に時間になりました。`}</span>
+    ${canRerun ? `<button class="btn small" type="button" data-rerun="${esc(x.aspect)}">この${esc(unit)}を調べ直す</button>` : ""}</div>`;
 }
 
 function rsLedgerBand() {                 // 事実の台帳（v0.20.0）から伝わった印: 元の文書が変わった・ほかの調査の誤り・確かめ
@@ -3721,10 +3913,9 @@ function rsCallsBody(d) {
   const list = d.calls || [], sm = d.summary || {};
   if (!list.length) return '<p class="hint">この調査の記録はありません（v0.19.0 より前の調査、または記録の前に終わった調査です）。</p>';
   const min = (sec) => (sec >= 90 ? `${Math.round(sec / 60)} 分` : `${Math.round(sec)} 秒`);
-  return `<p class="hint">仕事ごとの時間と、答えの形が崩れた回数です。秒数は、ほかの仕事が LLM を使い終わるのを待った分を除いています。
-      設定 › 調査 の「実際の LLM で点検する」で、深さごとの時間の見込みとおすすめの設定が分かります。</p>
-    <div class="rs-calls-sum">合計 ${min(sm.seconds || 0)}・1 回の中央値 ${sm.median} 秒・最長 ${sm.max} 秒${sm.retries ? `・やり直し ${sm.retries} 回` : ""}${sm.shaped ? `・形の崩れ ${sm.broken_shaped}/${sm.shaped} 回（計画・事実の抜き出し）` : ""}${sm.errors ? `・呼べなかった ${sm.errors} 回` : ""}
-      <span class="muted">（${(sm.tasks || []).map((t) => `${esc(t.label)} ${t.n} 回 ${min(t.seconds)}`).join("・")}）</span></div>
+  return `<div class="rs-calls-sum">合計 ${min(sm.seconds || 0)}・1 回の中央値 ${sm.median} 秒・最長 ${sm.max} 秒${sm.retries ? `・やり直し ${sm.retries} 回` : ""}${sm.shaped ? `・形の崩れ ${sm.broken_shaped}/${sm.shaped} 回（計画・事実の抜き出し）` : ""}${sm.errors ? `・呼べなかった ${sm.errors} 回` : ""}
+      <span class="muted">（${(sm.tasks || []).map((t) => `${esc(t.label)} ${t.n} 回 ${min(t.seconds)}`).join("・")}）</span>${infoBtn("rs-calls")}</div>
+    ${infoBody("rs-calls", "仕事ごとの時間と、答えの形が崩れた回数です。秒数は、ほかの仕事が LLM を使い終わるのを待った分を除いています。設定 › 調査 の「実際の LLM で点検する」で、深さごとの時間の見込みとおすすめの設定が分かります。")}
     <div class="rd-log"><table class="log-table rs-calls-table"><tr><th>時刻</th><th>仕事</th><th class="num">秒</th><th class="num">送った字数</th><th class="num">返った字数</th><th>形</th></tr>
     ${list.map((c) => `<tr class="${c.shape ? "bad" : ""}"><td class="nowrap">${esc(fmtDate(c.at).slice(11, 19))}</td><td class="nowrap">${esc(c.label)}</td>
       <td class="num">${Number(c.seconds).toFixed(1)}</td><td class="num">${Number(c.sent).toLocaleString()}</td><td class="num">${Number(c.got).toLocaleString()}</td>
@@ -3756,7 +3947,8 @@ function renderRsViewBody() {
         <span class="spacer"></span>
         <a class="btn small" href="/api/research/${esc(r.id)}/export?format=xlsx" download>Excel で書き出す</a></div>
       ${rsTableHtml(x.text, true)}
-      <p class="hint">マスの値は、資料の本文にそのままある引用から取りました（数字は引用の中にあることを確かめています）。番号を押すと元の文書を開きます。${busy ? "" : "列の見出しの ↻ で、その対象だけを調べ直せます。"}${x.edited ? "この表は手直ししてあります。" : ""}</p>`;
+      <p class="hint">マスの値は、資料の本文にある引用から取りました。${x.edited ? "この表は手直ししてあります。" : ""}${infoBtn("rs-table")}</p>
+      ${infoBody("rs-table", `数字は引用の中にあることを確かめています。番号を押すと元の文書を開きます。${busy ? "" : "列の見出しの ↻ で、その対象だけを調べ直せます。"}`)}`;
   } else if (rs.view === "timeline") {
     const periods = secs.filter((y) => y.kind === "period");
     const kinds = r.plan.aspects || [];
@@ -3769,7 +3961,8 @@ function renderRsViewBody() {
           <ol class="rs-tl-rows">${(y.rows || []).map(rsTlRow).join("")}</ol>
           <details class="rs-tl-flow"><summary>この時期の流れを読む</summary><div class="answer">${rsRender(y.text)}</div></details></section>`).join("")
         : '<p class="hint">日付の分かる出来事は見つかりませんでした。「資料で分からなかったこと」も見てください。</p>'}
-      <p class="hint">日付は資料の文からプログラムで読みました。「資料では」は資料での日付の書き方です。番号を押すと元の文書を開きます。</p>`;
+      <p class="hint">日付は資料の文から読みました。${infoBtn("rs-tl")}</p>
+      ${infoBody("rs-tl", "日付はプログラムで読みました。「資料では」は資料での日付の書き方です。番号を押すと元の文書を開きます。")}`;
   } else if (rs.view === "facts") {
     const aspects = r.plan.aspects || [];
     const kept = rs.detail.facts.filter((f) => f.verified && !f.dup && !f.excluded);
@@ -3780,7 +3973,8 @@ function renderRsViewBody() {
     const nAdopted = dropped.filter((f) => f.adopted).length;
     const title = Object.fromEntries(aspects.map((a) => [a.id, a.title]));
     const acts = !busy;
-    box.innerHTML = `<p class="hint">${esc(unit)}ごとに、資料から抜き出した事実です（引用が資料の本文にそのままあることを確かめた分）。番号を押すと元の文書を開きます。${acts ? "誤りと分かった事実は［誤り］を押すと、使った文に黄色の印が付き、書き直しの材料から外します。" : ""}${nWrong ? `<b class="rs-f-wrong">誤り ${nWrong} 件</b>` : ""}</p>
+    box.innerHTML = `<p class="hint">${esc(unit)}ごとに、資料から抜き出した事実です。${nWrong ? `<b class="rs-f-wrong">誤り ${nWrong} 件</b>` : ""}${infoBtn("rs-facts")}</p>
+      ${infoBody("rs-facts", `引用が資料の本文にそのままあることを確かめた分です。番号を押すと元の文書を開きます。${acts ? "誤りと分かった事実は［誤り］を押すと、使った文に黄色の印が付き、書き直しの材料から外します。" : ""}`)}
       ${aspects.map((a) => { const fs = kept.filter((f) => (f.group || f.aspect) === a.id); return `<details class="rs-more" ${fs.length ? "open" : ""}><summary>${esc(a.title)}（${fs.length} 件）${busy ? ""
         : ` <button class="btn small rs-sum-btn" type="button" data-rerun="${esc(a.id)}" title="この${esc(unit)}の事実を集め直す">調べ直す</button>`}</summary>${fs.length ? rsFactItems(fs, null, acts) : `<p class="hint">ありません${rsForm(r) === "overview" ? "（重なった事実はほかの観点の節で使いました）" : ""}。</p>`}</details>`; }).join("")}
       ${dups.length ? `<details class="rs-more"><summary>観点の間で重なった事実 ${dups.length} 件</summary>
@@ -3788,14 +3982,15 @@ function renderRsViewBody() {
       ${excluded.length ? `<details class="rs-more"><summary>節から外した事実 ${excluded.length} 件</summary>
         <p class="hint">元の文書が範囲から無くなったため、報告書の節から外した事実です。</p>${rsFactItems(excluded, title)}</details>` : ""}
       ${dropped.length ? `<details class="rs-more rs-dropped" ${rs.dropOpen ? "open" : ""}><summary>確かめで落ちた事実 ${dropped.length - nAdopted} 件${nAdopted ? `・人が確かめて使う ${nAdopted} 件` : ""}</summary>
-        <p class="hint">LLM が示した引用が、資料の本文にそのまま見つからなかった事実です（言い換え・写し間違い・作り話のおそれ）。報告書には使っていません。
-          LLM の引用と資料の本文を見比べ、正しければ［使う］を押すと「人が確かめた」印を付けて、次に節を書き直すときから使います（誰が・いつを残します。取り消せます）。</p>
+        <p class="hint">LLM が示した引用が、資料の本文にそのまま見つからなかった事実です。報告書には使っていません。${infoBtn("rs-dropped")}</p>
+        ${infoBody("rs-dropped", "言い換え・写し間違い・作り話のおそれがあります。LLM の引用と資料の本文を見比べ、正しければ［使う］を押すと「人が確かめた」印を付けて、次に節を書き直すときから使います（誰が・いつを残します。取り消せます）。")}
         ${acts ? rsDroppedHtml(dropped, title) : rsFactItems(dropped, title)}</details>` : ""}`;
   } else if (rs.view === "sources") {
     const used = (r.sources || []).filter((s) => s.used);
     const unused = (r.sources || []).filter((s) => !s.used);
     const vault = used.filter((s) => s.kind !== "web"), web = used.filter((s) => s.kind === "web");
-    box.innerHTML = `<p class="hint">報告書で引用した資料です。マウスを載せると引用した文、押すと元の文書を開きます${web.length ? "（外部は保存したページ。元のページへのリンクも出します）" : ""}。</p>
+    box.innerHTML = `<p class="hint">報告書で引用した資料です。${infoBtn("rs-sources")}</p>
+      ${infoBody("rs-sources", `マウスを載せると引用した文、押すと元の文書を開きます${web.length ? "（外部は保存したページ。元のページへのリンクも出します）" : ""}。`)}
       ${web.length ? `<h3 class="rs-sub">社内資料（${vault.length}）</h3>` : ""}
       <div class="sources rs-sources">${vault.map((s) => sourceHtml(s, 0)).join("") || '<p class="hint">ありません。</p>'}</div>
       ${web.length ? `<h3 class="rs-sub">外部（${web.length}）</h3><div class="sources rs-sources">${web.map((s) => sourceHtml(s, 0)).join("")}</div>` : ""}
@@ -3894,9 +4089,9 @@ function rsSectionHtml(x) {
     body = `<textarea class="rs-edit-text" rows="${Math.min(18, Math.max(5, x.text.split("\n").length + 2))}" aria-label="「${esc(x.heading)}」の本文">${esc(x.text)}</textarea>
       <div class="rs-edit-acts"><button class="btn primary small" data-save="${key}" type="button">保存</button>
         <button class="btn small" data-cancel type="button">取り消し</button>
-        <span class="muted">出典の番号 [S1]・[W1] を残すと出典として数えます（知らない番号は消します）。Ctrl＋Enter で保存・Esc で取り消し</span></div>`;
+        ${infoBtn("rs-edit")}${infoBody("rs-edit", "出典の番号 [S1]・[W1] を残すと出典として数えます（知らない番号は消します）。Ctrl＋Enter で保存・Esc で取り消し。", "span")}</div>`;
   } else {
-    body = (editing ? "" : rsWrongBand(x, locked)) + rsSecBody(x);
+    body = (editing ? "" : rsWrongBand(x, locked) + rsSecTimeup(x, canRerun, unit)) + rsSecBody(x);
     if (editing && rs.editMode === "rewrite") {
       body += `<div class="rs-rewrite">
         <input type="text" class="rs-rw-text" placeholder="どう書き直しますか（例: 短く・箇条書きに・結論を先に）" maxlength="300" aria-label="書き直しの指示">
@@ -4046,7 +4241,7 @@ function rsDroppedHtml(list, title) {     // 確かめで落ちた事実: LLM �
             <p>${o.head ? "…" : ""}${rsNearText(o, n)}${o.tail ? "…" : ""}</p></div>
         </div>
         <div class="rs-drop-acts">${f.adopted ? rsCheckMarks(f, true)
-          : `<button class="btn small" type="button" data-fadopt="${esc(f.id)}">使う</button><span class="muted">資料と見比べて正しければ。次に節を書き直すときから使います</span>`}</div></li>`;
+          : `<button class="btn small" type="button" data-fadopt="${esc(f.id)}" title="資料と見比べて正しければ。次に節を書き直すときから使います">使う</button>`}</div></li>`;
     }).join("")}</ul>`;
 }
 
@@ -4588,7 +4783,16 @@ $("#rs-body").addEventListener("keydown", (ev) => {
     else if (ev.key === "Escape") { ev.preventDefault(); rs.add = null; renderAddPanel(); $("#rs-add-open")?.focus(); }
   } else if (ev.key === "Escape" && !$("#rs-fmt-menu")?.classList.contains("hidden")) rsFmtMenu(false);
 });
-$("#rs-body").addEventListener("change", (ev) => {
+$("#rs-body").addEventListener("change", async (ev) => {
+  if (ev.target.id === "rs-plan-limit") {              // 計画の時間の上限（v0.27.0）
+    const r = rs.detail.research, sel = ev.target;
+    const out = await api(`/api/research/${r.id}/plan`, { time_limit: Number(sel.value) || 0 });
+    if (out.error) { toast(out.error); sel.value = String(Number((r.plan || {}).time_limit) || 0); return; }
+    r.plan = out.research.plan;
+    renderPlanEstimate();
+    return;
+  }
+  if (ev.target.id === "rs-upd-limit" && rs.upd) { rs.upd.limit = Number(ev.target.value) || 0; return; }
   if (ev.target.id === "rs-diff-only") { rs.diffOnly = ev.target.checked; renderRsViewBody(); $("#rs-diff-only")?.focus(); }
   else if (ev.target.id === "rs-upd-web" && rs.upd) {
     rs.upd.web = ev.target.checked;
@@ -5348,9 +5552,11 @@ function editDoc(id) {
     <div class="muted top-space">${esc(d.filename)} ・ ${fmtSize(d.size)} ・ ${d.chars.toLocaleString()} 文字 ・ 登録 ${fmtDate(d.created_at)}</div>
     ${(d.warnings || []).length ? `<label class="field-label">警告</label>${d.warnings.map((w) => `<div class="warn-line">⚠ ${esc(w)}</div>`).join("")}` : ""}
     ${d.error ? `<div class="warn-line" style="color:var(--ng)">❌ ${esc(d.error)}</div>` : ""}
-    <h3 class="sec-title">読み込み結果 <span class="muted">要約・グラフ・埋め込みを、どの LLM で作ったか。LLM ごとに残り、使うものを選べます</span></h3>
+    <h3 class="sec-title">読み込み結果${infoBtn("dm-readings")}</h3>
+    ${infoBody("dm-readings", "要約・グラフ・埋め込みを、どの LLM で作ったか。LLM ごとに残り、使うものを選べます。")}
     <div id="dm-readings"><p class="hint">読み込み中…</p></div>
-    <h3 class="sec-title">別の LLM・方式で読み込む <span class="muted">今の結果は残り、読み込み終わると新しい結果に切り替わります（上の一覧で戻せます）</span></h3>
+    <h3 class="sec-title">別の LLM・方式で読み込む${infoBtn("dm-reread")}</h3>
+    ${infoBody("dm-reread", "今の結果は残り、読み込み終わると新しい結果に切り替わります（上の一覧で戻せます）。")}
     <div class="read-form">
       <label class="mini">LLM <select id="rd-profile" class="inline-select"></select></label>
       <label class="mini">モデル <input type="text" id="rd-model" class="inline-input" placeholder="空なら設定どおり"></label>
@@ -6134,19 +6340,21 @@ function profileForm(name, p) {
     </div>
     <details class="adv"><summary>詳細設定</summary>
       <div class="three">
-        <div><label class="field-label">Max Tokens</label><input type="number" id="${key("max_tokens")}"></div>
+        <div><label class="field-label" for="${key("max_tokens")}">Max Tokens</label>${infoBtn(`mt-${name}`)}<input type="number" id="${key("max_tokens")}"></div>
         <div><label class="field-label">Context Window</label><input type="number" id="${key("context_window")}"></div>
-        <div><label class="field-label">Timeout（秒）</label><input type="number" id="${key("timeout")}"></div>
+        <div><label class="field-label" for="${key("timeout")}">Timeout（秒）</label>${infoBtn(`to-${name}`)}<input type="number" id="${key("timeout")}"></div>
       </div>
-      <p class="hint">取り込みでは、タイムアウト・接続断・HTTP 5xx のときに待ち時間を延ばして同じチャンクを最大 3 回やり直します。</p>
-      <p class="hint" data-hint="max-tokens">Max Tokens は JSON を書かせる呼び出し（取り込みの抽出・要約、調査の計画・事実の抜き出し）の上限にも使います。推論モデルが思考だけで上限に達したときは、上限を 2 倍（16,384 と Context Window の残りまで）に広げて 1 回やり直し、そのモデルでは次から広げた上限で始めます。それでも切れるときは Max Tokens と Context Window を増やしてください。</p>
+      ${infoBody(`mt-${name}`, "Max Tokens は JSON を書かせる呼び出し（取り込みの抽出・要約、調査の計画・事実の抜き出し）の上限にも使います。推論モデルが思考だけで上限に達したときは、上限を 2 倍（16,384 と Context Window の残りまで）に広げて 1 回やり直し、そのモデルでは次から広げた上限で始めます。それでも切れるときは Max Tokens と Context Window を増やしてください。")}
+      ${infoBody(`to-${name}`, "取り込みでは、タイムアウト・接続断・HTTP 5xx のときに待ち時間を延ばして同じチャンクを最大 3 回やり直します。")}
       <div class="two">
-        <div><label class="field-label">取り込みで同時に送る数</label><input type="number" id="${key("ingest_parallel")}" min="1" max="8"></div>
+        <div><label class="field-label" for="${key("ingest_parallel")}">同時に送る数（取り込み・調査）</label>${infoBtn(`par-${name}`)}<input type="number" id="${key("ingest_parallel")}" min="1" max="8"></div>
+        <div><label class="field-label" for="${key("research_think")}">調査での思考</label>${infoBtn(`think-${name}`)}
+          <select id="${key("research_think")}" aria-describedby="info-think-${name}"><option value="">そのまま</option><option value="off">止める</option></select></div>
       </div>
-      <p class="hint">要約・グラフ抽出でこの LLM に同時に送る呼び出しの数（1〜8）。1 でも複数の文書のチャンクを交互に送るので、
-        長い文書の後ろで短い文書が待たされません。vLLM や、OLLAMA_NUM_PARALLEL を設定した Ollama など同時に処理できるサーバなら
-        2〜4 にすると全体が速くなります（順番待ちでタイムアウトが増えたら下げてください）。</p>
-      <label class="check"><input type="checkbox" id="${key("use_proxy")}"> プロキシを使う（OFF なら環境変数のプロキシも無視して直結）</label>
+      ${infoBody(`par-${name}`, "要約・グラフ抽出でこの LLM に同時に送る呼び出しの数（1〜8）。1 でも複数の文書のチャンクを交互に送るので、長い文書の後ろで短い文書が待たされません。vLLM や、OLLAMA_NUM_PARALLEL を設定した Ollama など同時に処理できるサーバなら 2〜4 にすると全体が速くなります（順番待ちでタイムアウトが増えたら下げてください）。<b>2 以上なら、調査でも観点を 2 つずつ並べて読み、節を並べて書きます</b>（LLM の回数は変わりません）。")}
+      ${infoBody(`think-${name}`, `「止める」にすると、調査の計画・事実の抜き出しの呼び出しだけ、推論モデルの思考を止めます（報告書の執筆では止めません）。このモデルでは: <b>${esc((((state.config || {}).think_methods || {})[name] || {}).label || "保存すると分かります")}</b>。モデルを替えたら、保存すると止め方が変わります。`)}
+      <div class="check-line"><label class="check"><input type="checkbox" id="${key("use_proxy")}"> プロキシを使う</label>${infoBtn(`px-${name}`)}</div>
+      ${infoBody(`px-${name}`, "OFF なら環境変数のプロキシも無視して直結します。")}
       <label class="field-label">Proxy URL（空なら環境変数 HTTPS_PROXY）</label><input type="text" id="${key("proxy_url")}">
     </details>
     <div class="row gap top-space wrap"><button class="btn" data-test="${name}">接続テスト</button>
@@ -6158,7 +6366,7 @@ function profileForm(name, p) {
 const RAG_BOOLS = ["graph", "doc_summary", "router", "corrective", "rerank", "decision", "decision_choice"];
 const RAG_NUMS = ["top_k", "chunk_size", "max_graph_chunks", "decision_beam", "decision_budget", "lazy_budget"];
 const PROFILE_FIELDS = ["provider", "base_url", "model", "ingest_model", "api_version", "effort", "embed_model",
-  "embed_provider", "embed_base_url", "max_tokens", "context_window", "timeout", "ingest_parallel", "proxy_url"];
+  "embed_provider", "embed_base_url", "max_tokens", "context_window", "timeout", "ingest_parallel", "research_think", "proxy_url"];
 const WHISPER_FIELDS = ["provider", "location", "url", "model", "api_version", "timeout", "proxy_url"];
 
 function syncProviderUi(name) {
@@ -6409,6 +6617,9 @@ function ckCardHtml(st) {
       ${row("引用の確認で落ちた事実", `${r.dropped}/${r.facts} 件（${ckPct(r.dropped_ratio)}）`, false, miss ? `本文にそのまま無かった ${miss} 件のうち、近い引用 ${(r.near_used || 0) + (r.near_shown || 0)} 件（${ckPct(r.near_ratio)}。使った ${r.near_used || 0}・人へ回した ${r.near_shown || 0}）` : "本文にそのまま無かった引用はありません")}
       ${row("文の末尾に事実の番号", r.nums_ratio == null ? "—" : `${r.nums}/${r.sentences} 文（${ckPct(r.nums_ratio)}）`, r.nums_ratio != null && r.nums_ratio < (th.nums_min || 0.5), st.llm.fact_nums === false ? "番号を頼まない設定で流しました" : "付けなかった文は、文の出典の番号から根拠を推定します")}
       ${row("〔出典なし〕の文", `${r.no_source} 文`, false, "")}
+      ${row("思考（計画・抜き出し）", c.think_calls ? `中央値 ${Number(c.think_median || 0).toLocaleString()} 字・${ckPct(c.think_ratio)}` : "思考なし",
+        !!c.think_calls && (c.think_median >= (th.think_min || 300) || c.think_ratio >= (th.think_ratio || 0.3)),
+        `思考した呼び出し ${c.think_calls || 0}/${c.shaped || 0} 回。割合は思考と答えを合わせた字数に占める思考の分${c.grown ? `・思考で上限に達して上限を広げた ${c.grown} 回` : ""}${(st.llm || {}).think === "off" ? "・思考を止める設定で流しました" : ""}`)}
       ${r.reused ? row("読み直さずに使った段落", `${r.reused} 段落`, false, "前の点検・調査で同じ問い・同じ LLM で読んだ段落です。抜き出しの数字には入りません。設定を変えて比べるときは「前に読んだ段落も読み直す」を入れて流します")
         : r.reread ? row("読み直さずに使った段落", "0 段落", false, "「前に読んだ段落も読み直す」で流しました") : ""}
     </div>
@@ -6416,6 +6627,7 @@ function ckCardHtml(st) {
         <div class="ck-rec-t"><b>${esc(x.title)}</b><span class="muted">${esc(x.why)}</span></div>
         <div class="ck-rec-e">${esc(x.effect)}</div>
         <div class="ck-rec-a">${x.applied || x.done ? `<span class="ck-ok">✓ ${x.applied ? "変えました" : "いまの設定はこのとおりです"}（設定 › 調査 で戻せます）</span>`
+          : x.can_apply === false ? '<span class="muted">設定では変えられません</span>'
           : `<button class="btn small" type="button" data-ck-apply="${esc(x.key)}">この設定にする</button>`}</div></div>`).join("")
       : '<p class="hint">いまの設定のままで使えます。</p>'}</div>
     <details class="rs-more"><summary>テーマごと</summary><table class="log-table ck-themes"><tr><th>報告書</th><th>状態</th><th class="num">LLM</th><th class="num">時間</th><th class="num">事実</th><th class="num">落ちた</th></tr>
@@ -6441,9 +6653,8 @@ $("#ck-result").addEventListener("click", async (ev) => {
 
 function syncResearchNote() {
   const n = (d) => Number($(`#rc-calls_${d}`).value) || 0;
-  $("#rc-note").textContent = `目安の時間（ローカル LLM 1 回 約 20 秒）: 浅い 約 ${Math.max(1, Math.round(n("shallow") / 3))} 分・`
-    + `標準 約 ${Math.max(1, Math.round(n("standard") / 3))} 分・深い 約 ${Math.max(1, Math.round(n("deep") / 3))} 分。`
-    + "既定（10・26・42 回）は、観点の数・段落の数に足りる回数です。減らすと調べる段落が減ります。";
+  $("#rc-note").textContent = `目安の時間: 浅い 約 ${Math.max(1, Math.round(n("shallow") / 3))} 分・`
+    + `標準 約 ${Math.max(1, Math.round(n("standard") / 3))} 分・深い 約 ${Math.max(1, Math.round(n("deep") / 3))} 分`;
 }
 for (const d of ["shallow", "standard", "deep"]) $(`#rc-calls_${d}`).addEventListener("input", syncResearchNote);
 

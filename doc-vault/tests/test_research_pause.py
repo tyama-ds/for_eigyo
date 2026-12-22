@@ -81,6 +81,7 @@ class TestPauseParts(unittest.TestCase):
 
     def test_caller_counts_failures_in_a_row(self):
         c = research.Caller.__new__(research.Caller)
+        c._lock = threading.RLock()
         c.pause_on, c.pause_config, c.pause_any = True, 2, 3
         c.streak, c.failures, c.last_failure = [], 0, None
         c._fail({"kind": "config", "reason": "a"})

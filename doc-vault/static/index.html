@@ -151,7 +151,13 @@
               </select>
               <label class="field-label" for="rs-purpose">目的（任意・報告書を何に使うか）</label>
               <input type="text" id="rs-purpose" placeholder="例: 北浜電機への説明資料の下調べ">
-              <label class="check rs-reread" title="同じ問い・同じ形・同じ LLM で前に読んだ段落は、ふだん読み直さずに前の読み（引用は今の本文で確かめ直す）を使います。モデルのつまずきを確かめたいときなどに入れます"><input type="checkbox" id="rs-reread"> 前に読んだ段落も読み直す <span class="muted">（ふだんは前の読みを使い、LLM の回数を省きます）</span></label>
+              <div class="check-line"><label class="check rs-reread"><input type="checkbox" id="rs-reread" aria-describedby="info-rs-reread"> 前に読んだ段落も読み直す</label><button type="button" class="info-btn" data-info="rs-reread"></button></div>
+              <p class="hint info-body" id="info-rs-reread" hidden>ふだんは、同じ問い・同じ形・同じ LLM で前に読んだ段落を読み直さずに前の読みを使い、LLM の回数を省きます（引用は今の本文で確かめ直します）。モデルのつまずきを確かめたいときなどに入れます。</p>
+              <label class="field-label" for="rs-time-limit">時間の上限（任意）</label><button type="button" class="info-btn" data-info="rs-time-limit"></button>
+              <p class="hint info-body" id="info-rs-time-limit" hidden>この時間で読むのをやめ、残りの観点は読まずに報告書を書きます（執筆の分は先に取り置きます）。読みきれなかった観点は、あとで調べ直せます。</p>
+              <div class="rs-limit-row">
+                <select id="rs-time-limit" aria-describedby="info-rs-time-limit"><option value="0">なし</option><option value="10">10 分</option><option value="30">30 分</option><option value="60">1 時間</option></select>
+              </div>
               <div class="field-label">外部の資料（任意・社内の資料に無い事実を補う）</div>
               <div class="rs-ext" id="rs-ext">
                 <textarea id="rs-urls" rows="2" placeholder="ページの URL を 1 行に 1 つ（最大 10 件）" aria-label="外部の資料の URL" aria-describedby="rs-ext-note"></textarea>
@@ -192,9 +198,9 @@
   <section class="panel hidden" id="tab-docs">
     <div class="docs-layout">
       <aside class="folder-pane">
-        <div class="row space-between"><span class="pane-title">フォルダ</span>
+        <div class="row space-between"><span class="pane-title">フォルダ<button type="button" class="info-btn" data-info="folder-drag" data-label="使い方"></button></span>
           <button class="btn small" id="folder-new" title="選んでいるフォルダの中に作ります">＋ フォルダ</button></div>
-        <p class="hint">文書の行をフォルダへドラッグすると移動します。フォルダもドラッグで移動できます。</p>
+        <p class="hint info-body" id="info-folder-drag" hidden>文書の行をフォルダへドラッグすると移動します。フォルダもドラッグで移動できます。</p>
         <div id="folder-tree" class="folder-tree"></div>
         <div class="pane-title top-space">タグ</div>
         <div id="tag-list"></div>
@@ -295,12 +301,12 @@
   <section class="panel hidden" id="tab-settings">
     <div class="settings-grid">
       <div class="card" data-profile="local">
-        <h2>ローカル LLM <span class="badge internal">社外秘 OK</span></h2>
-        <p class="hint">社外秘文書の処理と、社外秘を含む回答に使います。社内サーバ・PC 上の LLM を指定してください。</p>
+        <h2>ローカル LLM <span class="badge internal">社外秘 OK</span><button type="button" class="info-btn" data-info="pf-local"></button></h2>
+        <p class="hint info-body" id="info-pf-local" hidden>社外秘文書の処理と、社外秘を含む回答に使います。社内サーバ・PC 上の LLM を指定してください。</p>
       </div>
       <div class="card" data-profile="cloud">
-        <h2>クラウド LLM <span class="badge public">公開文書のみ</span></h2>
-        <p class="hint">公開文書の処理と、公開文書だけを根拠にする回答に使います。社外秘の本文は送られません。</p>
+        <h2>クラウド LLM <span class="badge public">公開文書のみ</span><button type="button" class="info-btn" data-info="pf-cloud"></button></h2>
+        <p class="hint info-body" id="info-pf-cloud" hidden>公開文書の処理と、公開文書だけを根拠にする回答に使います。社外秘の本文は送られません。</p>
       </div>
     </div>
     <div class="settings-grid">
@@ -316,14 +322,13 @@
           <option value="cloud">クラウド（未設定ならローカル）</option>
           <option value="local">ローカル</option>
         </select>
-        <label class="field-label">相談の既定モード</label>
+        <label class="field-label" for="p-chat_mode">相談の既定モード</label><button type="button" class="info-btn" data-info="chat-mode"></button>
+        <p class="hint info-body" id="info-chat-mode" hidden>社外秘文書の本文はどの設定でもクラウドへ送られません（プログラム側で強制）。自動モードでは、社外秘資料を参照しない質問の文面はクラウドへ送られることがあります。</p>
         <select id="p-chat_mode">
           <option value="auto">自動: 社外秘資料を根拠に含むならローカル、公開資料だけならクラウド</option>
           <option value="local">ローカルのみ: 質問文も含めて外部へ送らない</option>
           <option value="cloud">クラウド: 公開文書だけを検索対象にしてクラウドで回答</option>
         </select>
-        <p class="hint">社外秘文書の本文はどの設定でもクラウドへ送られません（プログラム側で強制）。
-          自動モードでは、社外秘資料を参照しない質問の文面はクラウドへ送られることがあります。</p>
       </div>
       <div class="card">
         <h2>RAG の設定</h2>
@@ -343,12 +348,11 @@
           <div class="hint" id="lazy-budget-note"></div>
         </div>
         <div class="zero-box" id="zero-box">
-          <div class="field-label">🧮 GraphRAG Zero（試作）— 段落が役立つかを LLM ではなく点数で確かめる</div>
-          <p class="hint">相談の「選んで使う」で GraphRAG Zero を選んだときだけ使います（自動では使いません）。取り込み・質問とも LLM 0 回。
-            点数の重みは、RAG Orchestrator の「学習」タブで学習して書き出した JSON を読み込むと、それに置き換わります（Doc Vault では学習しません）。</p>
+          <div class="field-label">🧮 GraphRAG Zero（試作）— 段落が役立つかを LLM ではなく点数で確かめる<button type="button" class="info-btn" data-info="zero"></button></div>
+          <p class="hint info-body" id="info-zero" hidden>相談の「選んで使う」で GraphRAG Zero を選んだときだけ使います（自動では使いません）。取り込み・質問とも LLM 0 回。点数の重みは、RAG Orchestrator の「学習」タブで学習して書き出した JSON を読み込むと、それに置き換わります（Doc Vault では学習しません）。</p>
           <div class="hint" id="zero-status"></div>
           <div id="zero-weights"></div>
-          <div class="row gap">
+          <div class="row gap wrap">
             <label class="btn small" for="zero-file">学習した重みを読み込む</label>
             <input type="file" id="zero-file" accept=".json,application/json" hidden>
             <button class="btn small" id="zero-reset" type="button">固定の重みに戻す</button>
@@ -356,9 +360,8 @@
           </div>
           <div class="hint" id="zero-msg"></div>
           <div class="zero-eval" id="zero-eval">
-            <div class="field-label">重みの効き目を確かめる（この Doc Vault の段落で）</div>
-            <p class="hint">LLM（教師）が段落を 0〜3 点で採点し、固定の重みと学習した重みのどちらが採点に合うかを比べます（RAG Orchestrator の学習と同じ採点の基準）。
-              学習はしません。質問は相談の履歴と、段落から LLM が作る質問です。社外秘の段落はローカル LLM だけで採点します。</p>
+            <div class="field-label">重みの効き目を確かめる（この Doc Vault の段落で）<button type="button" class="info-btn" data-info="zero-eval"></button></div>
+            <p class="hint info-body" id="info-zero-eval" hidden>LLM（教師）が段落を 0〜3 点で採点し、固定の重みと学習した重みのどちらが採点に合うかを比べます（RAG Orchestrator の学習と同じ採点の基準）。学習はしません。質問は相談の履歴と、段落から LLM が作る質問です。社外秘の段落はローカル LLM だけで採点します。</p>
             <div class="row gap zero-eval-opts">
               <label class="inline">質問の数 <input type="number" id="zero-eval-n" min="2" max="100" value="20"></label>
               <label class="inline"><input type="checkbox" id="zero-eval-history" checked> 相談の履歴の質問も使う（半分まで）</label>
@@ -399,8 +402,8 @@
             </select></div>
           <div class="hint" id="r-default-methods"></div>
         </div>
-        <p class="hint">下のチェックは「自動」で使うかどうかです。「速さ優先」「選んで使う」は相談画面で選んだ方式を毎回使います。</p>
-        <h3 class="muted">DecisionRAG（arXiv:2610.35868）</h3>
+        <h3 class="muted">DecisionRAG（arXiv:2610.35868）<button type="button" class="info-btn" data-info="decision"></button></h3>
+        <p class="hint info-body" id="info-decision" hidden>下のチェックは、相談の検索方式が「自動」のときに使うかどうかです。「速さ優先」「選んで使う」は相談画面で選んだ方式を毎回使います。</p>
         <label class="check"><input type="checkbox" id="r-decision"> 事実・比較の質問で、文書の階層（フォルダ→文書→節→段落）を判定モデルでたどる</label>
         <label class="check"><input type="checkbox" id="r-decision_choice"> 最後に上位の段落を選択式で比べて並べ替える</label>
         <div class="row gap">
@@ -413,8 +416,8 @@
           <div><label class="field-label">判定回数の上限</label><input type="number" id="r-decision_budget" min="2" max="30"></div>
         </div>
         <details class="adv" id="judge-box"><summary>判定 API の接続 — Decisions API（Jev / OpenAI / Azure OpenAI）</summary>
-          <p class="hint">判定 API はテキストを生成せず、「この候補は質問に関連するか」を確率で答える判定専用のモデルです。
-            外部サービスのため<b>公開文書の候補だけ</b>を判定させ、社外秘を含む段はローカル LLM で判定します
+          <p class="hint">「この候補は質問に関連するか」を確率で答える判定専用のモデルです。<button type="button" class="info-btn" data-info="judge"></button></p>
+          <p class="hint info-body" id="info-judge" hidden>テキストは生成しません。外部サービスのため<b>公開文書の候補だけ</b>を判定させ、社外秘を含む段はローカル LLM で判定します
             （Azure OpenAI で「社外秘の候補も送ってよい」を ON にしたときを除く）。日本語の文書での精度は未確認です。</p>
           <div class="row gap">
             <div><label class="field-label">接続先</label>
@@ -431,7 +434,7 @@
               <div><label class="field-label">OpenAI の API キー</label><input type="password" id="da-openai-api_key" autocomplete="off"></div>
               <div><label class="field-label">モデル</label><input type="text" id="da-openai-model" placeholder="gpt-6-luna"></div>
             </div>
-            <label class="check"><input type="checkbox" id="da-openai-use_proxy"> プロキシを使う（URL が空なら環境変数、無ければ Windows のプロキシ設定）</label>
+            <div class="check-line"><label class="check"><input type="checkbox" id="da-openai-use_proxy"> プロキシを使う</label><button type="button" class="info-btn" data-info="px-da-openai"></button></div><p class="hint info-body" id="info-px-da-openai" hidden>URL が空なら環境変数のプロキシ、無ければ Windows のプロキシ設定を使います。</p>
             <label class="field-label">Proxy URL</label><input type="text" id="da-openai-proxy_url">
           </div>
           <div class="judge-prov" data-prov="azure" hidden>
@@ -442,7 +445,7 @@
             </div>
             <label class="field-label">API バージョン（空なら v1 API: …/openai/v1/decisions）</label><input type="text" id="da-azure-api_version" placeholder="空欄で可">
             <label class="check"><input type="checkbox" id="da-azure-allow_internal"> 社外秘の候補も送ってよい（社内で社外秘の扱いが認められた自社の Azure のときだけ。ローカル LLM と同じ扱いになります）</label>
-            <label class="check"><input type="checkbox" id="da-azure-use_proxy"> プロキシを使う（URL が空なら環境変数、無ければ Windows のプロキシ設定）</label>
+            <div class="check-line"><label class="check"><input type="checkbox" id="da-azure-use_proxy"> プロキシを使う</label><button type="button" class="info-btn" data-info="px-da-azure"></button></div><p class="hint info-body" id="info-px-da-azure" hidden>URL が空なら環境変数のプロキシ、無ければ Windows のプロキシ設定を使います。</p>
             <label class="field-label">Proxy URL</label><input type="text" id="da-azure-proxy_url">
           </div>
           <div class="judge-prov" data-prov="openrouter" hidden>
@@ -451,7 +454,7 @@
               <div><label class="field-label">OpenRouter の API キー</label><input type="password" id="da-openrouter-api_key" autocomplete="off"></div>
               <div><label class="field-label">モデル</label><input type="text" id="da-openrouter-model" placeholder="typesafe/jev-1.14"></div>
             </div>
-            <label class="check"><input type="checkbox" id="da-openrouter-use_proxy"> プロキシを使う（URL が空なら環境変数、無ければ Windows のプロキシ設定）</label>
+            <div class="check-line"><label class="check"><input type="checkbox" id="da-openrouter-use_proxy"> プロキシを使う</label><button type="button" class="info-btn" data-info="px-da-openrouter"></button></div><p class="hint info-body" id="info-px-da-openrouter" hidden>URL が空なら環境変数のプロキシ、無ければ Windows のプロキシ設定を使います。</p>
             <label class="field-label">Proxy URL</label><input type="text" id="da-openrouter-proxy_url">
           </div>
           <div class="row gap"><button class="btn" id="da-test" type="button">接続テスト（保存してから架空の候補 2 件で判定）</button>
@@ -459,17 +462,16 @@
         </details>
         <div class="row gap">
           <div><label class="field-label">回答に使う資料数</label><input type="number" id="r-top_k" min="3" max="30"></div>
-          <div><label class="field-label">チャンクの文字数</label><input type="number" id="r-chunk_size" min="300" max="4000"></div>
+          <div><label class="field-label" for="r-chunk_size">チャンクの文字数</label><button type="button" class="info-btn" data-info="chunk"></button><input type="number" id="r-chunk_size" min="300" max="4000" aria-describedby="info-chunk"></div>
           <div><label class="field-label">グラフ抽出の上限（チャンク/文書）</label><input type="number" id="r-max_graph_chunks" min="10" max="5000"></div>
         </div>
-        <p class="hint">チャンクの文字数を変えたら「全文書を再処理」を実行してください。</p>
+<p class="hint info-body" id="info-chunk" hidden>チャンクの文字数を変えたら「全文書を再処理」を実行してください。</p>
       </div>
     </div>
     <div class="settings-grid">
       <div class="card">
-        <h2>調査</h2>
-        <p class="hint">調査は、観点ごとの事実の抜き出し・節の執筆・要旨で LLM を呼びます。深さごとに呼ぶ回数の上限を決めます
-          （上限に近づくと、調べる段落を減らして必ず報告書まで作ります）。</p>
+        <h2>調査<button type="button" class="info-btn" data-info="rc"></button></h2>
+        <p class="hint info-body" id="info-rc" hidden>調査は、観点ごとの事実の抜き出し・節の執筆・要旨で LLM を呼びます。深さごとに呼ぶ回数の上限を決めます（上限に近づくと、調べる段落を減らして必ず報告書まで作ります）。</p>
         <label class="field-label" for="rc-depth">新しい調査の既定の深さ</label>
         <select id="rc-depth">
           <option value="shallow">浅い</option>
@@ -481,21 +483,21 @@
           <div><label class="field-label" for="rc-calls_standard">標準: 上限（回）</label><input type="number" id="rc-calls_standard" min="4" max="200"></div>
           <div><label class="field-label" for="rc-calls_deep">深い: 上限（回）</label><input type="number" id="rc-calls_deep" min="4" max="200"></div>
         </div>
-        <p class="hint" id="rc-note"></p>
-        <label class="field-label" for="rc-auto_daily_limit">自動の更新: 1 日に使う LLM の回数の上限（すべての報告書の合計）</label>
+<div class="rc-note-line"><span class="hint" id="rc-note"></span><button type="button" class="info-btn" data-info="rc-note"></button></div>
+        <p class="hint info-body" id="info-rc-note" hidden>目安はローカル LLM 1 回 約 20 秒で数えています。既定（10・26・42 回）は、観点の数・段落の数に足りる回数です。減らすと調べる段落が減ります。</p>
+        <label class="field-label" for="rc-auto_daily_limit">自動の更新: 1 日に使う LLM の回数の上限（すべての報告書の合計）</label><button type="button" class="info-btn" data-info="rc-daily"></button>
+        <p class="hint info-body" id="info-rc-daily" hidden>超える分は翌日に回します。1 回の自動の更新は、深さの上限の半分まで使います（観点ごとに 1 回読む分と執筆の分は下回りません。新しい文書が無ければ 0 回）。</p>
         <input type="number" id="rc-auto_daily_limit" min="0" max="1000" class="rc-num">
-        <p class="hint">超える分は翌日に回します。1 回の自動の更新は、深さの上限の半分まで使います（観点ごとに 1 回読む分と執筆の分は下回りません。新しい文書が無ければ 0 回）。</p>
         <div class="two">
           <div><label class="field-label" for="rc-batch">事実の抜き出し 1 回で LLM に渡す段落の数</label>
             <select id="rc-batch"><option value="6">6（既定）</option><option value="5">5</option><option value="4">4</option><option value="3">3（答えが崩れやすい LLM）</option></select></div>
           <div><label class="field-label" for="rc-auto_time">自動の更新を付けるときの時刻</label>
             <input type="text" id="rc-auto_time" class="rc-num" placeholder="8:00" inputmode="numeric" maxlength="5"></div>
         </div>
-        <label class="check"><input type="checkbox" id="rc-fact_nums"> 節を書くとき、文の末尾に使った事実の番号を LLM に頼む（頼まないときは、文の出典の番号から根拠の事実を推定します）</label>
-        <p class="hint">この 3 つは、下の「実際の LLM で点検する」のおすすめを押しても変わります。</p>
-        <div class="field-label" id="rc-tpl-label">ひな形</div>
-        <p class="hint">依頼の画面の「ひな形から始める」に、最近使った順に 6 つまで並びます。書き出したファイルには、範囲のフォルダ名と観点だけが入ります
-          （文書の中身・集めた事実は入りません）。人に渡して読み込んでもらえます。</p>
+        <div class="check-line"><label class="check"><input type="checkbox" id="rc-fact_nums"> 節を書くとき、文の末尾に使った事実の番号を LLM に頼む</label><button type="button" class="info-btn" data-info="rc-fact-nums"></button></div>
+        <p class="hint info-body" id="info-rc-fact-nums" hidden>頼まないときは、文の出典の番号から根拠の事実を推定します。段落の数・自動の更新の時刻・この設定の 3 つは、下の「実際の LLM で点検する」のおすすめを押しても変わります。</p>
+        <div class="field-label"><span id="rc-tpl-label">ひな形</span><button type="button" class="info-btn" data-info="rc-tpl"></button></div>
+        <p class="hint info-body" id="info-rc-tpl" hidden>依頼の画面の「ひな形から始める」に、最近使った順に 6 つまで並びます。書き出したファイルには、範囲のフォルダ名と観点だけが入ります（文書の中身・集めた事実は入りません）。人に渡して読み込んでもらえます。</p>
         <ul class="rc-tpls" id="rc-tpls" aria-labelledby="rc-tpl-label"></ul>
         <div class="row gap-s wrap">
           <button class="btn small" id="rc-tpl-import" type="button">ファイルから読み込む…</button>
@@ -503,10 +505,8 @@
           <button class="btn small" id="rc-tpl-restore" type="button" title="最初から入れてある 3 つ（顧客の概要・製品の比較・不具合の経緯）のうち、消したものを入れ直します">最初のひな形を入れ直す</button>
           <span class="hint" id="rc-tpl-msg" role="status"></span>
         </div>
-        <div class="field-label" id="rc-reads-label">前に読んだ段落の記録</div>
-        <p class="hint">調査で LLM が読んだ段落ごとに、問い・報告書の形・LLM と、読んで抜き出した事実（引用つき）を残します。段落の本文は残さず、照合の印（ハッシュ）だけです。
-          同じ問い・同じ形・同じ LLM で同じ段落を読むときは、LLM で読み直さずにこの記録を使います（引用は今の本文で確かめ直します）。
-          文書を消すと、その文書の記録も消えます。調査を消しても、記録はほかの調査のために残ります。</p>
+        <div class="field-label"><span id="rc-reads-label">前に読んだ段落の記録</span><button type="button" class="info-btn" data-info="rc-reads"></button></div>
+        <p class="hint info-body" id="info-rc-reads" hidden>調査で LLM が読んだ段落ごとに、問い・報告書の形・LLM と、読んで抜き出した事実（引用つき）を残します。段落の本文は残さず、照合の印（ハッシュ）だけです。同じ問い・同じ形・同じ LLM で同じ段落を読むときは、LLM で読み直さずにこの記録を使います（引用は今の本文で確かめ直します）。文書を消すと、その文書の記録も消えます。調査を消しても、記録はほかの調査のために残ります。</p>
         <div class="row gap-s wrap" role="group" aria-labelledby="rc-reads-label">
           <span class="rc-reads" id="rc-reads"></span>
           <button class="btn small" id="rc-reads-clear" type="button">すべて消す</button>
@@ -514,16 +514,15 @@
         </div>
       </div>
       <div class="card" id="ck-card">
-        <h2>実際の LLM で点検する</h2>
-        <p class="hint">保存してある LLM の設定で、調査を深さ「浅い」で流し、<b>LLM 1 回の時間・答えの形の崩れ・引用の落ち方</b>を数字で見ます。
-          ひな形 1 つで LLM を 10〜12 回使います（ローカル LLM で数分）。終わると数字から設定の見直し（おすすめ）を出します。押したときだけ設定が変わります。
-          作った報告書は、調査の一覧に「点検:」の題名で残ります。</p>
+        <h2>実際の LLM で点検する<button type="button" class="info-btn" data-info="ck"></button></h2>
+        <p class="hint">調査を深さ「浅い」で流し、<b>LLM 1 回の時間・答えの形の崩れ・引用の落ち方</b>を数字で見ます。</p>
+        <p class="hint info-body" id="info-ck" hidden>保存してある LLM の設定で流します。ひな形 1 つで LLM を 10〜12 回使います（ローカル LLM で数分）。終わると数字から設定の見直し（おすすめ）を出します。押したときだけ設定が変わります。作った報告書は、調査の一覧に「点検:」の題名で残ります。</p>
         <label class="field-label" for="ck-folder">調べるフォルダ（実際に使う資料のフォルダを選んでください）</label>
         <select id="ck-folder"></select>
         <div class="field-label" id="ck-tpl-label">ひな形（いくつか続けて流すと、数字が 1 つのテーマに偏りません）</div>
         <div class="ck-tpls" id="ck-tpls" role="group" aria-labelledby="ck-tpl-label"></div>
-        <label class="check rs-reread"><input type="checkbox" id="ck-reread"> 前に読んだ段落も読み直す
-          <span class="muted">（2 回目からは前の読みを使うため、抜き出しの数字がほとんど出ません。設定を変えて比べるときは入れます）</span></label>
+        <div class="check-line"><label class="check rs-reread"><input type="checkbox" id="ck-reread" aria-describedby="info-ck-reread"> 前に読んだ段落も読み直す</label><button type="button" class="info-btn" data-info="ck-reread"></button></div>
+        <p class="hint info-body" id="info-ck-reread" hidden>2 回目からは前の読みを使うため、抜き出しの数字がほとんど出ません。設定を変えて比べるときは入れます。</p>
         <div class="row gap-s wrap ck-run-row">
           <button class="btn primary" id="ck-run" type="button">点検する</button>
           <span class="hint" id="ck-msg" role="status"></span>
@@ -531,11 +530,9 @@
         <div id="ck-result" aria-live="polite"></div>
       </div>
       <div class="card" id="web-card">
-        <h2>外部の事実（Web）</h2>
-        <p class="hint">調査で、社内の資料に無い事実を Web 検索と、依頼で渡した URL から補います。外へ送るのは<b>検索語とページの URL だけ</b>で、
-          社内文書の本文は送りません。社外秘の文書にしか出てこない語（顧客名・社内の型番など）を含む検索語は送りません。
-          取ったページは「外部資料」フォルダに公開の文書として保存し、同じ URL は取り直しません。</p>
-        <label class="check rw-on"><input type="checkbox" id="rw-enabled"> 調査で Web 検索を使う（計画の画面で、観点ごとに「社内だけ／社内＋Web」を選べます）</label>
+        <h2>外部の事実（Web）<button type="button" class="info-btn" data-info="rw"></button></h2>
+        <p class="hint info-body" id="info-rw" hidden>調査で、社内の資料に無い事実を Web 検索と、依頼で渡した URL から補います。外へ送るのは<b>検索語とページの URL だけ</b>で、社内文書の本文は送りません。社外秘の文書にしか出てこない語（顧客名・社内の型番など）を含む検索語は送りません。取ったページは「外部資料」フォルダに公開の文書として保存し、同じ URL は取り直しません。計画の画面で、観点ごとに「社内だけ／社内＋Web」を選べます。</p>
+        <label class="check rw-on"><input type="checkbox" id="rw-enabled"> 調査で Web 検索を使う</label>
         <div class="rw-body" id="rw-body">
           <div class="two">
             <div><label class="field-label" for="rw-engine">検索の仕組み</label>
@@ -547,11 +544,13 @@
               <input type="text" id="rw-searxng_url" placeholder="例: http://searxng.example.local:8080"></div>
           </div>
           <label class="check" data-only="rw-searxng"><input type="checkbox" id="rw-searxng_direct"> SearXNG へはプロキシを通さずにつなぐ（社内のサーバのとき）</label>
-          <label class="check"><input type="checkbox" id="rw-use_proxy"> プロキシを使う（URL が空なら環境変数、無ければ Windows のプロキシ設定）</label>
+          <div class="check-line"><label class="check"><input type="checkbox" id="rw-use_proxy"> プロキシを使う</label><button type="button" class="info-btn" data-info="px-rw"></button></div><p class="hint info-body" id="info-px-rw" hidden>URL が空なら環境変数のプロキシ、無ければ Windows のプロキシ設定を使います。</p>
           <input type="text" id="rw-proxy_url" placeholder="プロキシの URL（任意。例: http://proxy.example.co.jp:8080）" aria-label="プロキシの URL">
-          <label class="field-label" for="rw-allow_terms">外へ出してよい語（社外秘の文書にしか出てこないが、検索に使ってよい語。1 行に 1 つ）</label>
+          <label class="field-label" for="rw-allow_terms">外へ出してよい語（1 行に 1 つ）</label><button type="button" class="info-btn" data-info="rw-allow"></button>
+          <p class="hint info-body" id="info-rw-allow" hidden>社外秘の文書にしか出てこないが、検索に使ってよい語です。ここに入れた語を含む検索語は、外へ送ります。</p>
           <textarea id="rw-allow_terms" rows="3" placeholder="例: 自社の公開済みの製品名"></textarea>
-          <div class="field-label">試しに検索する（入れた検索語 1 つだけを送ります。保存していない値で試せます）</div>
+          <div class="field-label">試しに検索する<button type="button" class="info-btn" data-info="rw-test"></button></div>
+          <p class="hint info-body" id="info-rw-test" hidden>入れた検索語 1 つだけを送ります。保存していない値で試せます。</p>
           <div class="row gap-s rw-test">
             <input type="text" id="rw-test-q" placeholder="例: 金属 3D プリンタ 市場規模" aria-label="試す検索語">
             <button class="btn small" id="rw-test" type="button">試す</button>
@@ -560,9 +559,8 @@
         </div>
       </div>
       <div class="card">
-        <h2>音声入力（相談の文字起こし）</h2>
-        <p class="hint">相談の 🎤 ボタンで、話した内容を質問欄に書き起こします。音声には質問の内容が入るため、
-          <b>社内・ローカルの文字起こし（Whisper）を既定</b>にし、クラウドへ送るのは下の許可を ON にしたときだけです。</p>
+        <h2>音声入力（相談の文字起こし）<button type="button" class="info-btn" data-info="sp"></button></h2>
+        <p class="hint info-body" id="info-sp" hidden>相談の 🎤 ボタンで、話した内容を質問欄に書き起こします。音声には質問の内容が入るため、<b>社内・ローカルの文字起こし（Whisper）を既定</b>にし、クラウドへ送るのは下の許可を ON にしたときだけです。</p>
         <div class="two">
           <div><label class="field-label">方式</label>
             <select id="sp-engine">
@@ -590,7 +588,7 @@
             <div><label class="field-label">API バージョン（Azure）</label><input type="text" id="sp-w-api_version"></div>
             <div><label class="field-label">タイムアウト（秒）</label><input type="number" id="sp-w-timeout" min="5" max="600"></div>
           </div>
-          <label class="check"><input type="checkbox" id="sp-w-use_proxy"> プロキシを使う（URL が空なら環境変数、無ければ Windows のプロキシ設定）</label>
+          <div class="check-line"><label class="check"><input type="checkbox" id="sp-w-use_proxy"> プロキシを使う</label><button type="button" class="info-btn" data-info="px-sp-w"></button></div><p class="hint info-body" id="info-px-sp-w" hidden>URL が空なら環境変数のプロキシ、無ければ Windows のプロキシ設定を使います。</p>
           <label class="field-label">Proxy URL</label><input type="text" id="sp-w-proxy_url">
           <div class="row gap wrap"><button class="btn" id="sp-test" type="button">接続テスト（保存してから 1 秒のテスト音を送る）</button>
             <span class="hint wrap-any" id="sp-test-result"></span></div>
@@ -598,7 +596,7 @@
         <p class="hint" id="sp-browser-note"></p>
       </div>
     </div>
-    <div class="row gap">
+    <div class="row gap wrap">
       <button class="btn primary big" id="s-save">設定を保存</button>
       <button class="btn" id="s-reindex">全文書を再処理（抽出からやり直す）</button>
       <span id="s-msg" class="hint"></span>
@@ -626,7 +624,8 @@
 <!-- 相談先の選択 -->
 <div class="modal hidden" id="scope-modal">
   <div class="modal-box wide-box">
-    <h2><span id="sp-title">相談先を選ぶ</span> <span class="muted">フォルダ（配下を含む）と文書を組み合わせて選べます。何も選ばなければすべての文書</span></h2>
+    <h2><span id="sp-title">相談先を選ぶ</span><button type="button" class="info-btn" data-info="scope-pick"></button></h2>
+    <p class="hint info-body" id="info-scope-pick" hidden>フォルダ（配下を含む）と文書を組み合わせて選べます。何も選ばなければすべての文書です。</p>
     <div class="scope-pick">
       <div class="scope-col">
         <div class="pane-title">フォルダ</div>
@@ -668,8 +667,8 @@
   <div class="modal-box tpl-box">
     <h2 id="rr-title">調べ直す</h2>
     <div id="rr-body"></div>
-    <label class="check rs-reread"><input type="checkbox" id="rr-reread"> 前に読んだ段落も読み直す
-      <span class="muted">（入れないと、同じ問い・同じ LLM で前に読んだ段落は前の読みを使い、新しく見つかった段落だけを読みます）</span></label>
+    <div class="check-line"><label class="check rs-reread"><input type="checkbox" id="rr-reread" aria-describedby="info-rr-reread"> 前に読んだ段落も読み直す</label><button type="button" class="info-btn" data-info="rr-reread"></button></div>
+    <p class="hint info-body" id="info-rr-reread" hidden>入れないと、同じ問い・同じ LLM で前に読んだ段落は前の読みを使い、新しく見つかった段落だけを読みます。</p>
     <div class="row gap wrap top-space">
       <button class="btn primary" id="rr-ok" type="button">調べ直す</button>
       <span class="spacer"></span>
@@ -696,8 +695,8 @@
 <!-- 報告書の自動の更新: 間隔・時刻・Web・置き場 -->
 <div class="modal hidden" id="sched-modal" role="dialog" aria-modal="true" aria-labelledby="sc-title">
   <div class="modal-box tpl-box">
-    <h2 id="sc-title">自動で更新する</h2>
-    <p class="hint" id="sc-lead"></p>
+    <h2><span id="sc-title">自動で更新する</span><button type="button" class="info-btn" data-info="sc-lead"></button></h2>
+    <p class="hint info-body" id="info-sc-lead" hidden><span id="sc-lead"></span></p>
     <div class="field-label" id="sc-every-label">間隔</div>
     <div class="rs-seg" id="sc-every" role="radiogroup" aria-labelledby="sc-every-label">
       <button type="button" role="radio" data-every="daily">毎日</button><button type="button" role="radio" data-every="weekly">毎週</button><button type="button" role="radio" data-every="monthly">毎月</button>
@@ -709,10 +708,15 @@
       <span class="sc-next" id="sc-next" role="status"></span>
     </div>
     <label class="check" id="sc-web-row"><input type="checkbox" id="sc-web"> <span id="sc-web-text"></span></label>
-    <label class="check"><input type="checkbox" id="sc-export-on"> 更新のたびに、決めたフォルダへ <span id="sc-export-what">Word</span> を置く</label>
+    <label class="field-label" for="sc-limit">時間の上限</label><button type="button" class="info-btn" data-info="sc-limit"></button>
+    <p class="hint info-body" id="info-sc-limit" hidden>この時間で新しい文書を読むのをやめ、残りの観点は読まずに書きます（夜に回すときも、朝までに終えたいときに）。</p>
+    <div class="rs-limit-row">
+      <select id="sc-limit" aria-describedby="info-sc-limit"></select>
+    </div>
+    <div class="check-line"><label class="check"><input type="checkbox" id="sc-export-on"> 更新のたびに、決めたフォルダへ <span id="sc-export-what">Word</span> を置く</label><button type="button" class="info-btn" data-info="sc-dir"></button></div>
+    <div class="hint info-body" id="info-sc-dir" hidden>この PC のフォルダ（共有フォルダも可）。ファイル名に版と日付を入れ、同じ名前があっても上書きしません。</div>
     <div class="sc-export hidden" id="sc-export">
-      <input type="text" id="sc-dir" placeholder="例: C:\Users\yamada\Documents\報告書" aria-label="置き場のフォルダ" aria-describedby="sc-dir-note">
-      <div class="hint" id="sc-dir-note">この PC のフォルダ（共有フォルダも可）。ファイル名に版と日付を入れ、同じ名前があっても上書きしません。</div>
+      <input type="text" id="sc-dir" placeholder="例: C:\Users\yamada\Documents\報告書" aria-label="置き場のフォルダ" aria-describedby="info-sc-dir">
     </div>
     <div class="sc-confirm hidden" id="sc-confirm">
       <div class="warn-text" id="sc-confirm-text"></div>
@@ -762,7 +766,8 @@
 <!-- エンティティ辞書 -->
 <div class="modal hidden" id="dict-modal">
   <div class="modal-box wide-box">
-    <h2>エンティティ辞書 <span class="muted">決めた名前・種別・別名・外す語・関係は、グラフを作るときに当てます。読み込み済みの文書にもすぐ反映され、文書を読み直しても消えません</span></h2>
+    <h2>エンティティ辞書<button type="button" class="info-btn" data-info="dict"></button></h2>
+    <p class="hint info-body" id="info-dict" hidden>決めた名前・種別・別名・外す語・関係は、グラフを作るときに当てます。読み込み済みの文書にもすぐ反映され、文書を読み直しても消えません。</p>
     <div class="seg-btns" id="dict-tabs" role="tablist">
       <button class="seg on" data-dtab="entries">登録したエンティティ <span id="dict-n-entries"></span></button>
       <button class="seg" data-dtab="types">種別 <span id="dict-n-types"></span></button>
@@ -773,7 +778,8 @@
       <div class="dict-form">
         <div><label class="field-label">名前（正式名）</label><input type="text" id="de-name" placeholder="例: 北浜電機"></div>
         <div><label class="field-label">種別</label><input type="text" id="de-type" list="dict-types" placeholder="例: 組織・顧客（自由に決められる）"></div>
-        <div class="wide"><label class="field-label">別名（「、」で区切る）</label><input type="text" id="de-aliases" placeholder="例: 北電、北浜電機株式会社、Kitahama"></div>
+        <div class="wide"><label class="field-label" for="de-aliases">別名（「、」で区切る）</label><button type="button" class="info-btn" data-info="de-aliases"></button><input type="text" id="de-aliases" placeholder="例: 北電、北浜電機株式会社、Kitahama" aria-describedby="info-de-aliases">
+          <p class="hint info-body" id="info-de-aliases" hidden>別名で書かれた箇所も正式名のエンティティにまとめます（全角半角・大文字小文字・「株式会社」の有無は自動でそろえます）。相談で別名を使って質問しても正式名のエンティティから探します。</p></div>
         <div class="wide"><label class="field-label">説明（任意）</label><input type="text" id="de-desc" placeholder="グラフの詳細と相談の参考情報に出ます"></div>
       </div>
       <div class="row wrap gap top-space">
@@ -782,18 +788,18 @@
         <button class="btn primary" id="de-save">登録</button>
         <button class="btn hidden" id="de-cancel">編集をやめる</button>
       </div>
-      <p class="hint">別名で書かれた箇所も正式名のエンティティにまとめます（全角半角・大文字小文字・「株式会社」の有無は自動でそろえます）。相談で別名を使って質問しても正式名のエンティティから探します。</p>
       <div id="dict-entries" class="dict-list"></div>
       <details class="adv">
         <summary>まとめて登録・CSV で書き出す</summary>
-        <p class="hint">1 行に 1 件: <code>名前,種別,別名1|別名2</code>（Excel からタブ区切りで貼り付けても可。既にある名前は種別と別名を足します）</p>
+        <p class="hint">1 行に 1 件: <code>名前,種別,別名1|別名2</code><button type="button" class="info-btn" data-info="de-bulk"></button></p>
+        <p class="hint info-body" id="info-de-bulk" hidden>Excel からタブ区切りで貼り付けても可。既にある名前は種別と別名を足します。</p>
         <textarea id="de-bulk" rows="5" placeholder="北浜電機,顧客,北電|北浜電機株式会社&#10;SkyEdge S-2,製品,S-2|スカイエッジ"></textarea>
         <div class="row gap top-space"><button class="btn" id="de-bulk-add">まとめて登録</button><button class="btn" id="de-export">CSV で書き出す</button></div>
       </details>
     </div>
     <div class="dict-pane hidden" data-dpane="types">
-      <p class="hint">LLM で読み込むときに選ばせる種別の一覧です。<b>名前の変更</b>と<b>まとめる（削除）</b>は、読み込み済みのグラフにもすぐ反映します。
-        <b>追加</b>した種別や<b>説明</b>を LLM に使わせるには、文書のグラフを読み直します（下に対象の文書の数が出ます）。</p>
+      <p class="hint">LLM で読み込むときに選ばせる種別の一覧です。<button type="button" class="info-btn" data-info="dt"></button></p>
+      <p class="hint info-body" id="info-dt" hidden><b>名前の変更</b>と<b>まとめる（削除）</b>は、読み込み済みのグラフにもすぐ反映します。<b>追加</b>した種別や<b>説明</b>を LLM に使わせるには、文書のグラフを読み直します（下に対象の文書の数が出ます）。どれにも当てはまらないものの受け皿（例: 概念・その他）を 1 つ残しておくと、LLM が迷いません。</p>
       <div id="dt-stale" class="dict-stale hidden"></div>
       <div class="dict-form">
         <div><label class="field-label">種別の名前</label><input type="text" id="dt-name" placeholder="例: 顧客"></div>
@@ -801,7 +807,7 @@
         <div class="wide"><label class="field-label">説明（LLM への説明・任意）</label><input type="text" id="dt-desc" placeholder="例: 当社の製品を買う会社・団体"></div>
       </div>
       <div class="row wrap gap top-space">
-        <span class="hint grow">どれにも当てはまらないものの受け皿（例: 概念・その他）を 1 つ残しておくと、LLM が迷いません。</span>
+        <span class="spacer"></span>
         <button class="btn primary" id="dt-save">追加</button>
         <button class="btn hidden" id="dt-cancel">編集をやめる</button>
       </div>
@@ -813,7 +819,8 @@
       </div>
     </div>
     <div class="dict-pane hidden" data-dpane="excludes">
-      <p class="hint">グラフ（と相談のグラフ検索）から外す語。1 行に 1 語。グラフ画面で「グラフから外す」を押した語もここに入ります。行を消して保存すると元に戻ります。</p>
+      <p class="hint">グラフ（と相談のグラフ検索）から外す語。1 行に 1 語。<button type="button" class="info-btn" data-info="dx"></button></p>
+      <p class="hint info-body" id="info-dx" hidden>グラフ画面で「グラフから外す」を押した語もここに入ります。行を消して保存すると元に戻ります。</p>
       <textarea id="dx-text" rows="10" placeholder="確認&#10;資料"></textarea>
       <div class="row gap top-space"><button class="btn primary" id="dx-save">保存</button></div>
     </div>

@@ -66,6 +66,64 @@ def no_think_model(model: str) -> bool:
     return "qwen3" in (model or "").lower().replace("-", "").replace("_", "")
 
 
+# 調査で思考を止める方法（v0.27.0。プロファイルの「調査での思考: 止める」。計画・抜き出しの呼び出しにだけ付ける）
+THINK_METHODS = {
+    "none": "思考を使わない呼び出しです（止める必要はありません）",
+    "cannot": "このモデルは思考を止められません。上限を広げて読みます",
+    "no_think": "Qwen3 系: プロンプトの末尾に /no_think を付けます",
+    "ollama": "Ollama: think: false を送ります",
+    "effort": "OpenAI 互換: reasoning_effort: low を送ります（受け付けないモデルでは外して送り直します）",
+    "template": "vLLM など: chat_template_kwargs の enable_thinking: false を送ります（受け付けないサーバーでは外して送り直します）",
+}
+THINK_KEYS = ("think", "reasoning_effort", "chat_template_kwargs")
+_CANNOT_RE = re.compile(r"deepseek[-_ ]?r1|deepseek-reasoner|qwq|(?:^|[-_/:])r1(?:[-_:.]|$)|reasoning", re.IGNORECASE)
+_NO_THINK_PARAMS: set[tuple] = set()          # 思考を止める指定を受け付けなかった (接続先, モデル, 指定)
+_NO_THINK_LOCK = threading.Lock()
+
+
+def think_method(p: dict, model: str = "") -> str:
+    """プロファイル p・モデルで思考を止める方法（THINK_METHODS のキー）。"""
+    model = model or p.get("model") or ""
+    if p.get("provider") == "anthropic":
+        return "none"
+    if _CANNOT_RE.search(model):
+        return "cannot"
+    if no_think_model(model):
+        return "no_think"
+    base = (p.get("base_url") or "").lower()
+    if ":11434" in base or "ollama" in base:
+        return "ollama"
+    if p.get("provider") == "azure" or "api.openai.com" in base:
+        return "effort"
+    return "template"
+
+
+def think_off_params(p: dict, model: str = "") -> dict:
+    """思考を止めるために payload に足す項目（/no_think はプロンプトに足すので含めない）。受け付けなかった項目は外す。"""
+    method = think_method(p, model)
+    extra = {"ollama": {"think": False}, "effort": {"reasoning_effort": "low"},
+             "template": {"chat_template_kwargs": {"enable_thinking": False}}}.get(method, {})
+    key = ((p.get("base_url") or "").rstrip("/"), model or p.get("model") or "")
+    with _NO_THINK_LOCK:
+        return {k: v for k, v in extra.items() if key + (k,) not in _NO_THINK_PARAMS}
+
+
+def _drop_think(p: dict, payload: dict, err: Exception) -> bool:
+    """思考を止める指定を受け付けない接続先（HTTP 400 などでその項目の名前を返した）: 外して覚える。外したら True。"""
+    msg = str(err).lower()
+    hit = [k for k in THINK_KEYS if k in payload and (k in msg or "unrecognized" in msg or "extra" in msg
+                                                      or "unknown" in msg or "not permitted" in msg)]
+    if not hit:
+        return False
+    key = ((p.get("base_url") or "").rstrip("/"), payload.get("model") or p.get("model") or "")
+    with _NO_THINK_LOCK:
+        for k in hit:
+            _NO_THINK_PARAMS.add(key + (k,))
+    for k in hit:
+        payload.pop(k, None)
+    return True
+
+
 def json_failure_reason(info: dict, text: str) -> str:
     """JSON を取り出せなかった理由（画面・警告に出す）。"""
     limit = info.get("max_tokens")
@@ -349,7 +407,8 @@ class LLM:
 
     def chat_json(self, profile: str, prompt: str, *, sensitivity: str, system: str = "",
                   max_tokens: int | None = None, purpose: str = "ingest",
-                  temperature: float | None = None, on_progress=None, timeout: float | None = None):
+                  temperature: float | None = None, on_progress=None, timeout: float | None = None,
+                  think: bool | None = None):
         """JSON を書かせる呼び出し。(解析結果 or None, 情報) を返す（rag-orchestrator の chat_json と同じ考え方）。
 
         ローカル LLM は JSON を書き終えても説明を続けたり、同じ行を繰り返したり、考え続けたりして、
@@ -365,6 +424,9 @@ class LLM:
         2048 などが設定より優先され、設定を増やしても効かなかった）。推論モデルが思考だけで上限に達して
         JSON が出なかったときは、上限を 2 倍（GROW_MAX と Context Window の残りまで）に広げて 1 回だけ
         やり直し、広げた上限を接続先・モデルごとに覚えて次から使う。広げたときは info["grown"] = [前, 後]。
+
+        think=False（v0.27.0。調査の「思考を止める」）: LLM に合わせて思考を止める指定を付ける（think_method）。
+        info["think_method"] に止め方を残す。None は何も付けない（Qwen3 の /no_think はいままでどおり付ける）。
         """
         self.guard(profile, sensitivity)
         if not self.ready(profile):
@@ -380,7 +442,7 @@ class LLM:
         # JSON が閉じた所・繰り返しに入った所で打ち切るので、上限を大きくしても普段の時間は変わらない
         cap = grow_cap(p, len(prompt) + len(system))
         limit = max(int(max_tokens or 0), int(p.get("max_tokens") or 4096), min(grown_limit(p, model), cap))
-        args = (profile, p, prompt, system, sensitivity, purpose, temperature, on_progress, timeout)
+        args = (profile, p, prompt, system, sensitivity, purpose, temperature, on_progress, timeout, model, think)
         data, info = self._chat_json_once(*args, limit)
         if data is None and info["finish"] == "length" and info["think_chars"] > info["content_chars"]:
             wider = min(cap, limit * 2)
@@ -399,10 +461,12 @@ class LLM:
                         info["reason"] = (f"思考だけで出力の上限に達したため {limit:,} → {wider:,} トークンに"
                                           f"広げてやり直しましたが、{info['reason']}")
                 info["grown"] = [limit, wider]
+        if think is False:
+            info["think_method"] = think_method(p, model)
         return data, info
 
     def _chat_json_once(self, profile, p, prompt, system, sensitivity, purpose, temperature, on_progress,
-                        timeout, limit: int):
+                        timeout, model, think, limit: int):
         """chat_json の 1 回分（上限 limit トークン）。"""
         from .textutil import extract_json, salvage_json
 
@@ -417,11 +481,20 @@ class LLM:
             url, headers, payload = self._payload(p, messages, system, limit, purpose)
             if temperature is not None:
                 payload["temperature"] = temperature
+            if think is False:
+                payload.update(think_off_params(p, payload.get("model") or model))
             payload["stream"] = True
             try:
-                res = self._request(p, url, payload, headers, timeout=timeout)
-            except urllib.error.HTTPError as e:
-                err = _http_error(e)
+                try:
+                    res = self._request(p, url, payload, headers, timeout=timeout)
+                except urllib.error.HTTPError as e:
+                    err = _http_error(e)              # 本文はここで読む（2 回は読めない）
+                    if err.status == 400 and _drop_think(p, payload, err):
+                        res = self._request(p, url, payload, headers, timeout=timeout)   # 止める指定を外して送り直す
+                    else:
+                        raise _Answered(err) from e
+            except (urllib.error.HTTPError, _Answered) as e:
+                err = e.err if isinstance(e, _Answered) else _http_error(e)
                 if "stream" not in str(err).lower():
                     raise err from e
                 payload.pop("stream", None)                  # ストリーム非対応 → 一括
@@ -831,6 +904,14 @@ def _as_messages(prompt) -> list[dict]:
     while merged and merged[0]["role"] != "user":
         merged.pop(0)
     return merged or [{"role": "user", "content": " "}]
+
+
+class _Answered(Exception):
+    """HTTP エラーの本文を読んだ後に、外側の扱いへ渡すための包み。"""
+
+    def __init__(self, err: "LLMError"):
+        super().__init__(str(err))
+        self.err = err
 
 
 def _http_error(e: urllib.error.HTTPError) -> LLMError:

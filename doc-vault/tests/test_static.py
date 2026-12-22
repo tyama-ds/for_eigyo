@@ -31,8 +31,23 @@ class TestStatic(unittest.TestCase):
         html = (STATIC / "index.html").read_text(encoding="utf-8")
         refs = set(re.findall(r'\$\("#([A-Za-z0-9_-]+)', js))
         known = set(re.findall(r'id="([A-Za-z0-9_-]+)"', html)) | set(re.findall(r'id="([A-Za-z0-9_-]+)"', js)) \
-            | set(re.findall(r'\.id = "([A-Za-z0-9_-]+)"', js))
+            | set(re.findall(r'\.id = "([A-Za-z0-9_-]+)"', js)) \
+            | {f"info-{k}" for k in re.findall(r'infoBody\(\s*"([A-Za-z0-9_-]+)"', js)}   # 説明の i の本文（v0.27.1）
         self.assertEqual(sorted(refs - known), [])
+
+    def test_info_buttons_have_bodies(self):
+        # 説明の i（v0.27.1）: index.html の i には、押すと出す本文（id="info-キー"・最初は hidden）がある
+        import re
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        keys = re.findall(r'class="info-btn" data-info="([A-Za-z0-9_-]+)"', html)
+        self.assertGreater(len(keys), 20)
+        self.assertEqual(len(keys), len(set(keys)), "同じキーの i が 2 つある")
+        for k in keys:
+            m = re.search(rf'<(\w+) class="hint info-body" id="info-{re.escape(k)}" hidden>', html)
+            self.assertIsNotNone(m, k)
+        # ラベルの中にボタンを置かない（チェックボックスの横は .check-line でまとめる）
+        for label in re.findall(r"<label\b[^>]*>.*?</label>", html, flags=re.S):
+            self.assertNotIn("info-btn", label)
 
     def test_index_references_exist(self):
         html = (STATIC / "index.html").read_text(encoding="utf-8")
