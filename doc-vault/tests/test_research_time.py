@@ -185,12 +185,14 @@ class TestTimeFlow(unittest.TestCase):
 
     # ------------------------------------------------------------ tests
     def test_1_estimate_is_sum_of_recorded_medians(self):
+        # 1 件目の計画から遅れを入れる（入れないと 1 件目の計画が約 0 秒で記録され、計画の中央値が
+        # 2 件の平均（約 0.15 秒）になって、マシンの速さで 0.1 にも 0.2 にも丸まる）
+        mock_llm.TASK_DELAY.update({"research_plan": 0.3, "research_extract": 0.2, **WRITE_DELAY})
         # 記録が無い LLM: 目安（点検の中央値も無いので既定の 1 回 20 秒）
         d = self.new_plan(depth="shallow")
         r = d["research"]
         self.assertTrue(r["timing"]["rough"])
         self.assertTrue(r["estimate"]["text"].startswith("目安 約"))
-        mock_llm.TASK_DELAY.update({"research_plan": 0.3, "research_extract": 0.2, **WRITE_DELAY})
         d = self.run_to_end(r["id"])
         rows = db.query("SELECT task, seconds, llm FROM research_calls WHERE research_id=?", (r["id"],))
         self.assertTrue(rows and all(x["llm"] == "local:local-chat" for x in rows))
