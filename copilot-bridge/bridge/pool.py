@@ -18,7 +18,7 @@ class BridgeError(RuntimeError):
 
     code は、理由を表す短い語（英小文字と _）。呼び出し元（agent-workbench）は、失敗の文を画面に出さない
     （送った内容が混じることがあるため）ので、人に伝えたい理由はこの語で渡す:
-    usage_limit / sign_in_required / not_chat_page / editor_missing / edge_start_failed / no_free_window
+    usage_limit / security_check_required / sign_in_required / not_chat_page / editor_missing / edge_start_failed / no_free_window
     """
 
     code = ""
@@ -123,8 +123,8 @@ class WorkerPool:
                 w.start()
             except BridgeError as e:
                 w.error = str(e)[:300]
-                if e.code == "usage_limit":
-                    print(f"{e} 次の要求時に利用状況を再確認します。", flush=True)
+                if e.code in ("usage_limit", "security_check_required"):
+                    print(f"{e} 次の要求時に画面を再確認します。", flush=True)
                     continue
                 failed.append(f"{w.id}: {e}")
         return failed

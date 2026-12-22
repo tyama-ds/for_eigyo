@@ -31,6 +31,13 @@ class QuotaTests(unittest.TestCase):
             <article>午後3:00 にもう一度ご確認ください</article>""")
         self.assertEqual(result, {"state": "usage_limit", "retry": "午前9:00"})
 
+    def test_combined_chat_usage_limit(self):
+        result = self.check("""
+            <section><h2>1日のチャット利用上限に達しました。</h2>
+            <p>午前9:00 にもう一度ご確認ください。</p></section>""")
+        self.assertEqual(result, {"state": "usage_limit", "retry": "午前9:00"})
+        self.assertIsNone(self.check("<article><h2>1日のチャット利用上限に達しました。</h2></article>"))
+
     def test_no_time_from_unrelated_content(self):
         result = self.check("""
             <section><h2>1日の上限に達しました</h2></section>

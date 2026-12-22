@@ -130,7 +130,7 @@ class Bridge:
                     try:
                         restored = bool(worker.open_chat(session.chat_address))
                     except BridgeError as e:
-                        if e.code == "usage_limit":
+                        if e.code in ("usage_limit", "security_check_required"):
                             detach = True
                             raise
                         print(f"[{session.id}] 前の会話を開けませんでした: {e}", flush=True)
@@ -519,6 +519,8 @@ def make_handler(bridge: Bridge):
             except BridgeError as e:
                 if e.code == "usage_limit":
                     return self._error(429, str(e), "rate_limit_error", reason=e.code)
+                if e.code == "security_check_required":
+                    return self._error(403, str(e), "permission_error", reason=e.code)
                 return self._error(503, str(e), reason=str(getattr(e, "code", "") or ""))
             except Exception as e:  # noqa: BLE001
                 import traceback

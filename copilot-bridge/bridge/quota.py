@@ -1,8 +1,17 @@
-"""Copilot の日次上限の通知を読み取る。会話や入力欄の本文は返さない。"""
+"""Copilot の日次上限と、画面に表示された本人確認を読み取る。本文は返さない。"""
 
 # 実画面には上部の見出しと、入力不能になった欄に付くツールチップがある。
 # 後者はマウスの位置によって消える。時刻は通知に明記された場合だけ使う。
 QUOTA_JS = r"""
+// 本人確認のダイアログは完了後も非表示のまま残る。認証そのものは操作しない。
+for (const dialog of document.querySelectorAll('[role=dialog],[role=alertdialog]')) {
+    if (dialog.closest('[hidden],[inert],[aria-hidden=true],[contenteditable=true],article,[role=log]') ||
+        !dialog.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) ||
+        !dialog.offsetWidth || !dialog.offsetHeight) continue;
+    const label = (dialog.getAttribute('aria-label') || '').replace(/\s+/g,'').toLowerCase();
+    if (/^(セキュリティチェックが必要です|securitycheckrequired|securitycheckisrequired)$/.test(label))
+        return {state:'security_check_required'};
+}
 const heading = 'h1,h2,h3,h4,h5,h6,[role=heading]';
 const notice = '[role=alert],[role=status],[role=banner],[role=tooltip],' +
     '[id*="metering-composer" i],[data-testid*="metering" i]';
@@ -13,7 +22,7 @@ const content = 'textarea,[contenteditable]:not([contenteditable=false]),[role=t
     '[data-testid*="assistant" i],[data-testid*="user-message" i],[data-tid*="assistant" i],' +
     '[class*="markdown" i],[class*="assistant-message" i],[class*="user-message" i],[class*="chat-message" i]';
 const exclude = '[hidden],[inert],[aria-hidden=true],' + content;
-const ja = /^(?:1日|本日|今日)(?:の|あたりの)(?:チャット|メッセージ|利用|使用)?(?:上限|制限)に達しました(?:[。.!！]|$)/;
+const ja = /^(?:1日|本日|今日)(?:の|あたりの)(?:(?:チャット|メッセージ)の?)?(?:利用|使用)?(?:上限|制限)に達しました(?:[。.!！]|$)/;
 const en = /^(?:you(?:'ve| have)? (?:reached|hit) (?:your |the )?(?:daily|today's) (?:chat |message |usage )?limit|daily (?:chat |message |usage )?limit reached)(?:[.! ]|$)/i;
 function retryTime(text) {
     const jp = text.replace(/\s+/g, '').match(/(?<!\d)((?:午前|午後)?(?:[01]?\d|2[0-3]):[0-5]\d)(?:に|以降に?)(?:もう一度|再度|ご確認|お試し)/);

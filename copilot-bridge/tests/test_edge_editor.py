@@ -182,6 +182,43 @@ class EdgeCase(unittest.TestCase):
 
 
 class EditorTests(EdgeCase):
+    def test_lexical_paragraphs_preserve_whitespace_and_user_characters(self):
+        expected = "見出し\n\nA  B\u200c\n末尾"
+        self.assertTrue(edge._same_text(expected, expected.replace("\n", "\r\n"), paragraphs=True))
+        for altered in (expected.replace("\n\n", "\n"), expected.replace("  ", " "),
+                        expected.replace("\u200c", ""), expected + "\u200b\u200c", expected[:-1]):
+            with self.subTest(altered=altered):
+                self.assertFalse(edge._same_text(altered, expected, paragraphs=True))
+
+    def test_security_check_while_generating_precedes_timeout(self):
+        driver = Driver()
+        w = self.worker(driver)
+
+        def generating(role):
+            self.assertEqual(role, "stop_button")
+            driver.quota = {"state": "security_check_required"}
+            return [Element("stop")]
+
+        exceptions = types.SimpleNamespace(StaleElementReferenceException=RuntimeError)
+        with patch.dict(sys.modules, {"selenium.common.exceptions": exceptions}), \
+                patch.object(w, "_controls", side_effect=generating), \
+                self.assertRaises(BridgeError) as caught:
+            w._wait_done(0, 0, 0.25)
+        self.assertEqual(caught.exception.code, "security_check_required")
+        self.assertEqual(w.describe()["ui"]["editor"], "security_check_required")
+
+    def test_security_check_at_startup_preserves_window_for_manual_check(self):
+        driver = Driver(elements={EDITOR: [Element("editor")]})
+        driver.quota = {"state": "security_check_required"}
+        w = self.worker(driver)
+        with patch.object(w, "start", side_effect=w.new_chat):
+            self.assertEqual(WorkerPool([w]).start_all(), [])
+        self.assertEqual(w.describe()["ui"]["editor"], "security_check_required")
+        driver.quota = None
+        w.new_chat()
+        self.assertEqual(w.describe()["ui"]["editor"], "configured")
+        self.assertEqual(w.describe()["error"], "")
+
     def delayed_limit(self, driver):
         start = self.clock.now
         original = driver.execute_script

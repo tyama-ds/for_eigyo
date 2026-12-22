@@ -82,8 +82,8 @@ class Config:
     # Edge の起動方式。auto: separate（専用プロファイル）→ temp（プロファイル指定なし）→ bare（素の起動）
     # → manager（Selenium Manager が Edge の版に合う msedgedriver を取得）の順に試す
     profile_mode: str = "auto"
-    # 文字入力の方式。auto: js（execCommand）→ paste（Ctrl+V）→ keys（1 行ずつ）。cdp は DevTools プロトコル
-    # （社内ポリシーで接続切れを招くことがあるため既定では使わない）
+    # 文字入力の方式。auto: js（貼り付けイベントまたは insertText）→ paste（Ctrl+V）→ keys（1 行ずつ）。
+    # cdp は DevTools プロトコルを使う。社内ポリシーで接続切れを招くことがあるため既定では使わない。
     input_mode: str = "auto"
     # 回答の読み取り方式。clipboard: コピーボタン→Windows のクリップボード（利用者のクリップボードは退避・復元）、
     # dom: 画面の回答要素（selectors.response）から直接読む（クリップボードを使わない）、

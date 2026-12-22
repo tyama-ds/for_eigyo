@@ -17,7 +17,7 @@ from __future__ import annotations
 import time
 
 from . import controls, pagecheck
-from .editor import CHECK_TARGET_JS, FIND_EDITOR_JS
+from .editor import CHECK_TARGET_JS, FIND_EDITOR_JS, INSERT_TEXT_JS
 from .pool import BridgeError, ChatLost, ModelStalled, Worker, WorkerPool, WorkerRestarted
 from .quota import QUOTA_JS
 from .selector_cache import SelectorCache
@@ -122,9 +122,21 @@ class EdgeWorker(Worker):
         self.error = f"{self.id}: {reason}。誤送信を防ぐため送信を中止しました"
         raise BridgeError(self.error, code="unsafe_editor")
 
-    def _check_usage_limit(self) -> None:
-        """現在の Copilot 画面の案内を確認する。上限はモデルの切り替えや再送で解決しない。"""
+    def _check_chat_notice(self) -> None:
+        """表示中の本人確認と利用上限を調べる。どちらも他のモデルへの再送はしない。"""
+        self._check_usage_limit(self._read_chat_notice())
+
+    def _read_chat_notice(self) -> dict | None:
+        """本人確認なら直ちに止める。上限は直前の回答が届いているかを見てから判定する。"""
         info = self.driver.execute_script(QUOTA_JS)
+        if isinstance(info, dict) and info.get("state") == "security_check_required":
+            self._ui.pop("retry_at", None)
+            self._ui["editor"] = "security_check_required"
+            self.error = f"{self.id}: Edge でセキュリティ チェックを完了し、送信状況を確認してください。"
+            raise BridgeError(self.error, code="security_check_required")
+        return info
+
+    def _check_usage_limit(self, info: dict | None) -> None:
         if not isinstance(info, dict) or info.get("state") != "usage_limit":
             return
         retry = info.get("retry") or ""
@@ -163,12 +175,12 @@ class EdgeWorker(Worker):
             return
         wait = seconds if pagecheck.host(url) in pagecheck.COPILOT_HOSTS else 0
         deadline = time.monotonic() + wait
-        self._check_usage_limit()
+        self._check_chat_notice()
         while time.monotonic() < deadline:
             time.sleep(0.25)
             if _safe_url(self.driver) != url:
                 break
-            self._check_usage_limit()
+            self._check_chat_notice()
 
     def _diagnose(self) -> None:
         """ホームの診断は読み取りだけ。送信後に現れる部品は未確認として扱う。"""
@@ -360,7 +372,7 @@ class EdgeWorker(Worker):
 
     def _find_editor_here(self, fallback: bool = False):
         url = _safe_url(self.driver)
-        self._check_usage_limit()
+        self._check_chat_notice()
         learned = self._cache.get(url, "editor") if self.cfg.editor_guess or self.cfg.editor_fallbacks else ""
         got = self.driver.execute_script(FIND_EDITOR_JS, self.sel["editor"], learned,
                                          self.cfg.editor_fallbacks or [], self.cfg.editor_guess, fallback)
@@ -384,7 +396,7 @@ class EdgeWorker(Worker):
         return el
 
     def _check_target(self, editor, address, handle, expected=None):
-        """入力前と Enter の直前に同じタブ・アドレス・要素・本文を確認する。失敗時に代替送信しない。"""
+        """入力前と送信直前に同じタブ・アドレス・要素・本文を確認する。失敗時に代替送信しない。"""
         try:
             if (not pagecheck.on_chat_host(address, self.cfg.chat_url)
                     or _safe_url(self.driver) != address or self.driver.current_window_handle != handle
@@ -397,8 +409,14 @@ class EdgeWorker(Worker):
             if expected is None:
                 if state["text"].strip():
                     self._unsafe("入力欄に既存の下書きがあります")
-            elif not state["focused"] or not _same_text(state["text"], expected):
-                self._unsafe("入力後にフォーカスまたは送信内容が変わりました")
+            elif not state["focused"]:
+                self._unsafe("入力後にフォーカスが移動しました")
+            elif not _same_text(state["text"], expected, paragraphs=state.get("paragraphs", False)):
+                self._unsafe("入力欄の本文と送信予定の内容が一致しません")
+            elif state.get("sendBlocked"):
+                self._unsafe("有効な送信ボタンを一つに絞れません")
+            else:
+                return state.get("sendButton")
         except BridgeError:
             raise
         except Exception:
@@ -726,12 +744,12 @@ class EdgeWorker(Worker):
             self._focus_chat_window()
             deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline and not self._controls("copy_button"):
-                self._check_usage_limit()
+                self._check_chat_notice()
                 time.sleep(0.5)
             here = self.driver.current_url
             shown = len(self._controls("copy_button"))
         except Exception as e:  # noqa: BLE001
-            if isinstance(e, BridgeError) and e.code == "usage_limit":
+            if isinstance(e, BridgeError) and e.code in ("usage_limit", "security_check_required"):
                 raise
             self._log(f"前の会話を開けませんでした: {e}")
             return False
@@ -754,7 +772,7 @@ class EdgeWorker(Worker):
         errors = []
         for mode in self.INPUT_ORDER.get(self.cfg.input_mode, self.INPUT_ORDER["auto"]):
             try:
-                self._check_usage_limit()
+                self._check_chat_notice()
                 if not self.driver.execute_script(
                         "return arguments[0].getRootNode().activeElement === arguments[0]", editor):
                     self._unsafe("入力欄にフォーカスがありません")
@@ -784,13 +802,10 @@ class EdgeWorker(Worker):
             return None
 
     def _type_js(self, editor, text: str) -> None:
-        """execCommand('insertText'): contenteditable に対して beforeinput/input を発生させる標準の経路。"""
-        ok = self.driver.execute_script(
-            "var e=arguments[0], t=arguments[1]; if (e.getRootNode().activeElement !== e) return false;"
-            "try{return document.execCommand('insertText', false, t);}catch(err){return false;}",
-            editor, text)
+        """Lexical の複数行は paste イベント、それ以外は insertText を使う。"""
+        ok = self.driver.execute_script(INSERT_TEXT_JS, editor, text)
         if not ok:
-            raise RuntimeError("execCommand が false")
+            raise RuntimeError("入力欄がテキストの挿入を受け付けませんでした")
 
     def _type_paste(self, editor, text: str) -> None:
         """クリップボード経由（Ctrl+V）。クリップボードは PC で 1 つなので排他する。"""
@@ -825,12 +840,15 @@ class EdgeWorker(Worker):
         start_limit = float(self.cfg.start_timeout_sec or 0)
         previous, stable_since = "", None
         while True:
+            notice = self._read_chat_notice()
             elapsed = time.monotonic() - start
             if elapsed > timeout:
                 if previous:
                     raise BridgeError("回答の生成完了を確認できませんでした", code="reply_unconfirmed")
+                self._check_usage_limit(notice)
                 raise ModelStalled(f"{self.id}: {timeout:.0f} 秒以内に回答が終わりませんでした")
             if start_limit and not saw_stop and not previous and elapsed > start_limit:
+                self._check_usage_limit(notice)
                 raise ModelStalled(f"{self.id}: {start_limit:.0f} 秒たっても生成が始まりません（モデルが詰まった可能性）")
             try:
                 if self._controls("stop_button"):
@@ -850,7 +868,7 @@ class EdgeWorker(Worker):
                     content = (rows[-1].get_attribute("innerText") or "").strip() if rows else ""
                     # 最後の1回の正常な回答と、次回分の上限表示が同時に出ることもある。
                     if not content:
-                        self._check_usage_limit()
+                        self._check_usage_limit(notice)
                     complete = rows and self.driver.execute_script(
                         "const e=arguments[0]; return !e.closest('[aria-busy=true],[data-is-streaming=true]') && "
                         "!!e.closest('[data-is-streaming=false],[data-status=complete],[data-status=completed],"
@@ -955,8 +973,6 @@ class EdgeWorker(Worker):
             raise BridgeError(f"{self.id}: 操作に失敗: {msg}（画面 {pagecheck.place(_safe_url(self.driver))}）") from e
 
     def _send(self, text: str) -> str:
-        from selenium.webdriver.common.keys import Keys
-
         self._focus_chat_window()
         self._log(f"入力欄を探す url={pagecheck.place(_safe_url(self.driver))}")
         self._proposals.clear()
@@ -969,12 +985,22 @@ class EdgeWorker(Worker):
         self._log(f"入力 {len(text)} 文字")
         mode = self._type(editor, text)
         time.sleep(0.3)
+        return self._submit_and_collect(editor, address, handle, text, mode)
+
+    def _submit_and_collect(self, editor, address, handle, text, mode):
+        """同じ入力欄と全文を再確認し、一度だけ送信して新しい回答を待つ。"""
+        from selenium.webdriver.common.keys import Keys
+
         before = len(self._controls("copy_button"))
         old_nodes = len(self._controls("response"))
-        # 入力先を取り直して別の要素に Enter を送ることはしない。
-        self._check_target(editor, address, handle, text)
-        editor.send_keys(Keys.ENTER)
-        self._log(f"送信（入力方式 {mode}）。回答を待つ")
+        button = self._check_target(editor, address, handle, text)
+        if button is not None:
+            button.click()
+            action = "送信ボタン"
+        else:
+            editor.send_keys(Keys.ENTER)
+            action = "Enter"
+        self._log(f"送信（入力方式 {mode}、{action}）。回答を待つ")
         t0 = time.monotonic()
         self._wait_done(before, old_nodes, self.cfg.reply_timeout_sec)
         time.sleep(1.0)
@@ -986,7 +1012,7 @@ class EdgeWorker(Worker):
             time.sleep(0.25)
         reply = (self._read_last_reply(before, old_nodes) or "").strip()
         if not reply:
-            self._check_usage_limit()
+            self._check_chat_notice()
         self._log(f"回答 {len(reply)} 文字（{time.monotonic() - t0:.0f} 秒）")
         self.turns += 1
         self.chat_turns += 1
@@ -994,7 +1020,7 @@ class EdgeWorker(Worker):
             raise ModelStalled(f"{self.id}: 回答を読み取れませんでした（コピーボタン/DOM とも空）")
         for phrase in self.cfg.error_phrases:
             if phrase and phrase in reply:
-                self._check_usage_limit()
+                self._check_chat_notice()
                 self.error = phrase
                 raise ModelStalled(f"{self.id}: Copilot が制限・障害を返しました（{phrase}）")
         here = _safe_url(self.driver)
@@ -1021,8 +1047,10 @@ def _is_disconnect(msg: str) -> bool:
     return any(k in m for k in _DISCONNECT_MARKS)
 
 
-def _same_text(actual: str, expected: str) -> bool:
-    """DOM が改行や空白を正規化しても、全文の語順と内容を照合する。"""
+def _same_text(actual: str, expected: str, *, paragraphs: bool = False) -> bool:
+    """段落を読み取れる場合は改行コード以外の差を認めない。"""
+    if paragraphs:
+        return bool(expected.strip()) and actual == expected.replace("\r\n", "\n").replace("\r", "\n")
     return bool(expected.strip()) and actual.split() == expected.split()
 
 

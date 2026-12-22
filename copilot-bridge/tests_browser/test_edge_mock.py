@@ -185,6 +185,102 @@ class EdgeMockTests(unittest.TestCase):
         """)
         return w
 
+    def _lexical_composer(self):
+        w = self._mock_composer()
+        w.driver.execute_script(r"""
+            editor.setAttribute('data-lexical-editor', 'true');
+            editor.addEventListener('paste', e => {
+                e.preventDefault();
+                window.pasted = e.clipboardData.getData('text/plain');
+                editor.replaceChildren();
+                for (const line of window.pasted.split('\n')) {
+                    const p = document.createElement('p');
+                    if (line) p.textContent = line;
+                    else p.append(document.createElement('br'));
+                    editor.append(p);
+                }
+                const marker = document.createElement('span');
+                marker.setAttribute('data-lexical-text', 'true');
+                marker.setAttribute('aria-hidden', 'true');
+                marker.textContent = '\u200b\u200c';
+                editor.lastChild.append(marker);
+                if (window.mutate) window.mutate(marker);
+            });
+        """)
+        return w
+
+    def test_lexical_multiline_and_hidden_end_marker(self):
+        w = self._lexical_composer()
+        text = "見出し\n\nA  B\u200c\n37 × 19"
+        self.assertIn("turn=1", w.send(text))
+        self.assertEqual(w.driver.execute_script("return [window.pasted, window.enters]"), [text, 1])
+
+    def test_lexical_uses_own_send_button_once(self):
+        w = self._lexical_composer()
+        w.driver.execute_script("""
+            const group = document.createElement('div');
+            group.setAttribute('data-chat-input-pill', '');
+            editor.before(group);
+            group.append(editor);
+            const btn = document.createElement('button');
+            btn.setAttribute('aria-label', '送信');
+            group.append(btn);
+            window.clicks = 0;
+            btn.onclick = () => {
+                ++window.clicks;
+                editor.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));
+            };
+            const unrelated = btn.cloneNode(true);
+            unrelated.onclick = () => {window.clicks = 100;};
+            group.after(unrelated);
+        """)
+        self.assertIn("turn=1", w.send("改行\n本文"))
+        self.assertEqual(w.driver.execute_script("return [window.clicks, turn]"), [1, 1])
+
+    def test_lexical_ambiguous_send_buttons_do_not_fall_back_to_enter(self):
+        w = self._lexical_composer()
+        w.driver.execute_script("""
+            const group = document.createElement('div');
+            group.setAttribute('data-chat-input-pill', '');
+            editor.before(group);
+            group.append(editor);
+            window.clicks = 0;
+            for (let i=0; i<2; ++i) {
+                const btn = document.createElement('button');
+                btn.setAttribute('aria-label', '送信');
+                btn.onclick = () => ++window.clicks;
+                group.append(btn);
+            }
+        """)
+        with self.assertRaises(BridgeError) as caught:
+            w.send("上書き\nしない")
+        self.assertEqual(caught.exception.code, "unsafe_editor")
+        self.assertEqual(w.driver.execute_script("return [window.clicks, window.enters, turn]"), [0, 0, 0])
+
+    def test_lexical_ignores_send_button_in_adjacent_panel(self):
+        w = self._lexical_composer()
+        w.driver.execute_script("""
+            const row = document.createElement('div');
+            editor.before(row);
+            row.innerHTML = '<aside><button aria-label="送信">送信</button></aside>';
+            row.prepend(editor);
+            window.clicks = 0;
+            row.querySelector('button').onclick = () => ++window.clicks;
+        """)
+        self.assertIn("turn=1", w.send("改行\n本文"))
+        self.assertEqual(w.driver.execute_script("return [window.clicks, window.enters, turn]"), [0, 1, 1])
+
+    def test_lexical_changed_input_is_never_submitted(self):
+        w = self._lexical_composer()
+        for change in ("editor.children[1].remove()", "editor.firstChild.textContent = '別の本文'",
+                       "marker.removeAttribute('aria-hidden')", "marker.after('追記')"):
+            with self.subTest(change=change):
+                w.driver.execute_script("editor.replaceChildren(); window.mutate = marker => { " + change + " };")
+                with self.assertRaises(BridgeError) as caught:
+                    w.send("見出し\n\n本文")
+                self.assertEqual(caught.exception.code, "unsafe_editor")
+                self.assertEqual(w.driver.execute_script("return [window.enters, turn]"), [0, 0])
+
     def _assert_unsafe(self, w, *, typed=False):
         with self.assertRaises(BridgeError) as caught:
             w.send("送信禁止")
@@ -420,6 +516,45 @@ class EdgeMockTests(unittest.TestCase):
             t.join()
         for w in ws:
             self.assertIn(f"head=合言葉 {w.id}"[:11], res[w.id])
+
+    def _security_dialog(self, *, visible=False, show_on_enter=False):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            const dialog = document.createElement('div');
+            dialog.setAttribute('role', 'dialog');
+            dialog.setAttribute('aria-modal', 'true');
+            dialog.setAttribute('aria-label', 'セキュリティ チェックが必要です');
+            dialog.style.cssText = 'display:flex;width:340px;height:125px';
+            dialog.style.visibility = arguments[0] ? 'visible' : 'hidden';
+            document.body.append(dialog);
+            if (arguments[1]) editor.addEventListener('keydown', e => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                dialog.style.visibility = 'visible';
+            }, true);
+        """, visible, show_on_enter)
+        return w
+
+    def test_hidden_security_dialog_allows_send(self):
+        w = self._security_dialog()
+        self.assertIn("turn=1", w.send("動作確認"))
+        self.assertEqual(w.driver.execute_script("return [window.enters, turn]"), [1, 1])
+
+    def test_visible_security_dialog_blocks_before_typing(self):
+        w = self._security_dialog(visible=True)
+        with self.assertRaises(BridgeError) as caught:
+            w.send("動作確認")
+        self.assertEqual(caught.exception.code, "security_check_required")
+        self.assertEqual(w.driver.execute_script(
+            "return [window.inputs, editor.textContent, window.enters, turn]"), [0, "", 0, 0])
+
+    def test_security_dialog_after_enter_stops_without_retry(self):
+        w = self._security_dialog(show_on_enter=True)
+        with self.assertRaises(BridgeError) as caught:
+            w.send("動作確認")
+        self.assertEqual(caught.exception.code, "security_check_required")
+        self.assertEqual(w.driver.execute_script("return [window.enters, turn]"), [1, 0])
 
 
 if __name__ == "__main__":

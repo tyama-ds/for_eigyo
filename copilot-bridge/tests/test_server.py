@@ -782,6 +782,24 @@ class FallbackTests(ServerTestCase):
         self.assertEqual(seen, ["Claude Opus"])
         self.assertNotIn("Claude Opus", self.get("/status")["cooldown"])
 
+    def test_security_check_is_403_without_changing_models_or_retrying(self):
+        from bridge.pool import BridgeError
+
+        seen = []
+
+        def challenge(text, worker):
+            seen.append(worker.models_selected[-1])
+            raise BridgeError("本人確認が必要です", code="security_check_required")
+
+        FakeWorker.responder = staticmethod(challenge)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post({"model": "opus", "messages": [{"role": "user", "content": "security check"}]})
+        self.assertEqual(caught.exception.code, 403)
+        error = json.loads(caught.exception.read())["error"]
+        self.assertEqual(error["code"], "security_check_required")
+        self.assertEqual(seen, ["Claude Opus"])
+        self.assertNotIn("Claude Opus", self.get("/status")["cooldown"])
+
     def test_stalled_model_falls_back_and_cools_down(self):
         from bridge.pool import ModelStalled
 
