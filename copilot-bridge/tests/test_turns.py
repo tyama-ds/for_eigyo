@@ -48,7 +48,7 @@ class TurnTests(unittest.TestCase):
             self.ask([user('first')])
         self.assertEqual(self.worker.turns, 3)
 
-    def test_concurrent_forks_do_not_share_chat(self):
+    def test_concurrent_named_turns_stay_in_order_in_one_chat(self):
         m = [user('start')]
         m.append(self.ask(m))
         entered, resume, pending = Event(), Event(), Event()
@@ -77,5 +77,8 @@ class TurnTests(unittest.TestCase):
                 resume.set()
             one.result()
             two.result()
-        self.assertEqual(self.worker.chats, 2)
-        self.assertIn('start', self.worker.sent_texts[-1])
+        self.assertEqual(self.worker.chats, 1)
+        self.assertEqual(len(self.worker.sent_texts), 3)
+        self.assertTrue(self.worker.sent_texts[1].startswith('left'))
+        self.assertTrue(self.worker.sent_texts[2].startswith('right'))
+        self.assertNotIn('start', self.worker.sent_texts[-1])

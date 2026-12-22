@@ -12,7 +12,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -478,6 +478,173 @@ class EditorTests(EdgeCase):
 
 
 class SendTests(EdgeCase):
+    def prepared_worker(self, address=HOME):
+        w = self.worker(Driver(url=address), chat_url=HOME)
+        w._conversation_target = (address, "only")
+        w._editor = Mock(return_value=Element())
+        w._check_target = Mock(return_value=Mock())
+        w._type = Mock(return_value="js")
+        w._controls = Mock(return_value=[])
+        w._wait_done = Mock()
+        w._read_last_reply = Mock(return_value="new")
+        w._restart = Mock()
+        return w
+
+    def test_startup_home_is_reused_only_on_first_assignment(self):
+        driver = Driver(url=HOME, elements={EDITOR: [Element()]})
+        w = self.worker(driver, chat_url=HOME)
+        with patch.object(w, "_launch", return_value=driver), \
+                patch.object(edge.controls, "discover", return_value=([], "missing", "")):
+            w.start()
+            w.new_chat()
+            self.assertEqual(driver.opened, [HOME])
+            w.new_chat()
+            self.assertEqual(driver.opened, [HOME, HOME])
+
+    def test_disconnect_before_dispatch_can_restart_once(self):
+        w = self.prepared_worker()
+        w._type.side_effect = RuntimeError("invalid session id")
+        with self.assertRaises(WorkerRestarted):
+            w.send("before")
+        w._restart.assert_called_once()
+        w._check_target.return_value.click.assert_not_called()
+
+    def test_failed_dispatch_or_wait_never_requests_replay(self):
+        for phase, failure in (("click", RuntimeError("invalid session id")),
+                               ("wait", RuntimeError("disconnected")),
+                               ("wait", edge.ModelStalled("timeout")),
+                               ("wait", WorkerRestarted("lost"))):
+            with self.subTest(phase=phase, failure=failure):
+                w = self.prepared_worker()
+                click = w._check_target.return_value.click
+                (click if phase == "click" else w._wait_done).side_effect = failure
+                with self.assertRaises(BridgeError) as caught:
+                    w.send("once")
+                self.assertEqual(caught.exception.code, "submission_uncertain")
+                self.assertTrue(caught.exception.submitted)
+                self.assertNotIsInstance(caught.exception, (WorkerRestarted, edge.ModelStalled))
+                click.assert_called_once()
+                w._restart.assert_not_called()
+                w._read_last_reply.assert_not_called()
+
+    def test_recover_reply_verifies_original_tab_url_question_and_one_new_answer(self):
+        w = self.prepared_worker()
+        w._wait_done.side_effect = BridgeError("確認中", code="security_check_required")
+        with self.assertRaises(BridgeError) as caught:
+            w.send("line 1\r\nline 2")
+        self.assertTrue(caught.exception.submitted)
+        self.assertEqual(caught.exception.code, "security_check_required")
+        address = "https://copilot.cloud.microsoft/chat/conversation/one"
+        w.driver.current_url = address
+        w.driver.current_window_handle = "other"
+        w.driver.window_handles = ["only", "other"]
+        w.driver.switch_to.window = lambda handle: setattr(w.driver, "current_window_handle", handle)
+        self.assertIsNone(w.recover_reply())  # 回答がまだない
+        self.assertEqual(w.driver.current_window_handle, "only")
+        answer = Mock()
+        answer.get_attribute.return_value = "late"
+        rows = [answer, answer]
+        w._controls.side_effect = lambda role: rows if role == "response" else []
+        question = "line 1\nline 2"
+        w.driver.execute_script = lambda code, *args: question if code is edge._REPLY_QUESTION_JS else None
+        self.assertIsNone(w.recover_reply())  # 2 件増えた
+        rows.pop()
+        question = "line 1 line 2"
+        self.assertIsNone(w.recover_reply())  # 改行の欠落
+        question = "line 1\nline 2"
+        w.driver.current_url = address + "-other"
+        self.assertIsNone(w.recover_reply())
+        w.driver.current_url = address
+        self.assertEqual(w.recover_reply(), "late")
+        self.assertIsNone(w.recover_reply())
+        self.assertEqual((w.turns, w.chat_turns, w.chat_address()), (1, 1, address))
+        self.assertEqual(w.driver.opened, [])
+        w._type.assert_called_once()
+        w._check_target.return_value.click.assert_called_once()
+        w._restart.assert_not_called()
+
+    def test_redirect_after_dispatch_protects_tab_until_explicit_release(self):
+        w = self.prepared_worker()
+        w.chat_turns = 1
+        w.cfg.delete_chat_on_close = True
+        w._wait_done.side_effect = lambda *args: setattr(w.driver, "current_url", SIGN_IN)
+        with self.assertRaises(BridgeError) as caught:
+            w.send("once")
+        self.assertTrue(caught.exception.submitted)
+        self.assertEqual(caught.exception.code, "submission_uncertain")
+        self.assertIsNone(w.recover_reply())
+        for attempt in (w.new_chat, lambda: w.open_chat(CHAT), lambda: w.send("again")):
+            with self.assertRaises(BridgeError):
+                attempt()
+        self.assertFalse(w.delete_current_chat()[0])
+        self.assertEqual(w.driver.opened, [])
+        w._check_target.return_value.click.assert_called_once()
+        w.discard_pending_reply()
+        with patch.object(w, "delete_current_chat") as delete:
+            w.new_chat()
+            delete.assert_not_called()
+        self.assertEqual(w.driver.opened, [HOME])
+        self.assertIsNone(w.recover_reply())
+
+    def test_recovery_rejects_unidentified_page_after_home(self):
+        w = self.prepared_worker()
+        w._wait_done.side_effect = RuntimeError("disconnected")
+        with self.assertRaises(BridgeError):
+            w.send("first")
+        w.driver.current_url = "https://copilot.cloud.microsoft/chat/other"
+        w._controls.reset_mock()
+        self.assertIsNone(w.recover_reply())
+        w._controls.assert_not_called()
+
+    def test_only_first_transition_from_home_to_new_chat_is_allowed(self):
+        first = "https://copilot.cloud.microsoft/chat/first"
+        second = "https://copilot.cloud.microsoft/chat/second"
+        w = self.prepared_worker()
+        w._wait_done.side_effect = lambda *args: setattr(w.driver, "current_url", first)
+        self.assertEqual(w.send("first"), "new")
+        self.assertEqual(w.chat_address(), first)
+        w._wait_done.side_effect = lambda *args: setattr(w.driver, "current_url", second)
+        w._read_last_reply.reset_mock()
+        with self.assertRaises(BridgeError) as caught:
+            w.send("second")
+        self.assertEqual(caught.exception.code, "submission_uncertain")
+        self.assertEqual(w.chat_address(), first)
+        w._restart.assert_not_called()
+        w._read_last_reply.assert_not_called()
+
+    def test_closed_other_tab_can_be_recovered_without_restart(self):
+        class ClosedTabDriver(Driver):
+            current = ""
+
+            @property
+            def current_window_handle(self):
+                if not self.current:
+                    raise RuntimeError("no such window")
+                return self.current
+
+            @current_window_handle.setter
+            def current_window_handle(self, value):
+                self.current = value
+
+        w = self.prepared_worker()
+        w.driver = ClosedTabDriver(url=HOME)
+        w.driver.current_window_handle = ""
+        w.driver.switch_to.window = lambda handle: setattr(w.driver, "current_window_handle", handle)
+        self.assertEqual(w.send("original"), "new")
+        self.assertEqual(w.driver.current_window_handle, "only")
+        w._restart.assert_not_called()
+
+    def test_closed_owner_tab_does_not_reassign_another_chat(self):
+        w = self.prepared_worker()
+        w.driver.current_window_handle = "other"
+        w.driver.window_handles = ["other"]
+        with self.assertRaises(BridgeError) as caught:
+            w.send("unavailable")
+        self.assertEqual(caught.exception.code, "unsafe_editor")
+        w._type.assert_not_called()
+        w._restart.assert_not_called()
+        self.assertEqual(w.driver.opened, [])
+
     def test_redirect_while_reading_is_not_a_model_failure(self):
         w = self.worker(Driver(url=HOME))
         w.driver.execute_script = lambda code, *args: SIGN_IN
@@ -557,8 +724,10 @@ class SendTests(EdgeCase):
                 self.assertEqual(w.send("check"), result)
                 self.assertEqual(w._cache.get(HOME, "editor"), 'span[data-testid="new-composer"]')
             else:
-                with self.assertRaises(edge.ModelStalled):
+                with self.assertRaises(BridgeError) as caught:
                     w.send("check")
+                self.assertEqual(caught.exception.code, "submission_uncertain")
+                self.assertNotIsInstance(caught.exception, edge.ModelStalled)
                 self.assertFalse(w._cache.path.exists())
 
     def test_clipboard_clear_failure_never_returns_previous_clip(self):
@@ -588,8 +757,10 @@ class SendTests(EdgeCase):
                     if appended:
                         self.assertEqual(w._send('next'), 'same')
                     else:
-                        with self.assertRaises(edge.ModelStalled):
+                        with self.assertRaises(BridgeError) as caught:
                             w._send('next')
+                        self.assertEqual(caught.exception.code, "submission_uncertain")
+                        self.assertNotIsInstance(caught.exception, edge.ModelStalled)
 
     def test_sending_without_an_editor_asks_for_a_fresh_chat(self):
         w = self.worker(Driver(url="https://m365.cloud.microsoft/chat/conversation/gone"), editor_fallbacks=[])

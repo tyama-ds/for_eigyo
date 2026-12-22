@@ -5,8 +5,8 @@
 
 - ウインドウごとに別のユーザープロファイル（``--user-data-dir``）で Edge を起動する
   （同じプロファイルは同時に 1 つの Edge しか使えないため）。社内 SSO が通ればログインは自動
-- 入力はクリップボードを使わず CDP の ``Input.insertText`` で入れる（長文でも速く、前面に出す必要が無い）
-- 回答のコピーは ``clipboard_lock`` で全ウインドウ横断の順番待ちにし、取り違えを防ぐ
+- 担当ごとにタブを固定し、入力から送信までを一続きの操作として順番に実行する
+- 回答の生成待ちは並行し、コピーや画面を切り替える操作だけを再び順番待ちにする
 - 背後のウインドウが省電力で遅くならないよう起動オプションを付ける
 
 設定、成功した画面から保存した候補、現在の画面の役割やラベルを使って操作対象を確認する。
@@ -14,10 +14,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
+from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from . import controls, pagecheck
 from .editor import CHECK_TARGET_JS, FIND_EDITOR_JS, INSERT_TEXT_JS
+from .interaction import interactions, serialized
 from .pool import BridgeError, ChatLost, ModelStalled, Worker, WorkerPool, WorkerRestarted
 from .quota import QUOTA_JS
 from .selector_cache import SelectorCache
@@ -85,6 +89,48 @@ return '';
 """
 
 
+# 本人確認の後で遅れて届いた回答は、直前の質問と完了の印を確認できる場合だけ使う。
+# 入力欄・クリップボードには触れず、質問の本文も保存しない。
+_REPLY_QUESTION_JS = r"""
+const [answer, copy] = arguments;
+const anchor = answer || copy;
+if (!anchor || !anchor.isConnected || (copy && !copy.isConnected)) return null;
+const busy = '[aria-busy=true],[data-is-streaming=true],[data-status=streaming],[data-state=streaming]';
+if (anchor.closest(busy) || (copy && copy.closest(busy))) return null;
+if (!copy && !anchor.closest('[data-is-streaming=false],[data-status=complete],[data-status=completed],' +
+                              '[data-state=complete],[data-state=completed],[aria-busy=false]')) return null;
+const article = 'article,[role="article"]';
+const container = anchor.closest(article);
+if (copy && container && !container.contains(copy)) return null;
+const rows = Array.from(document.querySelectorAll(article + ',[data-message-author-role="user"],' +
+    '[data-author="user"],[data-message-role="user"]')).filter(e =>
+        !e.closest('nav,aside,[hidden],[inert],[aria-hidden=true],[role=dialog],pre,code') &&
+        e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));
+const last = rows.filter(e => e !== container && !container?.contains(e)).at(-1);
+if (!last || !(last.compareDocumentPosition(anchor) & Node.DOCUMENT_POSITION_FOLLOWING)) return null;
+const text = last.innerText.trim();
+if (last.matches('[data-message-author-role="user"],[data-author="user"],[data-message-role="user"]')) {
+    return text;
+}
+const label = /^(?:You said|あなたの発言|あなた)\s*[:：]\s*/i;
+return label.test(text) ? text.replace(label, '') : null;
+"""
+
+
+def _question_digest(text: str) -> bytes:
+    return hashlib.sha256(text.replace("\r\n", "\n").strip().encode("utf-8")).digest()
+
+
+@dataclass(frozen=True)
+class _PendingReply:
+    address: str
+    handle: str
+    before: int
+    old_nodes: int
+    question: bytes
+    editor_source: str
+
+
 class EditorMissing(TimeoutError):
     """入力欄が、待っても見つからなかった。文には、いまの画面が何か（サインイン画面・別の画面・作りが変わった）を入れる。
     kind は、その種類を表す短い語（pagecheck.kind）。"""
@@ -111,6 +157,9 @@ class EdgeWorker(Worker):
         self._ui["learning"] = "enabled" if cfg.selector_learning else "off"
         self._proposals = {}
         self._conversation_target = None
+        self._awaiting_reply = False
+        self._pending_reply: _PendingReply | None = None
+        self._startup_home = False
 
     def describe(self) -> dict:
         # /status は別のスレッドから呼ばれる。この場でブラウザや会話の本文には触らない。
@@ -150,6 +199,7 @@ class EdgeWorker(Worker):
         raise BridgeError(message, code="usage_limit")
 
     def _controls(self, role: str) -> list:
+        self._check_conversation()
         url = _safe_url(self.driver)
         for location in (url, self.driver.execute_script("return window.location.href")):
             if not pagecheck.on_chat_host(location, self.cfg.chat_url):
@@ -214,6 +264,7 @@ class EdgeWorker(Worker):
             self._ui["learning"] = "saved"
 
     # ---------------------------------------------------------------- 起動
+    @serialized
     def _launch(self, mode: str):
         """Edge を起動する。mode: separate（専用プロファイル＋起動オプション）/ temp（プロファイル指定なし、
         起動オプションあり）/ bare（実績スクリプトと同じ素の起動）。"""
@@ -276,12 +327,15 @@ class EdgeWorker(Worker):
         try:
             x = (self.index * 60) % 600
             y = (self.index * 40) % 300
-            self.driver.set_window_rect(x, y, self.cfg.window_width, self.cfg.window_height)
+            with interactions:
+                self.driver.set_window_rect(x, y, self.cfg.window_width, self.cfg.window_height)
         except Exception:  # noqa: BLE001  位置調整は失敗しても構わない
             pass
         self.new_chat(timeout=self.cfg.login_timeout_sec)
+        self._startup_home = _safe_url(self.driver) == self.cfg.chat_url
 
     def close(self) -> None:
+        self.discard_pending_reply()
         if self.driver is not None:
             try:
                 if self.cfg.delete_chat_on_close and self.chat_turns > 0:
@@ -289,11 +343,14 @@ class EdgeWorker(Worker):
                         self.delete_current_chat()
                     except Exception:  # noqa: BLE001
                         pass
-                self.driver.quit()
+                with interactions:
+                    self.driver.quit()
             except Exception:  # noqa: BLE001
                 pass
             finally:
                 self.driver = None
+                self._conversation_target = None
+                self._startup_home = False
 
     def _log_versions(self) -> None:
         """Edge と msedgedriver の版を表示し、ずれていれば警告する（社内配布で Edge だけ更新されることがある）。"""
@@ -344,6 +401,7 @@ class EdgeWorker(Worker):
         """メイン文書と許可した枠を通して 1 つだけなら、その枠で返す。"""
         from selenium.webdriver.common.by import By
 
+        self._check_conversation()
         self.driver.switch_to.default_content()
         if not pagecheck.on_chat_host(_safe_url(self.driver), self.cfg.chat_url):
             return None
@@ -397,6 +455,7 @@ class EdgeWorker(Worker):
 
     def _check_target(self, editor, address, handle, expected=None):
         """入力前と送信直前に同じタブ・アドレス・要素・本文を確認する。失敗時に代替送信しない。"""
+        self._check_conversation()
         try:
             if (not pagecheck.on_chat_host(address, self.cfg.chat_url)
                     or _safe_url(self.driver) != address or self.driver.current_window_handle != handle
@@ -465,15 +524,64 @@ class EdgeWorker(Worker):
         self.close()
         self.start()
 
+    def _uncertain(self, reason: str) -> BridgeError:
+        self.error = f"{self.id}: {reason}。送信状況を確認してください。自動再送はしません"
+        return BridgeError(self.error, code="submission_uncertain")
+
+    def _restore_tab(self) -> None:
+        """同じ URL でも別のタブには操作しない。切り替わったときだけ元のハンドルに戻す。"""
+        if self._conversation_target is None:
+            return
+        _, handle = self._conversation_target
+        try:
+            if self.driver.current_window_handle == handle:
+                return
+        except Exception as exc:  # 別タブが閉じた場合にも、担当のタブが残っていれば戻れる。
+            if not _is_disconnect(str(exc)):
+                raise
+        with interactions:
+            if handle in self.driver.window_handles:
+                self.driver.switch_to.window(handle)
+                if self.driver.current_window_handle == handle:
+                    return
+            if self._awaiting_reply:
+                raise self._uncertain("送信したタブに戻れません")
+            self._unsafe("担当のタブに戻れません")
+
+    def _check_conversation(self) -> None:
+        if self._conversation_target is None:
+            return
+        self._restore_tab()
+        address, handle = self._conversation_target
+        here = self.driver.current_url
+        if here == address:
+            return
+        if not self._awaiting_reply:
+            self._unsafe("担当のタブで別の会話が開かれました")
+        if not pagecheck.on_chat_host(here, self.cfg.chat_url):
+            raise self._uncertain("回答の取得中にチャット画面から移動しました")
+        # 初回の送信でホームに会話 ID が発行されるときだけ移動先を一度記録する。
+        if not self.chat_turns and _new_conversation_url(address, here, self.cfg.chat_url):
+            self._conversation_target = (here, handle)
+            return
+        raise self._uncertain("回答を待っている間に別の会話に移動しました")
+
+    @serialized
     def _navigate_chat(self, url: str) -> None:
+        self._restore_tab()
+        self._startup_home = False
         self._conversation_target = None
         handles = self.driver.window_handles
         self._other_windows = set(handles) - {self.driver.current_window_handle} if len(handles) > 1 else set()
         self.driver.get(url)
         self._focus_chat_window()
 
+    @serialized
     def _focus_chat_window(self, *, check_editor=False, fallback=False) -> None:
         """タブ/ウインドウが複数あれば Copilot のタブへ切り替える（SSO 経由で増えることがある）。"""
+        if self._conversation_target:
+            self._check_conversation()
+            return
         handles = self.driver.window_handles
         if len(handles) <= 1:
             return
@@ -516,6 +624,7 @@ class EdgeWorker(Worker):
                 return None
             time.sleep(0.3)
 
+    @serialized
     def delete_current_chat(self) -> tuple[bool, str]:
         """今の会話を Copilot の履歴から削除する（画面操作。セレクタは config.selectors で調整）。
 
@@ -526,6 +635,8 @@ class EdgeWorker(Worker):
         会話」だと確かめられたときだけ削除し、確かめられなければ何も消さない。途中で止めたときは、開いた
         メニューを閉じてから戻る。
         """
+        if self._pending_reply:
+            return False, "送信済みの可能性がある質問の回答を確認中です"
         if self.driver is None or self.chat_turns == 0:
             return False, "削除する会話がない"
         from selenium.webdriver.common.action_chains import ActionChains
@@ -533,6 +644,7 @@ class EdgeWorker(Worker):
 
         opened = False
         try:
+            self._check_conversation()
             self.driver.switch_to.default_content()
             here = _safe_url(self.driver)
             item = self._find(self.sel.get("chat_item", ""), 3.0) if self.sel.get("chat_item") else None
@@ -588,6 +700,7 @@ class EdgeWorker(Worker):
                 time.sleep(0.8)
             opened = False
             self.chat_turns = 0
+            self._conversation_target = None
             self._log("会話を削除しました")
             return True, ""
         except Exception as e:  # noqa: BLE001
@@ -634,12 +747,14 @@ class EdgeWorker(Worker):
         except Exception:  # noqa: BLE001
             return ""
 
+    @serialized
     def select_model(self, label: str) -> tuple[bool, str]:
         """画面のモデル切り替えで label を選ぶ（selectors.model_button / model_item）。
         すでにそのモデルなら何もしない。項目は完全一致 → 部分一致の順に探す。"""
         if not label:
             return True, ""
         try:
+            self._check_conversation()
             now = self.current_model_label()
             if now and now == label:
                 self.current_model = label
@@ -680,6 +795,7 @@ class EdgeWorker(Worker):
     def new_chat(self, timeout: float | None = None, model: str | None = None) -> None:
         """チャット画面を開き直して新しい会話にする。入力欄が出るまで待つ（SSO/手動ログイン込み）。
         model（画面の表示名）があれば、開いた後にモデルを切り替える。"""
+        self._ensure_no_pending_reply()
         ok, reason = self._alive()
         if not ok:
             # 接続が切れていれば起動し直す（start() が new_chat() を呼ぶのでここで戻る）
@@ -691,8 +807,15 @@ class EdgeWorker(Worker):
             done, why = self.delete_current_chat()
             if not done:
                 self._log(f"会話を削除できませんでした: {why}")
+        reuse = self._startup_home and not self.chat_turns and self._conversation_target is not None
+        self._startup_home = False
+        if reuse:
+            self._check_conversation()
+            if any(self._controls(role) for role in ("response", "copy_button", "stop_button")):
+                reuse = False
         self.chat_turns = 0
-        self._navigate_chat(self.cfg.chat_url)
+        if not reuse:
+            self._navigate_chat(self.cfg.chat_url)
         notice_wait = STARTUP_NOTICE_WAIT_SEC if timeout is not None else USAGE_NOTICE_WAIT_SEC
         try:
             self._editor(timeout or 60.0)
@@ -712,6 +835,7 @@ class EdgeWorker(Worker):
         self._focus_chat_window()
         self._wait_usage_notice(notice_wait)
         self._diagnose()
+        self._conversation_target = (self.driver.current_url, self.driver.current_window_handle)
         if model:
             done, why = self.select_model(model)
             if not done:
@@ -724,16 +848,14 @@ class EdgeWorker(Worker):
 
     def chat_address(self) -> str | None:
         """今の会話のアドレス。画面が会話ごとのアドレスを持たない（最初の画面と同じ）なら None。"""
-        try:
-            url = self.driver.current_url if self.driver is not None else ""
-        except Exception:  # noqa: BLE001
-            return None
+        url = self._conversation_target[0] if self._conversation_target else ""
         if not pagecheck.on_chat_host(url, self.cfg.chat_url) or _same_page(url, self.cfg.chat_url) or self.chat_turns == 0:
             return None
         return url
 
     def open_chat(self, address: str) -> bool:
         """前の会話を開き直す。アドレスがそのまま開き、これまでの回答が画面に出ていれば、続きを送れる。"""
+        self._ensure_no_pending_reply()
         ok, _ = self._alive()
         if not ok or not pagecheck.on_chat_host(address, self.cfg.chat_url) or _same_page(address, self.cfg.chat_url):
             return False
@@ -766,8 +888,10 @@ class EdgeWorker(Worker):
     INPUT_ORDER = {"auto": ["js", "paste", "keys"], "js": ["js"], "paste": ["paste"], "keys": ["keys"],
                    "cdp": ["cdp", "js", "paste", "keys"]}
 
+    @serialized
     def _type(self, editor, text: str) -> str:
         """入力欄に本文を入れる。成功した方式名を返す。"""
+        self._check_conversation()
         editor.click()
         errors = []
         for mode in self.INPUT_ORDER.get(self.cfg.input_mode, self.INPUT_ORDER["auto"]):
@@ -840,16 +964,17 @@ class EdgeWorker(Worker):
         start_limit = float(self.cfg.start_timeout_sec or 0)
         previous, stable_since = "", None
         while True:
+            self._check_conversation()
             notice = self._read_chat_notice()
             elapsed = time.monotonic() - start
             if elapsed > timeout:
                 if previous:
                     raise BridgeError("回答の生成完了を確認できませんでした", code="reply_unconfirmed")
                 self._check_usage_limit(notice)
-                raise ModelStalled(f"{self.id}: {timeout:.0f} 秒以内に回答が終わりませんでした")
+                raise self._uncertain(f"{timeout:.0f} 秒以内に回答が終わりませんでした")
             if start_limit and not saw_stop and not previous and elapsed > start_limit:
                 self._check_usage_limit(notice)
-                raise ModelStalled(f"{self.id}: {start_limit:.0f} 秒たっても生成が始まりません（モデルが詰まった可能性）")
+                raise self._uncertain(f"{start_limit:.0f} 秒たっても生成が始まりません")
             try:
                 if self._controls("stop_button"):
                     saw_stop = True
@@ -888,6 +1013,7 @@ class EdgeWorker(Worker):
         """最後の回答本文を取る。コピーボタン（Markdown が保たれる）→ だめなら DOM の文字。"""
         if self.driver is None:
             raise BridgeError("回答取得時にブラウザがありません")
+        self._check_conversation()
         mode = self.cfg.read_mode
         if mode in ("dom", "auto"):
             # 画面の回答要素から直接読む（クリップボードを使わない）。auto は要素が見つかったときだけ
@@ -896,7 +1022,8 @@ class EdgeWorker(Worker):
                 return text
         buttons = self._controls("copy_button")[old_buttons:]
         if buttons:
-            with self.clipboard_lock:
+            with interactions, self.clipboard_lock:
+                self._check_conversation()
                 # 利用者のクリップボード（文字列）を退避し、読み終えたら戻す
                 saved = _clipboard_read(self.driver)
                 if not _clipboard_write("") or _clipboard_read(self.driver):
@@ -952,6 +1079,7 @@ class EdgeWorker(Worker):
             return ""
 
     def send(self, text: str) -> str:
+        self._ensure_no_pending_reply()
         ok, reason = self._alive()
         if not ok:
             # 切れていたら起動し直し、呼び出し側（server）に会話の作り直しを頼む
@@ -973,34 +1101,121 @@ class EdgeWorker(Worker):
             raise BridgeError(f"{self.id}: 操作に失敗: {msg}（画面 {pagecheck.place(_safe_url(self.driver))}）") from e
 
     def _send(self, text: str) -> str:
+        self._startup_home = False
         self._focus_chat_window()
         self._log(f"入力欄を探す url={pagecheck.place(_safe_url(self.driver))}")
         self._proposals.clear()
         self._ui["stop_button"] = "pending"
         editor = self._editor(30.0)
+        self._check_conversation()
         address, handle = _safe_url(self.driver), self.driver.current_window_handle
-        if self._conversation_target and (address, handle) != self._conversation_target:
-            self._unsafe("前回の回答を取得した会話から移動しています")
-        self._check_target(editor, address, handle)
-        self._log(f"入力 {len(text)} 文字")
-        mode = self._type(editor, text)
-        time.sleep(0.3)
-        return self._submit_and_collect(editor, address, handle, text, mode)
+        return self._submit_and_collect(editor, address, handle, text)
 
-    def _submit_and_collect(self, editor, address, handle, text, mode):
+    def _submit_and_collect(self, editor, address, handle, text, mode=None):
         """同じ入力欄と全文を再確認し、一度だけ送信して新しい回答を待つ。"""
         from selenium.webdriver.common.keys import Keys
 
-        before = len(self._controls("copy_button"))
-        old_nodes = len(self._controls("response"))
-        button = self._check_target(editor, address, handle, text)
-        if button is not None:
-            button.click()
-            action = "送信ボタン"
-        else:
-            editor.send_keys(Keys.ENTER)
-            action = "Enter"
-        self._log(f"送信（入力方式 {mode}、{action}）。回答を待つ")
+        if self._conversation_target and (address, handle) != self._conversation_target:
+            self._unsafe("前回の回答を取得した会話から移動しています")
+        self._conversation_target = (address, handle)
+        try:
+            with interactions:
+                if mode is None:
+                    self._check_target(editor, address, handle)
+                    self._log(f"入力 {len(text)} 文字")
+                    mode = self._type(editor, text)
+                    time.sleep(0.3)
+                before = len(self._controls("copy_button"))
+                old_nodes = len(self._controls("response"))
+                button = self._check_target(editor, address, handle, text)
+                # クリック自体が失敗を返しても、ブラウザでは送信済みの可能性がある。
+                pending = _PendingReply(address, handle, before, old_nodes, _question_digest(text), self._ui["editor"])
+                self._awaiting_reply = True
+                if button is not None:
+                    button.click()
+                    action = "送信ボタン"
+                else:
+                    editor.send_keys(Keys.ENTER)
+                    action = "Enter"
+            self._log(f"送信（入力方式 {mode}、{action}）。回答を待つ")
+            return self._collect_reply(before, old_nodes)
+        except Exception as exc:
+            if not self._awaiting_reply:
+                raise
+            self._pending_reply = pending
+            if (isinstance(exc, BridgeError) and not isinstance(exc, (ModelStalled, WorkerRestarted))
+                    and exc.code not in ("sign_in_required", "not_chat_page")):
+                exc.submitted = True
+                raise
+            failure = self._uncertain("送信操作後に接続または画面を確認できませんでした")
+            failure.submitted = True
+            raise failure from exc
+        finally:
+            self._awaiting_reply = False
+
+    def _ensure_no_pending_reply(self) -> None:
+        if self._pending_reply is not None:
+            raise self._uncertain("前の質問の送信結果が未確認です")
+
+    def discard_pending_reply(self) -> None:
+        """会話を明示的に閉じたとき、未確認の送信との対応を解除する。"""
+        if self._pending_reply is not None:
+            self._pending_reply = None
+            # 次の割り当てや終了時にも、送信結果が分からない会話を自動削除しない。
+            self.chat_turns = 0
+
+    def recover_reply(self) -> str | None:
+        """直前の送信に一致する完成済みの回答を一度だけ読む。再入力・再送信・ページ移動はしない。"""
+        pending = self._pending_reply
+        if not pending or not self.driver or not self._conversation_target or self._awaiting_reply:
+            return None
+        if self._conversation_target[1] != pending.handle:
+            return None
+        self._awaiting_reply = True
+        try:
+            self._check_conversation()
+            address, _ = self._conversation_target
+            if address != pending.address:
+                path = urlsplit(address).path.rstrip("/").split("/")
+                if (not _new_conversation_url(pending.address, address, self.cfg.chat_url)
+                        or len(path) != 4 or path[1:3] != ["chat", "conversation"]):
+                    return None
+            self._check_chat_notice()
+            if self._controls("stop_button") or self._ui["stop_button"] == "ambiguous":
+                return None
+            buttons, rows = self._controls("copy_button"), self._controls("response")
+            copies = len(buttons) - pending.before
+            bodies = len(rows) - pending.old_nodes
+            if (copies, bodies) not in ((1, 1), (1, 0), (0, 1)):
+                return None
+            question = self.driver.execute_script(
+                _REPLY_QUESTION_JS, rows[-1] if bodies else None, buttons[-1] if copies else None)
+            if not question or _question_digest(question) != pending.question:
+                return None
+            reply = self._read_last_reply_dom(pending.before, pending.old_nodes).strip()
+            if not reply or any(phrase and phrase in reply for phrase in self.cfg.error_phrases):
+                return None
+            if buttons != self._controls("copy_button") or rows != self._controls("response"):
+                return None
+            if self._controls("stop_button") or self._ui["stop_button"] == "ambiguous":
+                return None
+            self._check_chat_notice()
+            self._check_conversation()
+            if self._conversation_target != (address, pending.handle):
+                return None
+        except Exception:  # 画面の変更・本人確認中・接続切れのときも、ブラウザを起動し直さない。
+            return None
+        finally:
+            self._awaiting_reply = False
+        self._pending_reply = None
+        self.turns += 1
+        self.chat_turns += 1
+        self._ui["editor"] = pending.editor_source
+        self._ui.pop("retry_at", None)
+        self.error = ""
+        return reply
+
+    def _collect_reply(self, before: int, old_nodes: int) -> str:
         t0 = time.monotonic()
         self._wait_done(before, old_nodes, self.cfg.reply_timeout_sec)
         time.sleep(1.0)
@@ -1010,23 +1225,19 @@ class EdgeWorker(Worker):
             if new_copy or new_body:
                 break
             time.sleep(0.25)
+        self._check_conversation()
         reply = (self._read_last_reply(before, old_nodes) or "").strip()
+        self._check_conversation()
         if not reply:
             self._check_chat_notice()
+            raise self._uncertain("回答を読み取れませんでした（コピーボタン/DOM とも空）")
         self._log(f"回答 {len(reply)} 文字（{time.monotonic() - t0:.0f} 秒）")
-        self.turns += 1
-        self.chat_turns += 1
-        if not reply:
-            raise ModelStalled(f"{self.id}: 回答を読み取れませんでした（コピーボタン/DOM とも空）")
         for phrase in self.cfg.error_phrases:
             if phrase and phrase in reply:
                 self._check_chat_notice()
-                self.error = phrase
-                raise ModelStalled(f"{self.id}: Copilot が制限・障害を返しました（{phrase}）")
-        here = _safe_url(self.driver)
-        if not pagecheck.on_chat_host(here, self.cfg.chat_url) or self.driver.current_window_handle != handle:
-            raise BridgeError("回答の取得中にチャット画面が変わりました", code="not_chat_page")
-        self._conversation_target = (here, handle)
+                raise self._uncertain(f"Copilot が制限・障害を返しました（{phrase}）")
+        self.turns += 1
+        self.chat_turns += 1
         verified = ["editor", "stop_button"]
         if new_copy:
             verified.append("copy_button")
@@ -1052,6 +1263,15 @@ def _same_text(actual: str, expected: str, *, paragraphs: bool = False) -> bool:
     if paragraphs:
         return bool(expected.strip()) and actual == expected.replace("\r\n", "\n").replace("\r", "\n")
     return bool(expected.strip()) and actual.split() == expected.split()
+
+
+def _new_conversation_url(address: str, here: str, chat_url: str) -> bool:
+    """初回の送信でホームから会話固有の URL に移る場合だけを許す。"""
+    if not pagecheck.on_chat_host(address, chat_url) or not pagecheck.on_chat_host(here, chat_url):
+        return False
+    old, new = urlsplit(address), urlsplit(here)
+    return (old.path.lower().rstrip("/") in ("/home", "/chat")
+            and new.path.lower().rstrip("/").startswith("/chat/"))
 
 
 def _same_page(a: str, b: str) -> bool:

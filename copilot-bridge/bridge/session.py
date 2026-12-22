@@ -13,6 +13,7 @@ import hashlib
 import itertools
 import threading
 import time
+from dataclasses import dataclass
 
 from .protocol import normalize_message, same_message
 
@@ -47,6 +48,12 @@ def continues_at(sent: list[dict], norm: list[dict], own_records: bool = False) 
     return -1
 
 
+@dataclass(frozen=True)
+class PendingTurn:
+    digest: bytes
+    recoverable: bool
+
+
 class Session:
     def __init__(self, fp: str):
         self.id = f"s{next(_counter)}"
@@ -59,6 +66,9 @@ class Session:
         self.last_used = self.created
         self.turns = 0
         self.contract: tuple | None = None
+        # 送信結果の確認待ち。完了結果の短期キャッシュが切れても別タブで再送しない。
+        self.pending: PendingTurn | None = None
+        self.closed = False
         self.lock = threading.Lock()   # 同じ会話への同時要求を直列化
 
     def delta(self, norm, own_records=False):
@@ -75,9 +85,35 @@ class Session:
                 return instructions + current[at:]
         return []
 
+    def continuation(self, norm, own_records=False):
+        """会話のロック内で、保存する履歴と今回だけ送る発言を決める。"""
+        delta = self.delta(norm, own_records)
+        if delta or not self.key or not self.sent:
+            return norm, delta
+
+        # ID で会話が確定している。先頭の省略や要約は、会話を作り直す理由にしない。
+        old_lead, previous = split_instructions(self.sent)
+        lead, current = split_instructions(norm)
+        if not current or current[-1]["role"] not in ("user", "tool"):
+            return self.sent, []
+        # 直前の回答を含む短縮履歴なら、その後に増えた発言だけを取る。
+        for start in range(min(len(previous), len(current) - 1), 0, -1):
+            if same_message(previous[-1], current[start - 1]) and all(
+                    same_message(a, b) for a, b in zip(previous[-start:], current)):
+                break
+        else:
+            # 要約などで重なりを確定できないときは、最後の質問か直近の一組の操作結果だけ。
+            start = len(current) - 1
+            if current[start]["role"] == "tool":
+                while start and current[start - 1]["role"] == "tool":
+                    start -= 1
+        new = current[start:]
+        update = lead if lead and lead != old_lead else []
+        return (lead or old_lead) + previous + new, update + new
+
     def to_dict(self) -> dict:
         return {"id": self.id, "fingerprint": self.fingerprint, "key": self.key, "sent": len(self.sent),
-                "worker": self.worker_id, "turns": self.turns,
+                "worker": self.worker_id, "turns": self.turns, "pending": self.pending is not None,
                 "last_used": round(self.last_used, 1)}
 
 
@@ -90,10 +126,10 @@ class SessionStore:
 
     def resolve(self, raw_messages: list[dict], key: str | None = None,
                 own_records: bool = False) -> tuple[Session, list[dict], list[dict]]:
-        """(会話, 正規化した全 message, 続きとして送る差分) を返す。差分が空＝作り直しが必要。
+        """(会話, 正規化した全 message, 履歴の先頭一致による暫定的な差分) を返す。
 
         key（X-Conversation-Id ヘッダ等）があれば、指紋ではなくその ID で会話を結びつける。
-        ID が同じでも送った列と先頭が一致しなければ（要約で履歴が書き換わった等）作り直す。
+        ID が同じで履歴が省略された場合も、ロック取得後に continuation で送り方を決める。
 
         own_records: 呼び出し元が自分の書式を使っていて、直前の回答を原文ではなく自分の記録の形で送り返す
         （agent-workbench の Copilot Agent は、回答を呼び出し ID つきの履歴レコードに直して送る）。
@@ -134,7 +170,8 @@ class SessionStore:
         total = sum(len(v) for v in self._by_fp.values())
         if total <= self.max_sessions:
             return
-        allsess = sorted((s for v in self._by_fp.values() for s in v), key=lambda s: s.last_used)
+        allsess = sorted((s for v in self._by_fp.values() for s in v if not s.pending and not s.lock.locked()),
+                         key=lambda s: s.last_used)
         for s in allsess[: total - self.max_sessions]:
             self._by_fp[s.fingerprint].remove(s)
             if not self._by_fp[s.fingerprint]:

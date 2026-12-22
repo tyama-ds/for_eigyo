@@ -3,7 +3,7 @@
   "port": 8800,
   "backend": "edge",
   "windows": 2,
-  "max_windows": 6,
+  "max_windows": 0,
   "chat_url": "https://copilot.cloud.microsoft/home",
   "selector_learning": true,
   "login_timeout_sec": 300,

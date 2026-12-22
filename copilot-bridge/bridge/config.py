@@ -72,9 +72,9 @@ class Config:
     backend: str = "edge"
     # 同時に開くウインドウ数（＝同時に進められる会話数）
     windows: int = 2
-    # ウインドウより会話（担当）が多くなったら、この数までウインドウを増やす。増やせないときだけ、使っていない
-    # 会話からウインドウを取り上げる（取り上げられた会話は、戻るたびに作り直しになる）。windows より小さければ増やさない
-    max_windows: int = 6
+    # 既定の 0 では起動時の数を維持する。windows より大きい値を指定すると、
+    # 空きがなくなったときだけ、その合計数までウインドウを増やす。
+    max_windows: int = 0
     # 既設のドライバーが無ければ専用プロファイルのまま Selenium Manager で取得する
     driver_path: str = field(default_factory=lambda: LEGACY_DRIVER_PATH if Path(LEGACY_DRIVER_PATH).is_file() else "")
     # ウインドウごとの Edge プロファイル置き場（空なら %LOCALAPPDATA%\copilot-bridge\profiles）
@@ -94,10 +94,10 @@ class Config:
     login_timeout_sec: float = 300.0
     # 1 回の回答を待つ上限
     reply_timeout_sec: float = 600.0
-    # 送信後、これだけ待っても生成が始まらなければ「モデルが詰まった」とみなす（0 で無効）
+    # 送信後、生成開始を待つ上限（0 で無効）。Edge で送信状況が不明なら自動再送しない。
     start_timeout_sec: float = 90.0
     # モデルが詰まったときに切り替える順（API の model 名または画面の表示名）。例 ["opus", "gpt"]。
-    # 要求されたモデルが詰まったら、この並びで次のものへ。空なら切り替えない
+    # 切り替え可能な失敗だけに使う。送信状況が不明なときと候補が空のときは切り替えない。
     model_fallbacks: list = field(default_factory=list)
     # 詰まったモデルを使わない時間（秒）。その間の要求は最初から次のモデルへ回す
     model_cooldown_sec: float = 600.0
@@ -140,8 +140,8 @@ class Config:
     # 送受信ログの保存先（相対なら copilot-bridge フォルダ基準。空なら保存しない）。
     # <log_dir>/YYYYMMDD.jsonl に全往復、<log_dir>/sessions/<日時>_<会話>.md に会話ごとの全文を残す
     log_dir: str = "logs"
-    # ウインドウを別の会話に使われた後で戻ってきた会話は、Copilot 側に残っている元の会話を開き直して続きを送る
-    # （開けなければ、新しい会話を作って履歴を送り直す）。会話を削除する設定（delete_chat_on_close）のときは使わない
+    # ウインドウが別の会話に移っていたら、保存したアドレスで元の会話を開く。
+    # 会話 ID があり、元の会話を復元できなければ送信を止める。delete_chat_on_close が有効なときは復元しない。
     restore_chats: bool = True
     # 続きの会話で、呼び出し元の指示が少しだけ変わったとき:
     # changes = 変わった行・項目だけを伝える（違いが多いときは全文）/ full = いつも指示の全文を送り直す

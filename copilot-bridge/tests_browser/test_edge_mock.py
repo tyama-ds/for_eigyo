@@ -15,7 +15,9 @@ import os
 import sys
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -170,6 +172,7 @@ class EdgeMockTests(unittest.TestCase):
         w = self.workers[0]
         w.new_chat()
         self.addCleanup(w.new_chat)
+        self.addCleanup(w.discard_pending_reply)
         w.driver.execute_script("""
             window.inputs = 0;
             window.enters = 0;
@@ -407,8 +410,6 @@ class EdgeMockTests(unittest.TestCase):
 
     def test_editor_replaced_before_enter(self):
         """同じ属性と本文の別要素に差し替わっても、そこに Enter を送らない。"""
-        from unittest.mock import patch
-
         w = self._mock_composer()
         original_type = w._type
 
@@ -502,20 +503,156 @@ class EdgeMockTests(unittest.TestCase):
         ok, why = w.select_model("No Such Model")
         self.assertFalse(ok)
 
+    def _other_chat_tab(self):
+        """同じ URL の別タブに、誤って送受信してはいけない下書きと既存回答を用意する。"""
+        w = self.workers[0]
+        w.new_chat()
+        d = w.driver
+        original = d.current_window_handle
+        d.switch_to.new_window("tab")
+        other = d.current_window_handle
+
+        def restore():
+            try:
+                if other in d.window_handles:
+                    d.switch_to.window(other)
+                    d.close()
+            finally:
+                d.switch_to.window(original)
+
+        self.addCleanup(restore)
+        d.get(MOCK_URL)
+        d.execute_script("""
+            editor.textContent = '別タブの下書き';
+            document.getElementById('log').innerHTML =
+                '<div class="assistant-message"><div data-testid="chat-message-content">別タブの回答</div></div>';
+        """)
+        return w, original, other
+
+    def _assert_pinned_reply(self, w, original, other, reply):
+        d = w.driver
+        self.assertEqual(d.current_window_handle, original)
+        self.assertIn("head=元のタブ宛", reply)
+        self.assertNotIn("別タブの回答", reply)
+        self.assertEqual(d.execute_script("return [turn,document.querySelectorAll('.user').length]"), [1, 1])
+        d.switch_to.window(other)
+        self.assertEqual(d.execute_script("return [turn,editor.textContent]"), [0, "別タブの下書き"])
+
+    def test_pinned_tab_before_send(self):
+        w, original, other = self._other_chat_tab()
+        self._assert_pinned_reply(w, original, other, w.send("元のタブ宛"))
+
+    def test_pinned_tab_after_typing(self):
+        w, original, other = self._other_chat_tab()
+        w.driver.switch_to.window(original)
+        enter_text = w._type
+
+        def switch_after_typing(*args):
+            mode = enter_text(*args)
+            w.driver.switch_to.window(other)
+            return mode
+
+        with patch.object(w, "_type", side_effect=switch_after_typing):
+            reply = w.send("元のタブ宛")
+        self._assert_pinned_reply(w, original, other, reply)
+
+    def test_pinned_tab_on_new_chat(self):
+        w, original, other = self._other_chat_tab()
+        w.new_chat()
+        self.assertEqual(w.driver.current_window_handle, original)
+        w.driver.switch_to.window(other)
+        self.assertEqual(w.driver.execute_script("return [turn,editor.textContent]"), [0, "別タブの下書き"])
+
+    def test_submission_uncertain_without_generation(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            editor.addEventListener('keydown', e => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+            }, true);
+        """)
+        with patch.object(w.cfg, "start_timeout_sec", 1), self.assertRaises(BridgeError) as caught:
+            w.send("再送しない")
+        self.assertEqual(caught.exception.code, "submission_uncertain")
+        self.assertEqual(w.driver.execute_script("return [window.enters, turn]"), [1, 0])
+
+    def test_submission_uncertain_after_switching_chat_on_same_tab(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            editor.addEventListener('keydown', e => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                location.hash = 'other-chat';
+                editor.insertAdjacentHTML('beforebegin', arguments[0]);
+            }, true);
+        """, LIMIT_BANNER)
+        with self.assertRaises(BridgeError) as caught:
+            w.send("別会話の上限表示を無視")
+        self.assertEqual(caught.exception.code, "submission_uncertain")
+        self.assertEqual(w.driver.execute_script("return [window.enters, turn]"), [1, 0])
+
+    def test_pinned_tab_while_waiting(self):
+        w, original, other = self._other_chat_tab()
+        w.driver.execute_script("editor.insertAdjacentHTML('beforebegin', arguments[0])", LIMIT_BANNER)
+        w.driver.switch_to.window(original)
+        wait = w._wait_done
+
+        def switch_before_wait(*args, **kwargs):
+            w.driver.switch_to.window(other)
+            return wait(*args, **kwargs)
+
+        with patch.object(w, "_wait_done", side_effect=switch_before_wait) as waiting:
+            reply = w.send("元のタブ宛")
+            waiting.assert_called_once()
+        self._assert_pinned_reply(w, original, other, reply)
+
+    def test_pinned_tab_before_read(self):
+        w, original, other = self._other_chat_tab()
+        w.driver.switch_to.window(original)
+        read = w._read_last_reply
+
+        def switch_before_read(*args, **kwargs):
+            w.driver.switch_to.window(other)
+            return read(*args, **kwargs)
+
+        with patch.object(w.cfg, "read_mode", "dom"), \
+                patch.object(w, "_read_last_reply", side_effect=switch_before_read) as reading:
+            reply = w.send("元のタブ宛")
+            reading.assert_called_once()
+        self._assert_pinned_reply(w, original, other, reply)
+
     def test_parallel_windows_do_not_mix(self):
-        ws = self.workers[1:]
-        res = {}
+        """先に送信した担当の回答待ち中にもう一方が送受信を完了する。次の往復では順番を逆にする。"""
+        a, b = self.workers[1:]
+        a.new_chat()
+        b.new_chat()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for turn, (slow, fast) in enumerate(((a, b), (b, a)), 1):
+                sent, resume = threading.Event(), threading.Event()
+                wait = slow._wait_done
 
-        def run(w):
-            res[w.id] = w.send(f"合言葉 {w.id} " + "x" * 50)
+                def pause(*args, **kwargs):
+                    sent.set()
+                    if not resume.wait(25):
+                        raise TimeoutError("もう一方の送受信を待ち切れませんでした")
+                    return wait(*args, **kwargs)
 
-        ts = [threading.Thread(target=run, args=(w,)) for w in ws]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join()
-        for w in ws:
-            self.assertIn(f"head=合言葉 {w.id}"[:11], res[w.id])
+                with patch.object(slow, "_wait_done", side_effect=pause):
+                    first = pool.submit(slow.send, f"{slow.id}-r{turn:02d}")
+                    try:
+                        self.assertTrue(sent.wait(15))
+                        second = pool.submit(fast.send, f"{fast.id}-r{turn:02d}")
+                        fast_reply = second.result(timeout=20)
+                        self.assertFalse(first.done())
+                    finally:
+                        resume.set()
+                    slow_reply = first.result(timeout=20)
+                for worker, reply in ((fast, fast_reply), (slow, slow_reply)):
+                    self.assertTrue(reply.startswith(f"turn={turn} "), reply)
+                    self.assertIn(f"head={worker.id}-r{turn:02d}", reply)
+                    self.assertEqual(worker.driver.execute_script("return turn"), turn)
 
     def _security_dialog(self, *, visible=False, show_on_enter=False):
         w = self._mock_composer()
@@ -546,6 +683,8 @@ class EdgeMockTests(unittest.TestCase):
         with self.assertRaises(BridgeError) as caught:
             w.send("動作確認")
         self.assertEqual(caught.exception.code, "security_check_required")
+        self.assertFalse(getattr(caught.exception, "submitted", False))
+        self.assertIsNone(w.recover_reply())
         self.assertEqual(w.driver.execute_script(
             "return [window.inputs, editor.textContent, window.enters, turn]"), [0, "", 0, 0])
 
@@ -554,7 +693,42 @@ class EdgeMockTests(unittest.TestCase):
         with self.assertRaises(BridgeError) as caught:
             w.send("動作確認")
         self.assertEqual(caught.exception.code, "security_check_required")
+        self.assertTrue(caught.exception.submitted)
+        self.assertIsNone(w.recover_reply())
         self.assertEqual(w.driver.execute_script("return [window.enters, turn]"), [1, 0])
+
+    def test_recover_reply_after_security_dialog_without_replay(self):
+        w = self._security_dialog(show_on_enter=True)
+        d = w.driver
+        with self.assertRaises(BridgeError) as caught:
+            w.send("初回の質問")
+        self.assertTrue(caught.exception.submitted)
+        with self.assertRaises(BridgeError):
+            w.new_chat()
+        self.assertEqual(d.execute_script("return editor.innerText"), "初回の質問")
+        d.execute_script("""
+            document.querySelector('[role=dialog][aria-modal=true]').remove();
+            editor.textContent = '';
+            document.getElementById('log').innerHTML =
+                '<article id="question">You said:<br>別の質問</article>' +
+                '<article class="assistant-message" id="answer" data-is-streaming="true">' +
+                '<div data-testid="chat-message-content">遅れて届いた回答</div>' +
+                '<button aria-label="応答のコピー">copy</button></article>';
+        """)
+        self.assertIsNone(w.recover_reply())
+        d.execute_script("document.getElementById('answer').dataset.isStreaming = 'false'")
+        self.assertIsNone(w.recover_reply())  # 別の質問への回答
+        d.execute_script("""
+            document.getElementById('question').innerHTML = 'You said:<br>初回の質問';
+            document.getElementById('stop').style.display = 'inline-block';
+        """)
+        self.assertIsNone(w.recover_reply())
+        d.execute_script("document.getElementById('stop').style.display = 'none'")
+        with patch.object(w, "_read_last_reply", side_effect=AssertionError("コピー操作はしない")):
+            self.assertEqual(w.recover_reply(), "遅れて届いた回答")
+        self.assertIsNone(w.recover_reply())
+        self.assertEqual(w.chat_turns, 1)
+        self.assertEqual(d.execute_script("return [window.enters, turn]"), [1, 0])
 
 
 if __name__ == "__main__":

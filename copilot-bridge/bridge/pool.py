@@ -1,10 +1,10 @@
 """ウインドウ（作業担当）の割り当て。
 
-- 担当は会話に「貼り付く」（同じ会話は同じウインドウで続きを送れる）
-- 空きが無いときは、使用中でない担当のうち一番長く使われていないものを取り上げる
-  （取り上げられた会話は、次に来たとき新しい Copilot 会話として全履歴を送り直す）
-- それも無ければ空くまで待つ
-- クリップボードはパソコン全体で 1 つなので、読み書きは ``clipboard_lock`` で順番待ちにする
+- 同じ会話は同じ担当で続ける。自動増設は既定で無効。
+- 新しい会話に空きを割り当てられなければ、一番長く使われていない担当を回す。
+  元の会話に戻るときの復元や送信の判断は呼び出し側が行う。
+- 全員が処理中で増設できないときは、空きができるまで待つ。
+- クリップボードの読み書きは ``clipboard_lock`` で順番を管理する。
 """
 
 from __future__ import annotations
@@ -14,14 +14,16 @@ import time
 
 
 class BridgeError(RuntimeError):
-    """担当側の失敗。Copilot の利用上限は HTTP 429、それ以外は HTTP 503 で返す。
+    """担当や中継側の失敗。HTTP のステータスは server.py が code に応じて決める。
 
-    code は、理由を表す短い語（英小文字と _）。呼び出し元（agent-workbench）は、失敗の文を画面に出さない
-    （送った内容が混じることがあるため）ので、人に伝えたい理由はこの語で渡す:
-    usage_limit / security_check_required / sign_in_required / not_chat_page / editor_missing / edge_start_failed / no_free_window
+    送信内容が混じる可能性のあるエラー文を表示しなくても、呼び出し元は code で原因を識別できる。
+    例として usage_limit、security_check_required、conversation_unavailable、submission_uncertain がある。
     """
 
     code = ""
+    submitted = False  # 送信操作後。本人確認などの元のエラーコードは保持する。
+    partial = False    # 分割送信・暖機の途中。直近の回答を本題の回答にできない。
+    recheck = False    # 再試行で許すのは保留中の回答の確認だけ。
 
     def __init__(self, *args, code: str = ""):
         super().__init__(*args)
@@ -30,18 +32,15 @@ class BridgeError(RuntimeError):
 
 
 class ModelStalled(BridgeError):
-    """Copilot 側のモデルが詰まった（生成が始まらない・終わらない・制限の文言・空の回答）。
-    呼び出し側は別のモデルに切り替えて会話を作り直せる。"""
+    """別のモデルへの切り替えを検討できる失敗。送信状況が不明な場合には使わない。"""
 
 
 class WorkerRestarted(BridgeError):
-    """担当がブラウザを起動し直した（接続切れ）。Copilot 側の会話は失われているので、
-    呼び出し側は会話を作り直して 1 回だけやり直す。"""
+    """接続切れなどで担当がブラウザを起動し直した。呼び出し側が元の会話を続けられるか判断する。"""
 
 
 class ChatLost(WorkerRestarted):
-    """送ろうとしたら、ウインドウに入力欄が無かった（別の画面になっている・会話が消えた・案内が出ている）。
-    ブラウザは生きているので、呼び出し側は WorkerRestarted と同じく、会話を作り直して 1 回だけやり直す。"""
+    """ブラウザは動作中だが、送信前に元の会話の入力欄を確認できなかった。"""
 
 
 class Worker:
@@ -53,6 +52,7 @@ class Worker:
         self.cfg = cfg
         self.session_id: str | None = None
         self.busy = False
+        self.reserved = False
         self.last_used = 0.0
         self.turns = 0
         self.error: str = ""
@@ -69,6 +69,13 @@ class Worker:
     def send(self, text: str) -> str:
         raise NotImplementedError
 
+    def recover_reply(self) -> str | None:
+        """保留中の投稿に対する、遅れて届いた回答だけを取得する。送信や移動はしない。"""
+        return None
+
+    def discard_pending_reply(self) -> None:
+        """会話を明示的に閉じたときなどに、保留中の投稿への参照を捨てる。"""
+
     def chat_address(self) -> str | None:
         """今この担当に開いている Copilot 会話を、後で開き直せるアドレス。分からなければ None。"""
         return None
@@ -76,9 +83,7 @@ class Worker:
     def open_chat(self, address: str) -> bool:
         """前に使っていた Copilot 会話を開き直す。その会話の続きを送れる状態になったら True。
 
-        実機での様子: 担当（会話）がウインドウより多いと、ウインドウを取り上げられた会話は、戻るたびに新しい
-        会話として作り直していた。Copilot 側には元の会話が残っているので、それを開き直せば履歴はそのまま続く。
-        開けなければ False を返し、呼び出し側はこれまでどおり作り直す。
+        元の会話を確認できなければ False を返す。会話 ID のある継続要求では呼び出し側が送信を止める。
         """
         return False
 
@@ -90,7 +95,7 @@ class Worker:
         pass
 
     def describe(self) -> dict:
-        return {"id": self.id, "session": self.session_id, "busy": self.busy,
+        return {"id": self.id, "session": self.session_id, "busy": self.busy, "reserved": self.reserved,
                 "turns": self.turns, "last_used": round(self.last_used, 1), "error": self.error}
 
 
@@ -139,9 +144,9 @@ class WorkerPool:
     def acquire(self, session_id: str, timeout: float, *, grow: bool = True) -> Worker:
         """会話に担当を割り当てて返す。返った担当は busy。
 
-        実機での様子: ウインドウ（2 つ）より会話（PM と作業担当）が多く、会話のたびにウインドウを取り上げ合って、
-        毎回新しい Copilot 会話を作り直していた。空きが無ければ、まずウインドウを増やす（max_workers まで）。
-        増やせないとき（上限・起動できない）だけ、使っていない会話からウインドウを取り上げる。
+        同じ会話の担当がいれば、その担当が空くまで待つ。新しい会話には未割り当ての担当を優先する。
+        設定で増設を許可している場合だけ max_workers まで担当を増やす。
+        増設できなければ、処理中でない担当のうち最も長く使われていない担当を割り当てる。
         """
         deadline = time.monotonic() + timeout
         index = None
@@ -161,10 +166,12 @@ class WorkerPool:
                         index = self._next_index
                         self._next_index += 1
                         break
-                    idle = [w for w in self.workers if not w.busy]
+                    idle = [w for w in self.workers if not w.busy and not w.reserved]
                     if idle:
                         victim = min(idle, key=lambda w: w.last_used)
                         return self._take(victim, session_id)
+                    if all(w.reserved and not w.busy for w in self.workers):
+                        raise BridgeError("すべての担当が送信結果の確認待ちです", code="conversation_unavailable")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise BridgeError(f"空きウインドウを {timeout:.0f} 秒待ちましたが取れませんでした",
@@ -212,11 +219,12 @@ class WorkerPool:
         w.last_used = time.time()
         return w
 
-    def release(self, w: Worker, *, detach: bool = False) -> None:
+    def release(self, w: Worker, *, detach: bool = False, reserve: bool = False) -> None:
         with self._cv:
             w.busy = False
+            w.reserved = reserve
             w.last_used = time.time()
-            if detach:
+            if detach and not reserve:
                 w.session_id = None
             self._cv.notify_all()
 

@@ -417,9 +417,11 @@ class ValidationTests(ServerTestCase):
         r1 = post(a, "run-1/pm")
         post(a + [r1["choices"][0]["message"], {"role": "user", "content": "h2"}], "run-1/pm")
         self.assertNotIn("【書式】", seen[1])       # ID で続きと分かり、差分だけ送る
-        # 履歴が書き換わった（要約など）ら同じ ID でも作り直す
+        # 同じ ID なら履歴が省略されても元の会話に最新の質問だけを追記する
         post([{"role": "user", "content": "rewritten"}], "run-1/pm")
-        self.assertIn("【書式】", seen[2])
+        self.assertNotIn("【書式】", seen[2])
+        self.assertTrue(seen[2].startswith("rewritten"))
+        self.assertNotIn("h1", seen[2])
         st = self.get("/status")
         self.assertTrue(any(s["key"] == "run-1/pm" for s in st["sessions"]))
 
@@ -471,11 +473,12 @@ class WarmupTests(ServerTestCase):
         self.ask(msgs + [r1["choices"][0]["message"], {"role": "user", "content": "w2"}], "warm/1", tools=TOOLS)
         self.assertEqual(len(self.seen), 3)
         self.assertNotIn("【書式】", self.seen[2])
-        # 履歴が書き換わって会話を作り直すときは、もう一度暖機する
+        # 履歴が書き換わっても同じ ID の会話は暖機を繰り返さない
         self.ask([{"role": "system", "content": "方針 P"}, {"role": "user", "content": "書き換え後"}], "warm/1", tools=TOOLS)
-        self.assertEqual(len(self.seen), 5)
-        self.assertTrue(self.seen[3].endswith(WARMUP_HINT))
-        self.assertIn("書き換え後", self.seen[4])
+        self.assertEqual(len(self.seen), 4)
+        self.assertNotIn(WARMUP_HINT, self.seen[3])
+        self.assertTrue(self.seen[3].startswith("書き換え後"))
+        self.assertEqual(self.get("/status")["windows"][0]["chats"], chats + 1)
 
     def test_the_answer_to_the_rules_is_thrown_away(self):
         # 決まりへの返事が操作の形でも、それは読まない（実行させない・呼び出し元に返さない）
@@ -622,12 +625,14 @@ class OwnFormatTests(ServerTestCase):
         self.assertEqual(r2["choices"][0]["message"]["content"], "回答 2")
         self.assertEqual(self.get("/status")["windows"][0]["chats"], chats + 1)      # 同じ会話の続き
         self.assertEqual(self.seen[1], "<assistant>\n" + record["content"] + "\n</assistant>\n\n" + result["content"])
-        # この中継の書式のままなら、回答の原文と一致しないので作り直す（これまでどおり）
+        # この中継の書式で回答の原文が変わっても、同じ ID なら最新の発言だけを追記
         self.seen.clear()
         self.record()
         self.ask(msgs, "own/3", own=False)
         self.ask(msgs + [record, result], "own/3", own=False)
-        self.assertIn("【書式】", self.seen[1])
+        self.assertNotIn("【書式】", self.seen[1])
+        self.assertNotIn("o-first", self.seen[1])
+        self.assertTrue(self.seen[1].startswith(result["content"]))
 
     def test_instructions_that_change_during_the_work_do_not_start_a_new_chat(self):
         """実機での様子: agent-workbench の指示は作業の途中で変わる。そのたびに新しい会話になり、

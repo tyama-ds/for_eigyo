@@ -35,13 +35,14 @@ from bridge import __version__, integrity  # noqa: E402
 
 try:
     from bridge.config import load_config  # noqa: E402
+    from bridge.dedupe import RequestGuard, request_digest  # noqa: E402
     from bridge.pool import BridgeError, ModelStalled, WorkerPool, WorkerRestarted  # noqa: E402
     from bridge.protocol import (  # noqa: E402
         has_instructions, has_rules_to_explain, needs_nudge, normalize_message, nudge_invalid_text, nudge_text, parse_reply,
         render_delta, render_opening, render_warmup, split_post, validate_calls,
     )
     from bridge.instdiff import changes as instruction_changes  # noqa: E402
-    from bridge.session import SessionStore, split_instructions  # noqa: E402
+    from bridge.session import PendingTurn, SessionStore, split_instructions  # noqa: E402
 except (SyntaxError, ImportError) as _broken:
     # プログラムが書き換えられて読み込めない: どのファイルが配布版と違うかを挙げて終わる（長いエラー表示だけにしない）
     print(f"Copilot Bridge を読み込めません: {type(_broken).__name__}: {_broken}\n"
@@ -64,6 +65,7 @@ class Bridge:
     def __init__(self, cfg):
         self.cfg = cfg
         self.store = SessionStore()
+        self.requests = RequestGuard()
         try:
             if cfg.backend == "fake":
                 from bridge.fake import FakeWorker as W
@@ -96,7 +98,13 @@ class Bridge:
 
     # ------------------------------------------------------------ 1 要求の処理
     def complete(self, body: dict, conversation_key: str | None = None, warmup: bool = False,
-                 own_format: bool = False) -> dict:
+                 own_format: bool = False, request_id: str | None = None) -> dict:
+        key = (conversation_key or "").strip() or None
+        return self.requests.run(body, key, request_id, warmup, own_format,
+                                 lambda: self._complete(body, key, warmup, own_format, request_id))
+
+    def _complete(self, body: dict, conversation_key: str | None, warmup: bool, own_format: bool,
+                  request_id: str | None) -> dict:
         messages = body.get("messages") or []
         if not isinstance(messages, list) or not messages:
             raise BadRequest("messages が空です")
@@ -111,32 +119,61 @@ class Bridge:
         # 届いた文字が化けていないか（PowerShell の ???? 等）をコンソールで確認できるようにする
         last_user = next((m["text"] for m in reversed(norm) if m["role"] == "user"), "")
         print(f"[{session.id}] 受信: {last_user[:80]!r}（messages={len(norm)} tools={len(tools)}）", flush=True)
-        contract = (self._model_label(body.get("model")), own, json.dumps(tools, sort_keys=True))
         with session.lock:
-            # A concurrent turn may have advanced the conversation while we waited.
-            delta = session.delta(norm, own)
+            if session.closed:
+                raise BridgeError("処理を待つ間に会話が閉じられました", code="conversation_unavailable")
+            pending = session.pending
+            if pending:
+                if not pending.recoverable or pending.digest != request_digest(
+                        body, session.key, (request_id or "").strip(), warmup, own_format):
+                    blocked = BridgeError("前の送信結果が未確認です。元の会話を確認してください",
+                                          code="submission_uncertain")
+                    # 前の投稿を回収した直後には、まだ送っていない次の質問を処理できる。
+                    blocked.recheck = pending.recoverable
+                    raise blocked
+            # 最新の発言だけが届いた場合も、同じ ID で合意済みの呼び出し元の書式を維持する。
+            if (session.key and session.contract and session.contract[1] and own_format and not tools
+                    and not split_instructions(norm)[0] and str(self.cfg.own_format or "client").lower() == "client"):
+                own = True
+            contract = (self._model_label(body.get("model")), own, json.dumps(tools, sort_keys=True))
             changed = session.contract is not None and session.contract != contract
             if changed:
                 delta = []
+            else:
+                norm, delta = session.continuation(norm, own)
+                if session.key and session.sent and not delta:
+                    raise BadRequest("続きとして送る質問または操作結果がありません")
             worker = self.pool.acquire(session.id, self.cfg.acquire_timeout_sec)
             detach = False
+            text = None
             try:
-                # 差分が無い／担当が別の会話に使われた後／まだ何も送っていない → 会話を作り直す
-                fresh = not delta or not worker.resumed or not session.sent
-                # ウインドウを別の会話に使われていた: Copilot 側に残っている元の会話を開き直せれば、続きを送る
+                fresh = not delta or not session.sent
                 restored = False
-                if (fresh and delta and session.sent and not worker.resumed and session.chat_address
-                        and self.cfg.restore_chats and not self.cfg.delete_chat_on_close):
-                    try:
-                        restored = bool(worker.open_chat(session.chat_address))
-                    except BridgeError as e:
-                        if e.code in ("usage_limit", "security_check_required"):
-                            detach = True
-                            raise
-                        print(f"[{session.id}] 前の会話を開けませんでした: {e}", flush=True)
-                    if restored:
-                        fresh = False
-                        print(f"[{session.id}] 前の会話を開き直して、続きを送ります", flush=True)
+
+                def restore() -> bool:
+                    nonlocal detach
+                    if session.chat_address and self.cfg.restore_chats and not self.cfg.delete_chat_on_close:
+                        try:
+                            if worker.open_chat(session.chat_address):
+                                print(f"[{session.id}] 元の会話を開き直して、続きを送ります", flush=True)
+                                return True
+                        except BridgeError as e:
+                            if e.code in ("usage_limit", "security_check_required"):
+                                detach = True
+                                raise
+                            print(f"[{session.id}] 前の会話を開けませんでした: {e}", flush=True)
+                    if session.key:
+                        detach = True
+                        raise BridgeError("元の会話を確認できません。新規作成・履歴の再送は行いません",
+                                          code="conversation_unavailable")
+                    return False
+
+                if pending and (not worker.resumed or session.worker_id != worker.id):
+                    detach = True
+                    raise BridgeError("回答待ちのタブを確認できません", code="conversation_unavailable")
+                if not fresh and not worker.resumed:
+                    restored = restore()
+                    fresh = not restored
                 # なぜ会話を作り直すのか・続きに何を足したのかを、コンソールと記録に残す（実機で「毎回新しい会話に
                 # なる」とき、理由が分からなかった）
                 reason = ("" if not fresh else "最初の要求" if not session.turns else
@@ -173,7 +210,16 @@ class Bridge:
 
                 t0 = time.time()
                 try:
-                    reply, text, restarted = None, None, False
+                    reply, restarted = None, False
+                    if pending:
+                        # 本人確認やタイムアウトの後。ホームへの移動・再入力・再クリックはしない。
+                        reply = worker.recover_reply()
+                        if not reply:
+                            raise BridgeError("元のタブに新しい回答を確認できません。再送はしません",
+                                              code="submission_uncertain")
+                        print(f"[{session.id}] 元のタブで保留中の回答を取得しました", flush=True)
+                        session.pending = None
+                        text = ""
                     remaining = list(candidates[1:]) if candidates else []
                     while reply is None:
                         try:
@@ -183,15 +229,22 @@ class Bridge:
                                     hints=not own)
                             reply = self._post(worker, session, text, lang)
                         except WorkerRestarted as e:
-                            # ブラウザが再起動された → 会話を作り直して 1 回だけやり直す
+                            # 送信前に接続が切れた。既存の会話は元のアドレスにだけ戻す。
+                            if warmed:
+                                raise self._partial_failure() from e
                             if restarted:
                                 raise
-                            print(f"{e} → 会話を作り直してやり直します", flush=True)
-                            restarted, fresh, text = True, True, None
+                            print(f"{e} → 送信前の接続を復旧します", flush=True)
+                            if not fresh:
+                                restored = restore()
+                                fresh = not restored
+                            restarted, text = True, None
                         except ModelStalled as e:
                             # モデルが詰まった → 冷却して、次の候補で会話を作り直してやり直す
                             self._mark_cooldown(model_label)
-                            if not remaining:
+                            if warmed:
+                                raise self._partial_failure() from e
+                            if not remaining or (session.key and not fresh):
                                 raise
                             nxt = remaining.pop(0)
                             print(f"{e} → モデルを「{model_label or '既定'}」から「{nxt}」に切り替えてやり直します", flush=True)
@@ -245,7 +298,6 @@ class Bridge:
                     print(f"[{session.id}] 不正な操作を除外: {bad}", flush=True)
                 if not own and needs_nudge(reply, calls, tools):
                     detach = True
-                    session.chat_address = None
                     raise BridgeError("回答の書式を確認できないため、完了扱いにしません", code="invalid_reply_format")
                 self._mark_ok(model_label)
                 session.contract = contract
@@ -262,10 +314,22 @@ class Bridge:
                 self._log({"session": session.id, "worker": worker.id, "fresh": fresh, "fresh_reason": reason, "restored": restored,
                            "instructions_updated": updated, "warmup": warmed, "own_format": own, "nudges": nudges,
                            "model": model_label,
-                           "sent": text, "reply": reply, "latency_sec": round(time.time() - t0, 1)},
+                           "sent": text, "reply": reply, "recovered": bool(pending),
+                           "latency_sec": round(time.time() - t0, 1)},
                           session=session)
+            except BridgeError as e:
+                if session.key and e.submitted and not session.pending:
+                    digest = request_digest(body, session.key, (request_id or "").strip(), warmup, own_format)
+                    # 暖機への返事や分割途中の「了解」を質問の回答と取り違えない。
+                    session.pending = PendingTurn(digest, recoverable=not e.partial and text is not None)
+                    session.worker_id = worker.id
+                if session.pending:
+                    e.recheck = session.pending.recoverable
+                raise
             finally:
-                self.pool.release(worker, detach=detach)
+                if not session.pending:
+                    worker.discard_pending_reply()
+                self.pool.release(worker, detach=detach, reserve=bool(session.pending))
         return self._completion(body, assistant, calls)
 
     def _instruction_changes(self, session, delta: list) -> tuple[list, str]:
@@ -286,13 +350,28 @@ class Bridge:
         return ([{"role": "system", "text": note, "partial": True}] + rest,
                 f"変わった部分だけを送ります（{len(note)} 文字。指示の全体は {len(new)} 文字）")
 
+    @staticmethod
+    def _partial_failure() -> BridgeError:
+        err = BridgeError("投稿の途中で接続が切れました。送信済みの部分を繰り返さないため、元の会話を確認してください",
+                          code="submission_uncertain")
+        err.submitted = err.partial = True
+        return err
+
     def _post(self, worker, session, text: str, lang: str) -> str:
         """1 つの送信文を Copilot へ送り、その回答を返す。1 回の投稿に収まらない長さなら、何通かに分けて送る。"""
         parts = split_post(text, int(self.cfg.max_message_chars or 0), lang)
-        for index, part in enumerate(parts[:-1], 1):
-            answer = worker.send(part)   # 途中の返事（「了解」）は読み捨てる
+        for index, part in enumerate(parts, 1):
+            try:
+                answer = worker.send(part)
+            except BridgeError as e:
+                if index > 1 and not e.submitted:
+                    raise self._partial_failure() from e
+                if index < len(parts):
+                    e.partial = True
+                raise
+            if index == len(parts):
+                return answer
             print(f"[{session.id}] 分割送信 {index}/{len(parts)}（{len(part)} 文字、返事 {len(answer or '')} 文字）", flush=True)
-        return worker.send(parts[-1])
 
     # ------------------------------------------------------------ 会話を閉じる
     def close_conversations(self, prefix: str, keep=()) -> dict:
@@ -307,11 +386,27 @@ class Bridge:
         result = {"ok": True, "sessions": 0, "deleted": 0, "kept": 0, "not_deleted": []}
         for session in self.store.with_prefix(prefix):
             result["sessions"] += 1
-            if session.key in keep:
+            if session.key in keep or not session.lock.acquire(blocking=False):
                 result["kept"] += 1
                 continue
-            done, why = self._delete_chat(session)
-            self.store.remove(session)
+            try:
+                if session.closed:
+                    continue
+                if session.pending:
+                    # 保留中の内容を明示的に破棄して担当を解放する。確認できない会話の削除操作はしない。
+                    worker = self.pool.acquire(session.id, 0, grow=False)
+                    try:
+                        worker.discard_pending_reply()
+                    finally:
+                        self.pool.release(worker, detach=True)
+                    done, why = False, "送信結果を確認できないため、Copilot 側の会話は残しました"
+                else:
+                    done, why = self._delete_chat(session)
+                session.closed = True
+                self.store.remove(session)
+                self.requests.forget(session.key)
+            finally:
+                session.lock.release()
             if done:
                 result["deleted"] += 1
             else:
@@ -324,23 +419,18 @@ class Bridge:
             return False, "設定（delete_chats_on_request）で、削除しないことになっています"
         if not session.turns:
             return False, "まだ何も送っていない会話です"
-        if not session.lock.acquire(timeout=30):
-            return False, "この会話は使用中です"
         try:
-            try:
-                worker = self.pool.acquire(session.id, 30)
-            except BridgeError as e:
-                return False, str(e)
-            try:
-                if not worker.resumed and not (session.chat_address and worker.open_chat(session.chat_address)):
-                    return False, "元の会話がどのウインドウにも開いておらず、開き直せませんでした"
-                return worker.delete_current_chat()
-            except Exception as e:  # noqa: BLE001
-                return False, f"{type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}"
-            finally:
-                self.pool.release(worker, detach=True)
+            worker = self.pool.acquire(session.id, 30)
+        except BridgeError as e:
+            return False, str(e)
+        try:
+            if not worker.resumed and not (session.chat_address and worker.open_chat(session.chat_address)):
+                return False, "元の会話がどのウインドウにも開いておらず、開き直せませんでした"
+            return worker.delete_current_chat()
+        except Exception as e:  # noqa: BLE001
+            return False, f"{type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}"
         finally:
-            session.lock.release()
+            self.pool.release(worker, detach=True)
 
     def _model_label(self, name) -> str | None:
         """API の model 名を Copilot 画面のモデル表示名にする（config.models）。無ければ切り替えない。"""
@@ -513,7 +603,8 @@ def make_handler(bridge: Bridge):
             # 呼び出し元が自分の書式を持つか（設定 own_format が client のときだけ効く）
             own = (self.headers.get("X-Bridge-Format") or "").strip().lower() == "own"
             try:
-                result = bridge.complete(body, conversation_key=key, warmup=asked, own_format=own)
+                result = bridge.complete(body, conversation_key=key, warmup=asked, own_format=own,
+                                         request_id=self.headers.get("Idempotency-Key"))
             except BadRequest as e:
                 return self._error(400, str(e), "invalid_request_error")
             except BridgeError as e:
@@ -521,6 +612,9 @@ def make_handler(bridge: Bridge):
                     return self._error(429, str(e), "rate_limit_error", reason=e.code)
                 if e.code == "security_check_required":
                     return self._error(403, str(e), "permission_error", reason=e.code)
+                if e.code in ("conversation_unavailable", "submission_uncertain", "reply_unconfirmed",
+                              "duplicate_in_progress", "idempotency_conflict", "dedupe_busy"):
+                    return self._error(422, str(e), reason=e.code)
                 return self._error(503, str(e), reason=str(getattr(e, "code", "") or ""))
             except Exception as e:  # noqa: BLE001
                 import traceback
