@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
+COPILOT_HOSTS = {"copilot.cloud.microsoft", "m365.cloud.microsoft"}
+
 # サインイン画面のホスト名（先頭一致）。社内の認証基盤（ADFS など）は題名と道筋でも見分ける
 SIGN_IN_HOSTS = ("login.microsoftonline.", "login.microsoft.", "login.live.", "login.windows.",
                  "account.activedirectory.", "device.login.", "sts.", "adfs.", "sso.")
@@ -37,9 +39,27 @@ def host(url) -> str:
 
 
 def on_chat_host(url, chat_url) -> bool:
-    """いまの画面が、設定のチャット画面と同じホストか（代わりの入力欄を探してよいのは、ここだけ）。"""
-    here, chat = host(url), host(chat_url)
-    return bool(here) and here == chat
+    """設定先と同じオリジンか、Microsoft の新旧チャット画面間の転送かを調べる。"""
+    try:
+        here, chat = urlsplit(str(url or "")), urlsplit(str(chat_url or ""))
+        if here.scheme != chat.scheme or here.username is not None or chat.username is not None:
+            return False
+        if chat.scheme == "file":  # tests_browser の模擬画面に限って同じファイルを許す
+            return bool(chat.path) and (here.netloc, here.path) == (chat.netloc, chat.path)
+        if not here.hostname or chat.scheme not in ("https", "http") or is_sign_in(url):
+            return False
+        if chat.hostname in COPILOT_HOSTS:
+            path = here.path.lower().rstrip("/")
+            configured = here.hostname == chat.hostname and path == chat.path.lower().rstrip("/")
+            return (here.hostname in COPILOT_HOSTS and chat.scheme == "https"
+                    and here.port in (None, 443) and chat.port in (None, 443)
+                    and (configured or path in ("/home", "/chat") or path.startswith("/chat/")))
+        default_port = 443 if chat.scheme == "https" else 80
+        here_port = here.port if here.port is not None else default_port
+        chat_port = chat.port if chat.port is not None else default_port
+        return here.hostname == chat.hostname and here_port == chat_port
+    except ValueError:
+        return False
 
 
 def is_sign_in(url, title="") -> bool:

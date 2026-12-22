@@ -21,11 +21,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bridge.config import Config  # noqa: E402
 from bridge.edge import THROTTLE_FLAGS, EdgeWorker  # noqa: E402
+from bridge.pool import BridgeError  # noqa: E402
 from bridge.protocol import normalize_message, parse_reply, render_delta, render_opening  # noqa: E402
+from bridge.selector_cache import SelectorCache  # noqa: E402
 
 MOCK_URL = Path(__file__).with_name("copilot_mock.html").resolve().as_uri()
 BROWSER = os.environ.get("COPILOT_BRIDGE_TEST_BROWSER", "edge").lower()
 HEADLESS = os.environ.get("COPILOT_BRIDGE_TEST_HEADLESS", "") == "1"
+
+LIMIT_BANNER = (
+    '<section aria-label="1 日の上限に達しました"><h2>1 日の上限に達しました</h2>'
+    '<p>今すぐ使用量を増やすか、午前9:00 にもう一度ご確認ください</p></section>'
+)
+LIMIT_TOOLTIP = (
+    '<div role="tooltip" id="msa-metering-composer-tooltip_r_1h_">'
+    '1 日のチャット制限に達しました。プランをアップグレードして、より多くの Copilot 機能と使用状況を取得します。</div>'
+)
 
 
 class MockWorker(EdgeWorker):
@@ -57,7 +68,7 @@ class MockWorker(EdgeWorker):
 
 def _cfg(tmp: Path) -> Config:
     return Config(backend="edge", chat_url=MOCK_URL, reply_timeout_sec=30, login_timeout_sec=30,
-                  profile_dir=str(tmp / "profiles"),
+                  profile_dir=str(tmp / "profiles"), headless=HEADLESS, read_mode="dom" if HEADLESS else "clipboard",
                   driver_path=os.environ.get("COPILOT_BRIDGE_TEST_DRIVER") or Config().driver_path)
 
 
@@ -132,6 +143,252 @@ class EdgeMockTests(unittest.TestCase):
             self.assertNotIn("[user", r2)        # 自分の発言を含まない
         finally:
             w.close()
+
+    def test_home_editor_without_legacy_id(self):
+        """ホームの入力欄を、先にある一般のテキスト欄と取り違えずに送信できる。"""
+        w = self.workers[0]
+        w.new_chat()
+        expected, other = w.driver.execute_script("""
+            // 元の要素を親として残し、子から伝わる Enter を既存の送信処理で受け取る。
+            const parent = document.getElementById('m365-chat-editor-target-element');
+            parent.removeAttribute('id');
+            parent.removeAttribute('contenteditable');
+            parent.insertAdjacentHTML('beforebegin',
+                '<div role="textbox" contenteditable="true" style="min-height:40px"></div>');
+            parent.innerHTML = '<span role="textbox" contenteditable="true" aria-multiline="true" ' +
+                'aria-label="Copilot にメッセージしてください" data-lexical-editor="true" ' +
+                'style="display:block;min-height:40px"></span>';
+            window.editor = parent.firstElementChild;
+            return [window.editor, parent.previousElementSibling];
+        """)
+        self.assertEqual(w._editor(1.0), expected)  # 5 秒後の代替探索を待たない
+        self.assertIn("head=入力欄テスト", w.send("入力欄テスト"))
+        self.assertEqual(other.get_attribute("innerText"), "")
+
+    def _mock_composer(self):
+        """画面ごとに入力と Enter を記録する。モックの送信処理はそのまま残す。"""
+        w = self.workers[0]
+        w.new_chat()
+        self.addCleanup(w.new_chat)
+        w.driver.execute_script("""
+            window.inputs = 0;
+            window.enters = 0;
+            document.addEventListener('input', () => ++window.inputs, true);
+            document.addEventListener('keydown', e => {
+                if (e.key === 'Enter') ++window.enters;
+            }, true);
+            editor.removeAttribute('id');
+            editor.style.minHeight = '48px';
+            editor.setAttribute('role', 'textbox');
+            editor.setAttribute('aria-multiline', 'true');
+            editor.setAttribute('aria-label', 'Copilot にメッセージしてください');
+        """)
+        return w
+
+    def _assert_unsafe(self, w, *, typed=False):
+        with self.assertRaises(BridgeError) as caught:
+            w.send("送信禁止")
+        self.assertEqual(caught.exception.code, "unsafe_editor")
+        self.assertEqual(w.driver.execute_script("return [window.enters, turn]"), [0, 0])
+        if not typed:
+            self.assertEqual(w.driver.execute_script("""
+                return [window.inputs, ...Array.from(document.querySelectorAll('[contenteditable=true]'),
+                                                    e => e.textContent)];
+            """), [0, "", ""])
+
+    def test_editor_rejects_two_copilot_composers(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            editor.after(editor.cloneNode(true));
+        """)
+        self._assert_unsafe(w)
+
+    def test_editor_rejects_search_and_dialog_only(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            const dialog = document.createElement('div');
+            dialog.setAttribute('role', 'dialog');
+            dialog.appendChild(editor.cloneNode(true));
+            editor.after(dialog);
+            editor.setAttribute('aria-label', '検索');
+            const search = document.createElement('div');
+            search.setAttribute('role', 'search');
+            editor.before(search);
+            search.appendChild(editor);
+        """)
+        self._assert_unsafe(w)
+
+    def test_editor_rejects_ambiguous_labels_and_cached_feedback_field(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            editor.setAttribute('aria-label', 'フィードバックメッセージ');
+            editor.dataset.testid = 'feedback-composer';
+            editor.insertAdjacentHTML('afterend', '<input type="text" aria-label="質問のタイトル">' +
+                '<div contenteditable="true" style="height:40px" aria-label="質問"></div>');
+        """)
+        self.assertTrue(w._cache.remember(MOCK_URL, {"editor": 'div[data-testid="feedback-composer"]'}))
+        self._assert_unsafe(w)
+
+    def test_existing_draft_is_not_overwritten(self):
+        w = self._mock_composer()
+        w.driver.execute_script("editor.textContent = '書きかけの文章'")
+        self._assert_unsafe(w, typed=True)
+        self.assertEqual(w.driver.execute_script("return [window.inputs,editor.innerText]"), [0, "書きかけの文章"])
+
+    def _assert_usage_limit(self, w, *, enters=0):
+        with self.assertRaises(BridgeError) as caught:
+            w.send("上限の動作確認")
+        self.assertEqual(caught.exception.code, "usage_limit")
+        self.assertEqual(w.describe()["ui"]["editor"], "usage_limit")
+        self.assertEqual(w.driver.execute_script("return [window.enters, turn]"), [enters, 0])
+        return str(caught.exception)
+
+    def test_usage_limit_before_typing(self):
+        """入力欄がまだ有効でも、利用上限が出ていれば下書きを作らない。"""
+        w = self._mock_composer()
+        w.driver.execute_script("editor.insertAdjacentHTML('beforebegin', arguments[0])", LIMIT_BANNER)
+        self.assertIn("9:00", self._assert_usage_limit(w))
+        self.assertEqual(w.driver.execute_script("return [window.inputs, editor.textContent]"), [0, ""])
+
+    def test_usage_limit_with_disabled_editor(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            editor.setAttribute('aria-disabled', 'true');
+            editor.insertAdjacentHTML('afterend', arguments[0]);
+        """, LIMIT_TOOLTIP)
+        self._assert_usage_limit(w)
+        self.assertEqual(w.driver.execute_script("return [window.inputs, editor.textContent]"), [0, ""])
+
+    def test_usage_limit_between_typing_and_enter(self):
+        """入力後に欄が無効化された実機のケースを再現する。"""
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            const tooltip = arguments[0];
+            editor.addEventListener('input', () => {
+                editor.setAttribute('aria-disabled', 'true');
+                editor.insertAdjacentHTML('afterend', tooltip);
+            }, {once: true});
+        """, LIMIT_TOOLTIP)
+        self._assert_usage_limit(w)
+        self.assertGreater(w.driver.execute_script("return window.inputs"), 0)
+
+    def test_usage_limit_after_enter(self):
+        """送信後、回答の代わりに表示された上限を検出し、再送しない。"""
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            const banner = arguments[0];
+            editor.addEventListener('keydown', e => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                editor.insertAdjacentHTML('beforebegin', banner);
+            }, true);
+        """, LIMIT_BANNER)
+        self._assert_usage_limit(w, enters=1)
+
+    def test_usage_limit_words_in_conversation_do_not_block(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            document.getElementById('log').innerHTML =
+                '<div class="assistant-message"><div data-testid="chat-message-content">' +
+                arguments[0] + '</div></div>';
+        """, LIMIT_BANNER)
+        self.assertIn("turn=1", w.send("「1 日のチャット制限に達しました」という表示について教えてください"))
+        self.assertEqual(w.driver.execute_script("return [window.enters, turn]"), [1, 1])
+
+    def test_shadow_editor_with_nearby_send_button(self):
+        w = self._mock_composer()
+        expected = w.driver.execute_script("""
+            editor.remove();
+            const box = document.createElement('div');
+            document.body.appendChild(box);
+            const root = box.attachShadow({mode: 'open'});
+            root.innerHTML = '<form><textarea></textarea><button aria-label="メッセージを送信">↗</button></form>';
+            return root.querySelector('textarea');
+        """)
+        self.assertEqual(w._scan_editors(True), expected)
+        self.assertEqual(w.describe()["ui"]["editor"], "discovered")
+
+    def test_editor_replaced_before_enter(self):
+        """同じ属性と本文の別要素に差し替わっても、そこに Enter を送らない。"""
+        from unittest.mock import patch
+
+        w = self._mock_composer()
+        original_type = w._type
+
+        def replace_after_typing(element, text):
+            mode = original_type(element, text)
+            w.driver.execute_script("""
+                const replacement = arguments[0].cloneNode(true);
+                arguments[0].replaceWith(replacement);
+                window.replacedText = replacement.innerText;
+            """, element)
+            return mode
+
+        with patch.object(w, "_type", side_effect=replace_after_typing):
+            self._assert_unsafe(w, typed=True)
+        self.assertEqual(w.driver.execute_script("return window.replacedText"), "送信禁止")
+
+    def test_ui_discovers_changed_composer_and_buttons(self):
+        w = self._mock_composer()
+        # 共用の模擬画面は旧停止ボタンの id が同じ。初回検出を他のテストの記録と分離する。
+        path = self.tmp / "changed-ui.json"
+        self.addCleanup(setattr, w, "_cache", w._cache)
+        w._cache = SelectorCache(path)
+        self.assertFalse(path.exists())
+        w.driver.execute_script("""
+            editor.setAttribute('aria-label', 'メッセージを入力');
+            editor.dataset.testid = 'new-composer';
+            const stop = document.getElementById('stop');
+            stop.setAttribute('aria-label', '生成を停止');
+            stop.dataset.testid = 'new-stop-generation';
+            // 元のモックが回答を追加した直後にコピーの属性だけを変更する。
+            const log = document.getElementById('log');
+            new MutationObserver(() => {
+                for (const button of log.querySelectorAll('button[aria-label="応答のコピー"]')) {
+                    button.setAttribute('aria-label', '回答をコピー');
+                    button.dataset.testid = 'new-copy-response';
+                }
+            }).observe(log, {childList: true});
+        """)
+        self.assertIn("head=変更後の送信", w.send("変更後の送信"))
+        self.assertEqual(w.describe()["ui"]["editor"], "discovered")
+        self.assertEqual(w.describe()["ui"]["copy_button"], "discovered")
+        self.assertEqual(w.describe()["ui"]["stop_button"], "discovered")
+        self.assertEqual(w._cache.get(MOCK_URL, "stop_button"), 'button[data-testid="new-stop-generation"]')
+        self.assertEqual(w._cache.get(MOCK_URL, "copy_button"), 'button[data-testid="new-copy-response"]')
+        self.assertEqual(w.driver.execute_script("""
+            return [window.enters, turn, document.querySelectorAll(
+                'button[data-testid="new-copy-response"][aria-label="回答をコピー"]').length];
+        """), [1, 1, 1])
+        # 同じ画面を新しい担当が開いたときもファイルから再利用する。
+        fresh = EdgeWorker(0, w.cfg)
+        fresh.driver = w.driver
+        fresh._cache = SelectorCache(path)
+        self.assertIsNotNone(fresh._editor(1.0))
+        self.assertEqual(fresh.describe()["ui"]["editor"], "learned")
+        self.assertEqual(len(fresh._controls("copy_button")), 1)
+        self.assertEqual(fresh.describe()["ui"]["copy_button"], "learned")
+        w.driver.execute_script("document.getElementById('stop').style.display='inline-block'")
+        self.assertEqual(len(fresh._controls("stop_button")), 1)
+        self.assertEqual(fresh.describe()["ui"]["stop_button"], "learned")
+
+    def test_response_without_buttons_needs_a_completion_signal(self):
+        w = self._mock_composer()
+        w.driver.execute_script("""
+            editor.addEventListener('keydown', e => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                const answer = document.createElement('div');
+                answer.dataset.testid = 'assistant-response-content';
+                answer.textContent = '途中';
+                document.getElementById('log').appendChild(answer);
+                setTimeout(() => {answer.textContent = '完了'; answer.dataset.status = 'complete';}, 2500);
+            }, true);
+        """)
+        self.assertEqual(w.send("動作確認"), "完了")
+        self.assertEqual(w.describe()["ui"]["response"], "discovered")
 
     def test_select_model(self):
         from selenium.webdriver.common.by import By

@@ -5,21 +5,26 @@
 何と知らせるかを確かめる。Selenium は入っていなくてよい（必要な名前だけを置き換える）。
 """
 
+import json
+import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bridge import edge, pagecheck  # noqa: E402
-from bridge.config import Config  # noqa: E402
+from bridge.config import Config, LEGACY_DRIVER_PATH, load_config  # noqa: E402
 from bridge.pool import BridgeError, ChatLost, Worker, WorkerPool, WorkerRestarted  # noqa: E402
 
 CHAT = "https://m365.cloud.microsoft/chat/?auth=2"
+HOME = "https://copilot.cloud.microsoft/home"
 SIGN_IN = ("https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
            "?client_id=abc&login_hint=someone%40example.com")
-EDITOR = "#m365-chat-editor-target-element"
+EDITOR = Config().selectors["editor"]
 TEXTBOX = "[role='textbox'][contenteditable='true']"
 
 
@@ -70,21 +75,47 @@ class Driver:
         self.current_row = current_row
         self.guess = None   # 「入力欄らしい要素」を探す処理の結果（画面の代わり）
         self.window_handles = ["only"]
+        self.current_window_handle = "only"
         self.opened = []
         self.switch_to = types.SimpleNamespace(default_content=lambda: None, frame=lambda fr: None,
                                                window=lambda handle: None)
         self.after_get = {}
+        self.quota = None
 
     def find_elements(self, by, selector):
         return list(self.elements.get(selector, []))
 
     def execute_script(self, script, *args):
+        if script is edge.QUOTA_JS:
+            return self.quota
+        if script == "return window.location.href":
+            return self.current_url
         if script is edge._PAGE_FACTS_JS:
             return self.facts
         if script is edge._IS_CURRENT_ROW_JS:
             return self.current_row
-        if script is edge._GUESS_EDITOR_JS:
-            return self.guess
+        if script is edge.FIND_EDITOR_JS:
+            primary, learned, fallbacks, guess, allow = args
+            candidates = [(primary, "configured"), (learned, "learned")]
+            if allow:
+                candidates.extend((s, "discovered") for s in fallbacks)
+            for selector, source in candidates:
+                if not selector:
+                    continue
+                try:
+                    matches = [e for e in self.find_elements("css", selector) if e.is_displayed() and e.is_enabled()]
+                except ValueError:
+                    continue
+                if len(matches) > 1:
+                    return {"state": "ambiguous"}
+                if matches:
+                    return {"element": matches[0], "source": source, "selector": selector}
+            if allow and guess and self.guess:
+                ident = self.guess["id"]
+                return dict(self.guess, source="discovered", learn=f'span[id="{ident}"]' if ident else "")
+            return {"state": "missing"}
+        if script is edge.CHECK_TARGET_JS:
+            return {"url": self.current_url, "connected": True, "focused": True, "text": ""}
         return None
 
     def get(self, url):
@@ -128,7 +159,9 @@ class EdgeCase(unittest.TestCase):
         self.clock = Clock()
         self.real_time = edge.time
         edge.time = self.clock
-        self.cfg = Config(backend="edge", chat_url=CHAT)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cfg = Config(backend="edge", chat_url=CHAT, profile_dir=tmp.name)
         self.logs = []
 
     def tearDown(self):
@@ -149,6 +182,137 @@ class EdgeCase(unittest.TestCase):
 
 
 class EditorTests(EdgeCase):
+    def delayed_limit(self, driver):
+        start = self.clock.now
+        original = driver.execute_script
+
+        def delayed(script, *args):
+            if script is edge.QUOTA_JS and self.clock.now - start >= 3.5:
+                return {"state": "usage_limit", "retry": "午前9:00"}
+            return original(script, *args)
+
+        return patch.object(driver, "execute_script", side_effect=delayed)
+
+    def test_early_ambiguity_does_not_hide_late_limit_or_allow_send(self):
+        boxes = [Element("first"), Element("second")]
+        driver = Driver(elements={EDITOR: boxes})
+        w = self.worker(driver)
+        with self.delayed_limit(driver):
+            with self.assertRaises(BridgeError) as caught:
+                w.new_chat()
+            self.assertEqual(caught.exception.code, "usage_limit")
+        with self.assertRaises(BridgeError) as caught:
+            w.new_chat()
+        self.assertEqual(caught.exception.code, "unsafe_editor")
+        self.assertFalse(any(box.clicks or box.keys for box in boxes))
+
+    def test_late_usage_notice_wins_over_an_initially_editable_composer(self):
+        box = Element("ready")
+        driver = Driver(elements={EDITOR: [box]})
+        w = self.worker(driver)
+        with self.delayed_limit(driver), self.assertRaises(BridgeError) as caught:
+            w.new_chat()
+        self.assertEqual(caught.exception.code, "usage_limit")
+        self.assertEqual(w.describe()["ui"]["retry_at"], "午前9:00")
+        self.assertEqual(box.clicks, 0)
+        self.assertEqual(box.keys, [])
+
+    def test_daily_limit_before_startup_and_recovery_without_restart(self):
+        box = Element("editor", enabled=False)
+        driver = Driver(elements={EDITOR: [box]})
+        driver.quota = {"state": "usage_limit", "retry": "午前9:00"}
+        w = self.worker(driver)
+        w.error = "以前のサインインエラー"
+        with patch.object(w, "start", side_effect=w.new_chat):
+            self.assertEqual(WorkerPool([w]).start_all(), [])
+        self.assertEqual(self.clock.now, 1000.0)
+        status = w.describe()
+        self.assertEqual(status["ui"]["editor"], "usage_limit")
+        self.assertEqual(status["ui"]["retry_at"], "午前9:00")
+        self.assertIn("午前9:00", status["error"])
+        self.assertEqual(box.clicks, 0)
+        self.assertEqual(box.keys, [])
+        driver.quota = None
+        box.enabled = True
+        w.new_chat()
+        status = w.describe()
+        self.assertEqual(status["ui"]["editor"], "configured")
+        self.assertNotIn("retry_at", status["ui"])
+        self.assertEqual(status["error"], "")
+
+    def test_quota_when_opening_previous_chat_must_not_fall_back_to_new_chat(self):
+        driver = Driver()
+        driver.quota = {"state": "usage_limit", "retry": ""}
+        w = self.worker(driver)
+        with self.assertRaises(BridgeError) as caught:
+            w.open_chat("https://copilot.cloud.microsoft/chat/old")
+        self.assertEqual(caught.exception.code, "usage_limit")
+        self.assertNotIn("retry_at", w.describe()["ui"])
+        self.assertEqual(len(driver.opened), 1)
+
+    def test_legacy_url_redirects_to_home_and_finds_fallback(self):
+        box = Element("home")
+        driver = Driver(elements={TEXTBOX: [box]})
+        driver.after_get[CHAT] = HOME
+        w = self.worker(driver)
+        w.new_chat()
+        self.assertTrue(w._fallback_used)
+        self.assertIs(w._find_editor_here(True), box)
+
+    def test_sign_in_tab_with_return_url_is_not_the_chat(self):
+        driver = Driver(url=SIGN_IN)
+        tabs = {"start": SIGN_IN, "chat": HOME + "?private=1", "login": SIGN_IN + "&redirect_uri=" + CHAT}
+        driver.window_handles = list(tabs)
+        driver.current_window_handle = "start"
+
+        def switch(handle):
+            driver.current_window_handle = handle
+            driver.current_url = tabs[handle]
+
+        driver.switch_to.window = switch
+        w = self.worker(driver)
+        w._focus_chat_window()
+        self.assertEqual(driver.current_window_handle, "chat")
+        self.assertNotIn("private", str(self.logs))
+        tabs["login"] = CHAT
+        w._focus_chat_window()
+        self.assertEqual(driver.current_window_handle, "chat")  # 今の会話を優先
+        tabs["chat"] = tabs["login"] = "https://example.com/"
+        switch("start")
+        w._focus_chat_window()
+        self.assertEqual(driver.current_window_handle, "start")
+
+    def test_sso_opens_a_new_tab_while_an_older_conversation_is_already_open(self):
+        driver = Driver(url=CHAT)
+        driver.current_window_handle = "start"
+        driver.window_handles = ["start", "old"]
+        box = Element("new chat")
+        tabs = {"start": CHAT, "old": "https://copilot.cloud.microsoft/chat/old", "new": HOME}
+
+        def switch(handle):
+            driver.current_window_handle = handle
+            driver.current_url = tabs[handle]
+            driver.elements = {EDITOR: [box]} if handle == "new" else {EDITOR: [Element("old")]}
+
+        driver.switch_to.window = switch
+        w = self.worker(driver)
+        w._navigate_chat(CHAT)
+        driver.window_handles.insert(1, "new")  # 認証の途中で別タブが増えた
+        self.assertIs(w._editor(3), box)
+        self.assertEqual(driver.current_window_handle, "new")
+
+    def test_editor_selector_cannot_match_a_sign_in_form_or_external_frame(self):
+        for url in (SIGN_IN, "https://example.com/?return_to=" + HOME):
+            w = self.worker(Driver(url=url, elements={EDITOR: [Element("other")]}))
+            with self.assertRaises(edge.EditorMissing):
+                w._editor(6)
+        driver = Driver(url=HOME, elements={"iframe": [Element("embedded")]})
+        driver.switch_to.frame = lambda fr: driver.elements.update({EDITOR: [Element("foreign")]})
+        driver.switch_to.default_content = lambda: driver.elements.pop(EDITOR, None)
+        driver.execute_script = lambda script, *args: SIGN_IN if "location.href" in script else None
+        with self.assertRaises(edge.EditorMissing):
+            self.worker(driver)._editor(6)
+
     def test_the_configured_editor_is_used_at_once(self):
         box = Element("editor")
         w = self.worker(Driver(elements={EDITOR: [box], TEXTBOX: [Element("other")]}))
@@ -233,7 +397,7 @@ class EditorTests(EdgeCase):
         w = self.worker(driver)
         self.assertIs(w._editor(30.0), box)
         self.assertGreaterEqual(self.clock.now - 1000.0, edge.FALLBACK_AFTER_SEC)
-        self.assertEqual(w.editor_selector, "[id='composer-1']")
+        self.assertEqual(w.editor_selector, 'span[id="composer-1"]')
         self.assertEqual(len(self.logs), 1)
         self.assertIn("入力欄らしい要素 span#composer-1[role=textbox]（メッセージを入力）", self.logs[0])
         self.assertIn("selectors.editor", self.logs[0])
@@ -277,11 +441,93 @@ class EditorTests(EdgeCase):
 
 
 class SendTests(EdgeCase):
+    def test_redirect_while_reading_is_not_a_model_failure(self):
+        w = self.worker(Driver(url=HOME))
+        w.driver.execute_script = lambda code, *args: SIGN_IN
+        with self.assertRaises(BridgeError) as caught:
+            w._controls("stop_button")
+        self.assertEqual(caught.exception.code, "sign_in_required")
+        self.assertNotIsInstance(caught.exception, edge.ModelStalled)
+        self.assertNotIn("login_hint", str(caught.exception))
+
+    def test_startup_diagnostics_do_not_send_or_learn(self):
+        box = Element("home")
+        w = self.worker(Driver(elements={EDITOR: [box]}))
+
+        def find(driver, role, configured, learned):
+            if role == "model_button":
+                return [Element()], "discovered", 'button[id="model"]'
+            return [], "missing", ""
+
+        with patch.object(edge.controls, "discover", side_effect=find):
+            w.new_chat()
+        ui = w.describe()["ui"]
+        self.assertEqual(ui["editor"], "configured")
+        self.assertEqual(ui["model_button"], "discovered")
+        self.assertEqual([ui[k] for k in ("copy_button", "stop_button", "response")], ["pending"] * 3)
+        self.assertEqual((box.clicks, box.keys), (0, []))
+        self.assertFalse(w._cache.path.exists())
+        self.assertNotIn('button[id="model"]', ui.values())
+
+    def test_recheck_rejects_changed_page_focus_content_or_existing_draft(self):
+        box = Element()
+        driver = Driver(url=HOME, elements={EDITOR: [box]})
+        w = self.worker(driver)
+        script = driver.execute_script
+        for url, handle, connected, focused, text, expected in (
+                (SIGN_IN, "only", True, True, "", None),
+                (HOME, "other", True, True, "", None),
+                (HOME, "only", True, True, "private-draft", None),
+                (HOME, "only", False, True, "test", "test"),
+                (HOME, "only", True, False, "test", "test"),
+                (HOME, "only", True, True, "違う本文", "test")):
+            driver.current_url, driver.current_window_handle = url, handle
+            state = {"url": url, "connected": connected, "focused": focused, "text": text}
+            driver.execute_script = lambda code, *args: state if code == edge.CHECK_TARGET_JS else script(code, *args)
+            with self.subTest(state=state, handle=handle), self.assertRaises(BridgeError) as caught:
+                w._check_target(box, HOME, "only", expected)
+            self.assertEqual(caught.exception.code, "unsafe_editor")
+            self.assertNotIsInstance(caught.exception, WorkerRestarted)
+            self.assertNotIn("private-draft", str(caught.exception))
+        self.assertEqual(box.keys, [])
+
+    def test_another_chat_in_the_same_tab_is_rejected_before_typing(self):
+        box = Element()
+        w = self.worker(Driver(url=HOME, elements={EDITOR: [box]}))
+        w._conversation_target = ("https://copilot.cloud.microsoft/chat/original", "only")
+        with self.assertRaises(BridgeError) as caught:
+            w.send("別の会話には送らない")
+        self.assertEqual(caught.exception.code, "unsafe_editor")
+        self.assertEqual((box.clicks, box.keys), (0, []))
+
+    def test_learning_requires_a_successful_fresh_reply(self):
+        from unittest.mock import Mock
+
+        for result in ("", "問題が発生しました", "正常な回答"):
+            w = self.worker(Driver(url=HOME))
+            w._check_target = Mock()
+            w._type = Mock(return_value="js")
+            w._wait_done = Mock()
+            w._controls = Mock(return_value=[])
+            w._read_last_reply = Mock(return_value=result)
+
+            def locate(timeout):
+                w._proposals["editor"] = (HOME, 'span[data-testid="new-composer"]')
+                return Element()
+
+            w._editor = locate
+            if result == "正常な回答":
+                self.assertEqual(w.send("check"), result)
+                self.assertEqual(w._cache.get(HOME, "editor"), 'span[data-testid="new-composer"]')
+            else:
+                with self.assertRaises(edge.ModelStalled):
+                    w.send("check")
+                self.assertFalse(w._cache.path.exists())
+
     def test_clipboard_clear_failure_never_returns_previous_clip(self):
         from unittest.mock import Mock, patch
         w = self.worker(Driver(url=CHAT), read_mode='clipboard')
-        w.driver = Mock()
-        w.driver.find_elements.return_value = [Mock()]
+        w._controls = Mock(return_value=[Mock()])
         with patch.object(edge, '_clipboard_read', return_value='unrelated'), \
                 patch.object(edge, '_clipboard_write', return_value=False), \
                 patch.object(w, '_read_last_reply_dom', return_value='new'):
@@ -299,8 +545,8 @@ class SendTests(EdgeCase):
                     old, new = Mock(), Mock()
                     old.get_attribute.return_value = new.get_attribute.return_value = 'same'
                     rows = [old]
-                    w.driver = Mock()
-                    w.driver.find_elements.side_effect = lambda by, sel: rows if sel == w.sel['response'] else []
+                    w._check_target = Mock()
+                    w._controls = Mock(side_effect=lambda role: rows if role == "response" else [])
                     w._wait_done = Mock(side_effect=lambda *args: rows.append(new) if appended else None)
                     if appended:
                         self.assertEqual(w._send('next'), 'same')
@@ -420,6 +666,46 @@ class DeleteTests(EdgeCase):
 
 
 class PageCheckTests(unittest.TestCase):
+    def test_allowed_redirects_and_unrelated_urls(self):
+        for url in (HOME, HOME + "?a=b", "https://copilot.cloud.microsoft/chat/123", CHAT):
+            for config in (CHAT, HOME):
+                self.assertTrue(pagecheck.on_chat_host(url, config), (url, config))
+                self.assertEqual(pagecheck.kind(url=url, title="", chat_url=config), "editor_missing")
+        for url in (SIGN_IN, "http://copilot.cloud.microsoft/home", "https://copilot.cloud.microsoft:444/home",
+                    "https://copilot.cloud.microsoft.example.org/home", "https://copilot.cloud.microsoft@example.org/",
+                    "https://m365.cloud.microsoft/apps", "https://example.org/?redirect=" + HOME, "https://[bad"):
+            self.assertFalse(pagecheck.on_chat_host(url, CHAT), url)
+        local = "http://localhost:8080/test"
+        self.assertTrue(pagecheck.on_chat_host(local, local))
+        self.assertFalse(pagecheck.on_chat_host(HOME, local))
+        self.assertFalse(pagecheck.on_chat_host("http://localhost:8000/test", local))
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_old_example_migrates_without_changing_custom_settings_or_file(self):
+        self.assertEqual(Config().chat_url, HOME)
+        self.assertIn("aria-label*='Copilot'", EDITOR)
+        self.assertIn("#m365-chat-editor-target-element", EDITOR)
+        example = load_config(Path(__file__).resolve().parents[1] / "config.example.json")
+        self.assertEqual((example.chat_url, example.selectors["editor"]), (HOME, EDITOR))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            old = json.dumps({"chat_url": CHAT, "driver_path": LEGACY_DRIVER_PATH,
+                              "selectors": {"editor": "#m365-chat-editor-target-element", "response": ".custom"}})
+            path.write_text(old, encoding="utf-8")
+            cfg = load_config(path)
+            self.assertEqual((cfg.chat_url, cfg.selectors["editor"]), (HOME, EDITOR))
+            self.assertEqual(cfg.selectors["response"], ".custom")
+            self.assertEqual(cfg.driver_path, Config().driver_path)
+            self.assertEqual(path.read_text(encoding="utf-8"), old)
+            custom = "https://example.org/my/chat"
+            path.write_text(json.dumps({"chat_url": custom, "selectors": {"editor": "#custom"},
+                                        "driver_path": "custom.exe"}), encoding="utf-8")
+            cfg = load_config(path)
+            self.assertEqual((cfg.chat_url, cfg.selectors["editor"], cfg.driver_path), (custom, "#custom", "custom.exe"))
+            os.environ["COPILOT_BRIDGE_CHAT_URL"] = CHAT
+            self.assertEqual(load_config(path).chat_url, CHAT)
+            self.assertEqual(load_config(path, {"chat_url": HOME}).chat_url, HOME)
+
     def test_place_drops_the_query(self):
         self.assertEqual(pagecheck.place(SIGN_IN), "login.microsoftonline.com/common/oauth2/v2.0/authorize")
         self.assertEqual(pagecheck.place(CHAT), "m365.cloud.microsoft/chat/")

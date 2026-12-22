@@ -8,6 +8,10 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 ENV_PREFIX = "COPILOT_BRIDGE_"
+DEFAULT_CHAT_URL = "https://copilot.cloud.microsoft/home"
+LEGACY_CHAT_URL = "https://m365.cloud.microsoft/chat/?auth=2"
+LEGACY_EDITOR = "#m365-chat-editor-target-element"
+LEGACY_DRIVER_PATH = r"C:\Driver\edgedriver_win32\msedgedriver.exe"
 
 # 入力欄の代わりの候補。チャット画面と同じホストの画面でだけ使う（サインイン画面などでは探さない）
 DEFAULT_EDITOR_FALLBACKS = [
@@ -18,8 +22,8 @@ DEFAULT_EDITOR_FALLBACKS = [
 
 # Copilot 画面の操作に使うセレクタ。UI 改定で変わったら config.json の "selectors" で上書きする。
 DEFAULT_SELECTORS = {
-    # 入力欄（実運用で確認済み）
-    "editor": "#m365-chat-editor-target-element",
+    # 現行のホームと会話画面には id が無い。回答内のコードエディターは選ばない。
+    "editor": f"{LEGACY_EDITOR}, [role='textbox'][contenteditable='true'][aria-label*='Copilot' i]",
     # 生成中に表示される停止ボタン（消えたら完了）
     "stop_button": "button[aria-label='生成を停止する']",
     # 回答のコピーボタン（最後のものが最新の回答）
@@ -71,7 +75,8 @@ class Config:
     # ウインドウより会話（担当）が多くなったら、この数までウインドウを増やす。増やせないときだけ、使っていない
     # 会話からウインドウを取り上げる（取り上げられた会話は、戻るたびに作り直しになる）。windows より小さければ増やさない
     max_windows: int = 6
-    driver_path: str = r"C:\Driver\edgedriver_win32\msedgedriver.exe"
+    # 既設のドライバーが無ければ専用プロファイルのまま Selenium Manager で取得する
+    driver_path: str = field(default_factory=lambda: LEGACY_DRIVER_PATH if Path(LEGACY_DRIVER_PATH).is_file() else "")
     # ウインドウごとの Edge プロファイル置き場（空なら %LOCALAPPDATA%\copilot-bridge\profiles）
     profile_dir: str = ""
     # Edge の起動方式。auto: separate（専用プロファイル）→ temp（プロファイル指定なし）→ bare（素の起動）
@@ -84,7 +89,7 @@ class Config:
     # dom: 画面の回答要素（selectors.response）から直接読む（クリップボードを使わない）、
     # auto: dom で読めれば dom、だめなら clipboard
     read_mode: str = "clipboard"
-    chat_url: str = "https://m365.cloud.microsoft/chat/?auth=2"
+    chat_url: str = DEFAULT_CHAT_URL
     # 起動後、入力欄が出るまで待つ上限（SSO が通らず手でログインする時間を含む）
     login_timeout_sec: float = 300.0
     # 1 回の回答を待つ上限
@@ -152,10 +157,10 @@ class Config:
     # 設定の入力欄（selectors.editor）が Copilot のチャット画面に無いときに、代わりに探す入力欄（CSS。上から順）。
     # Copilot の画面の作りが変わっても、selectors.editor を直すまで動かせるようにする。空にすると代わりを探さない
     editor_fallbacks: list = field(default_factory=lambda: list(DEFAULT_EDITOR_FALLBACKS))
-    # それでも無いとき、画面の中から「入力欄らしい要素」を探して使う（文字を打てる要素のうち、検索欄・メニュー・
-    # 案内の中のものを除き、幅が広く、画面の下の方にあり、名前に「メッセージ」などを含むものを選ぶ。部品の内側
-    # （shadow DOM）も探す）。チャット画面と同じホストの画面でだけ使う。false で無効
+    # 編集可能でチャット用と分かる要素を、開いた Shadow DOM も含めて探す。候補が複数なら送信しない。
     editor_guess: bool = True
+    # 送受信が成立した画面に限り、安定した識別子をプロファイル置き場に保存する。
+    selector_learning: bool = True
     error_phrases: list = field(default_factory=lambda: list(DEFAULT_ERROR_PHRASES))
 
     def resolved_profile_dir(self) -> Path:
@@ -186,6 +191,13 @@ def load_config(path: str | os.PathLike | None = None, overrides: dict | None = 
     data: dict = {}
     if path and Path(path).exists():
         data = json.loads(Path(path).read_text(encoding="utf-8"))
+        # 旧配布例を写した設定だけを読み込み時に移行する。ファイルは変更せず、環境変数・引数を優先。
+        if data.get("chat_url") == LEGACY_CHAT_URL:
+            data["chat_url"] = DEFAULT_CHAT_URL
+        if data.get("driver_path") == LEGACY_DRIVER_PATH:
+            data["driver_path"] = cfg.driver_path
+        if (data.get("selectors") or {}).get("editor") == LEGACY_EDITOR:
+            data["selectors"]["editor"] = DEFAULT_SELECTORS["editor"]
     for f in fields(Config):
         if f.name in data and data[f.name] is not None:
             v = data[f.name]
