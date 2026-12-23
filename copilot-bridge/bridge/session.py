@@ -96,6 +96,13 @@ class Session:
         lead, current = split_instructions(norm)
         if not current or current[-1]["role"] not in ("user", "tool"):
             return self.sent, []
+        update = lead if lead and lead != old_lead else []
+        # 自前の書式で不正な回答を棄却し、代わりに訂正を依頼した場合。
+        # 呼び出し元の履歴と揃えないと、訂正後の複数の操作結果が末尾の一件に縮む。
+        if (own_records and len(current) == len(previous) and len(current) >= 2
+                and previous[-1]["role"] == "assistant" and current[-1]["role"] == "user"
+                and all(same_message(a, b) for a, b in zip(previous[:-1], current[:-1]))):
+            return (lead or old_lead) + current, update + current[-1:]
         # 直前の回答を含む短縮履歴なら、その後に増えた発言だけを取る。
         for start in range(min(len(previous), len(current) - 1), 0, -1):
             if same_message(previous[-1], current[start - 1]) and all(
@@ -108,7 +115,6 @@ class Session:
                 while start and current[start - 1]["role"] == "tool":
                     start -= 1
         new = current[start:]
-        update = lead if lead and lead != old_lead else []
         return (lead or old_lead) + previous + new, update + new
 
     def to_dict(self) -> dict:

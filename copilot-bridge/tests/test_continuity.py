@@ -61,6 +61,30 @@ class ConversationContinuityTests(unittest.TestCase):
                     self.assert_only_delta(worker.sent_texts[-1], latest)
         self.assertEqual(len({s.worker_id for s in self.bridge.store.all()}), 2)
 
+    def test_own_format_rejected_answer_does_not_hide_later_results(self):
+        self.start_bridge(windows=1)
+        history = [{"role": "system", "content": "Use JSON"}, user("question-91")]
+
+        def send():
+            self.bridge.complete({"messages": list(history)}, conversation_key="thread/A", own_format=True)
+
+        send()
+        for attempt in (1, 2):
+            history.append(user(f"correct-{attempt}"))
+            send()
+        history.extend([{"role": "assistant", "content": "accepted-calls"},
+                        user("result-1"), user("result-2")])
+        send()
+        worker, = self.workers
+        self.assertEqual(worker.chats, 1)
+        self.assertEqual(len(worker.sent_texts), 4)
+        self.assertEqual(sum(text.count("question-91") for text in worker.sent_texts), 1)
+        for idx in (1, 2):
+            self.assertIn(f"correct-{idx}", worker.sent_texts[idx])
+            self.assertNotIn("correct-", worker.sent_texts[-1])
+        for value in ("accepted-calls", "result-1", "result-2"):
+            self.assertEqual(worker.sent_texts[-1].count(value), 1)
+
     def test_duplicate_latest_request_returns_the_previous_answer(self):
         self.start_bridge()
         for text in ("開始", "次へ"):
