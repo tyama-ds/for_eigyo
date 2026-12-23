@@ -555,7 +555,12 @@ class SendTests(EdgeCase):
         w.driver.current_url = address + "-other"
         self.assertIsNone(w.recover_reply())
         w.driver.current_url = address
-        self.assertEqual(w.recover_reply(), "late")
+        w.reply_diagnostics = {}
+        answer.get_attribute.return_value = " late\r\n"
+        self.assertEqual(w.recover_reply(), " late\r\n")
+        self.assertEqual(w.reply_diagnostics["source"], "recovered_dom")
+        self.assertEqual(w.reply_diagnostics["read"]["chars"], len(" late\r\n"))
+        self.assertEqual(w.reply_diagnostics["read"], w.reply_diagnostics["dom"])
         self.assertIsNone(w.recover_reply())
         self.assertEqual((w.turns, w.chat_turns, w.chat_address()), (1, 1, address))
         self.assertEqual(w.driver.opened, [])

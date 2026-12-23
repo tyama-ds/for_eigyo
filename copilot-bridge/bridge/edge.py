@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from . import controls, pagecheck
+from .diagnostics import record_read
 from .editor import CHECK_TARGET_JS, FIND_EDITOR_JS, INSERT_TEXT_JS
 from .interaction import interactions, serialized
 from .pool import BridgeError, ChatLost, ModelStalled, Worker, WorkerPool, WorkerRestarted
@@ -151,6 +152,7 @@ class EdgeWorker(Worker):
         self.chat_turns = 0   # 今の Copilot 会話で送った回数（削除要否の判定用）
         self.current_model = ""   # 画面で選んだモデルの表示名
         self.clipboard_lock = clipboard_lock or WorkerPool.clipboard_lock
+        self.reply_diagnostics: dict | None = None
         self.sel = cfg.selectors
         self._cache = SelectorCache(cfg.resolved_profile_dir() / "selectors.json" if cfg.selector_learning else None)
         self._ui = dict.fromkeys(("editor", "model_button", "stop_button", "copy_button", "response"), "pending")
@@ -1019,16 +1021,27 @@ class EdgeWorker(Worker):
             # 画面の回答要素から直接読む（クリップボードを使わない）。auto は要素が見つかったときだけ
             text = self._read_last_reply_dom(old_buttons, old_nodes)
             if text or mode == "dom":
-                return text
+                return record_read(self.reply_diagnostics, "dom", text)
         buttons = self._controls("copy_button")[old_buttons:]
         if buttons:
             with interactions, self.clipboard_lock:
                 self._check_conversation()
+                # 画面上では Markdown によってバックスラッシュが減ることがある。
+                # コピーを優先し、診断時だけ同じタブの表示との差も調べる。
+                dom = None
+                if self.reply_diagnostics is not None:
+                    try:
+                        dom = self._read_last_reply_dom(old_buttons, old_nodes)
+                    except BridgeError:
+                        raise
+                    except Exception:  # 診断用の表示を取得できなくてもコピーは使える。
+                        pass
+                    self._check_conversation()
                 # 利用者のクリップボード（文字列）を退避し、読み終えたら戻す
                 saved = _clipboard_read(self.driver)
                 if not _clipboard_write("") or _clipboard_read(self.driver):
                     # Never mistake existing clipboard text for a fresh model answer.
-                    return self._read_last_reply_dom(old_buttons, old_nodes)
+                    return record_read(self.reply_diagnostics, "dom", self._read_last_reply_dom(old_buttons, old_nodes))
                 try:
                     try:
                         self.driver.execute_script("arguments[0].scrollIntoView();", buttons[-1])
@@ -1039,12 +1052,13 @@ class EdgeWorker(Worker):
                         for _ in range(20):
                             time.sleep(0.25)
                             v = _clipboard_read(self.driver)
-                            if v:
-                                return v
+                            if v.strip():
+                                self._check_conversation()
+                                return record_read(self.reply_diagnostics, "clipboard", v, dom)
                 finally:
                     if saved:
                         _clipboard_write(saved)
-        return self._read_last_reply_dom(old_buttons, old_nodes)
+        return record_read(self.reply_diagnostics, "dom", self._read_last_reply_dom(old_buttons, old_nodes))
 
     def _read_last_reply_dom(self, old_buttons: int, old_nodes: int) -> str:
         """画面の回答本文を読む。selectors.response で見つからなければ、最後の「応答のコピー」ボタンの
@@ -1069,8 +1083,8 @@ class EdgeWorker(Worker):
                   // ボタン類（コピー・いいね等）を除いた本文
                   var clone = el.cloneNode(true);
                   clone.querySelectorAll('button, [role=toolbar], [role=button]').forEach(function (b) { b.remove(); });
-                  var body = (clone.innerText || '').trim();
-                  if (body.length > 0) return body;
+                    var body = clone.innerText || '';
+                    if (body.trim()) return body;
                 }
                 return '';
                 """, buttons[-1], buttons)
@@ -1192,8 +1206,8 @@ class EdgeWorker(Worker):
                 _REPLY_QUESTION_JS, rows[-1] if bodies else None, buttons[-1] if copies else None)
             if not question or _question_digest(question) != pending.question:
                 return None
-            reply = self._read_last_reply_dom(pending.before, pending.old_nodes).strip()
-            if not reply or any(phrase and phrase in reply for phrase in self.cfg.error_phrases):
+            reply = self._read_last_reply_dom(pending.before, pending.old_nodes)
+            if not reply.strip() or any(phrase and phrase in reply for phrase in self.cfg.error_phrases):
                 return None
             if buttons != self._controls("copy_button") or rows != self._controls("response"):
                 return None
@@ -1213,7 +1227,7 @@ class EdgeWorker(Worker):
         self._ui["editor"] = pending.editor_source
         self._ui.pop("retry_at", None)
         self.error = ""
-        return reply
+        return record_read(self.reply_diagnostics, "recovered_dom", reply)
 
     def _collect_reply(self, before: int, old_nodes: int) -> str:
         t0 = time.monotonic()
@@ -1226,9 +1240,9 @@ class EdgeWorker(Worker):
                 break
             time.sleep(0.25)
         self._check_conversation()
-        reply = (self._read_last_reply(before, old_nodes) or "").strip()
+        reply = self._read_last_reply(before, old_nodes) or ""
         self._check_conversation()
-        if not reply:
+        if not reply.strip():
             self._check_chat_notice()
             raise self._uncertain("回答を読み取れませんでした（コピーボタン/DOM とも空）")
         self._log(f"回答 {len(reply)} 文字（{time.monotonic() - t0:.0f} 秒）")

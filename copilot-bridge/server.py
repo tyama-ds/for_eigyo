@@ -36,6 +36,7 @@ from bridge import __version__, integrity  # noqa: E402
 try:
     from bridge.config import load_config  # noqa: E402
     from bridge.dedupe import RequestGuard, request_digest  # noqa: E402
+    from bridge.diagnostics import measure, record_read  # noqa: E402
     from bridge.pool import BridgeError, ModelStalled, WorkerPool, WorkerRestarted  # noqa: E402
     from bridge.protocol import (  # noqa: E402
         has_instructions, has_rules_to_explain, needs_nudge, normalize_message, nudge_invalid_text, nudge_text, parse_reply,
@@ -98,13 +99,17 @@ class Bridge:
 
     # ------------------------------------------------------------ 1 要求の処理
     def complete(self, body: dict, conversation_key: str | None = None, warmup: bool = False,
-                 own_format: bool = False, request_id: str | None = None) -> dict:
+                 own_format: bool = False, request_id: str | None = None, diagnostics: bool = False) -> dict:
         key = (conversation_key or "").strip() or None
-        return self.requests.run(body, key, request_id, warmup, own_format,
-                                 lambda: self._complete(body, key, warmup, own_format, request_id))
+        # 診断の有無だけが異なる再試行でも、Copilot へ二度送らない。
+        result = self.requests.run(body, key, request_id, warmup, own_format,
+                                   lambda: self._complete(body, key, warmup, own_format, request_id, diagnostics))
+        if not diagnostics:
+            result.pop("bridge_diagnostics", None)
+        return result
 
     def _complete(self, body: dict, conversation_key: str | None, warmup: bool, own_format: bool,
-                  request_id: str | None) -> dict:
+                  request_id: str | None, diagnostics: bool) -> dict:
         messages = body.get("messages") or []
         if not isinstance(messages, list) or not messages:
             raise BadRequest("messages が空です")
@@ -144,6 +149,8 @@ class Bridge:
                 if session.key and session.sent and not delta:
                     raise BadRequest("続きとして送る質問または操作結果がありません")
             worker = self.pool.acquire(session.id, self.cfg.acquire_timeout_sec)
+            trace = {} if own and diagnostics else None
+            worker.reply_diagnostics = trace
             detach = False
             text = None
             try:
@@ -256,7 +263,7 @@ class Bridge:
                     raise
                 if own:
                     # 回答はそのまま返す（操作として読まない・印を取らない・言い直させない）。読むのは呼び出し元
-                    content, calls = (reply or "").strip(), []
+                    content, calls = reply or "", []
                 else:
                     content, calls = parse_reply(reply, id_prefix=f"call_{session.id}_{session.turns + 1}")
                 # Copilot が自前の実行環境で探して「無い」と答えたら、<tool_call> で依頼するよう言い直させる
@@ -311,11 +318,17 @@ class Bridge:
                 except Exception:  # noqa: BLE001
                     pass
                 session.turns += 1
+                metadata = {}
+                if trace is not None:
+                    if not trace:
+                        record_read(trace, "worker", reply)
+                    trace["response"] = measure(assistant["content"] or "")
+                    metadata["bridge_diagnostics"] = trace
                 self._log({"session": session.id, "worker": worker.id, "fresh": fresh, "fresh_reason": reason, "restored": restored,
                            "instructions_updated": updated, "warmup": warmed, "own_format": own, "nudges": nudges,
                            "model": model_label,
                            "sent": text, "reply": reply, "recovered": bool(pending),
-                           "latency_sec": round(time.time() - t0, 1)},
+                           "latency_sec": round(time.time() - t0, 1), **metadata},
                           session=session)
             except BridgeError as e:
                 if session.key and e.submitted and not session.pending:
@@ -327,10 +340,11 @@ class Bridge:
                     e.recheck = session.pending.recoverable
                 raise
             finally:
+                worker.reply_diagnostics = None
                 if not session.pending:
                     worker.discard_pending_reply()
                 self.pool.release(worker, detach=detach, reserve=bool(session.pending))
-        return self._completion(body, assistant, calls)
+        return {**self._completion(body, assistant, calls), **metadata}
 
     def _instruction_changes(self, session, delta: list) -> tuple[list, str]:
         """続きの会話で指示が変わったとき、送る差分を「変わった部分だけ」にする。(差分, コンソールに出す説明)。
@@ -604,7 +618,8 @@ def make_handler(bridge: Bridge):
             own = (self.headers.get("X-Bridge-Format") or "").strip().lower() == "own"
             try:
                 result = bridge.complete(body, conversation_key=key, warmup=asked, own_format=own,
-                                         request_id=self.headers.get("Idempotency-Key"))
+                                         request_id=self.headers.get("Idempotency-Key"),
+                                         diagnostics=(self.headers.get("X-Bridge-Diagnostics") or "").strip() == "1")
             except BadRequest as e:
                 return self._error(400, str(e), "invalid_request_error")
             except BridgeError as e:
@@ -642,6 +657,8 @@ def make_handler(bridge: Bridge):
             self.end_headers()
             for delta in chunks:
                 self._sse(dict(base, choices=[{"index": 0, "delta": delta, "finish_reason": None}]))
+            if "bridge_diagnostics" in result:
+                base["bridge_diagnostics"] = result["bridge_diagnostics"]
             self._sse(dict(base, choices=[{"index": 0, "delta": {},
                                            "finish_reason": result["choices"][0]["finish_reason"]}],
                            usage=result["usage"]))
