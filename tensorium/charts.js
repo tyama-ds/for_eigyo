@@ -135,9 +135,11 @@
         let p = null, pd = Infinity;
         for (const q of s.points) { if (q[0] !== best.x || !isFinite(q[1])) continue; const d = Math.abs(g.Y(q[1]) - my); if (d < pd) { p = q; pd = d; } }
         if (!p) return "";
-        return `<div><i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${s.color || g.th.series[i % 8]};margin-right:6px"></i>${s.name}: <b>${fmt(p[1])}</b></div>`;
+        return `<div><i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${s.color || g.th.series[i % 8]};margin-right:6px"></i>${esc(s.name)}: <b>${fmt(p[1])}</b></div>`;
       }).join("");
-      showTip(e.clientX, e.clientY, `<div class="dim">${opts.xLabel || "x"} = ${opts.xFmt ? opts.xFmt(best.x) : fmt(best.x)}</div>${rows}`);
+      // xTip / xFmt の戻り値は利用者が入力した文字列のことがある（ヘッドの形など）。HTML として解釈させない
+      const head = opts.xTip || opts.xFmt;
+      showTip(e.clientX, e.clientY, `<div class="dim">${esc(opts.xLabel || "x")} = ${esc(head ? head(best.x) : fmt(best.x))}</div>${rows}`);
     }
   }
 

@@ -356,7 +356,7 @@
       const warn = (t) => `<span style="color:var(--st-serious)">${t}</span>`;
       $("#tu-note").innerHTML = !keys.length ? warn("調整する項目を 1 つ以上選んでください")
         : nVal === 0 ? warn("自動チューニングには検証データが必要です（タスク設定で検証の割合を 0 より大きくしてください）")
-        : `最大 <b>${S.tune.n_trials}</b> 試行 × 上限 <b>${esc(values.epochs)}</b> エポック（検証指標が ${patience} エポック改善しなければ、その試行は終了）。途中で打ち切る試行があるので、実際の時間はこれより短くなります。テストデータは探索に使いません。` +
+        : `最大 <b>${S.tune.n_trials}</b> 試行 × 上限 <b>${values.epochs > 0 ? esc(values.epochs) : "–"}</b> エポック（検証指標が ${patience} エポック改善しなければ、その試行は終了）。途中で打ち切る試行があるので、実際の時間はこれより短くなります。テストデータは探索に使いません。` +
           (nVal !== null && nVal < 100 ? `<br>${warn(`検証データが ${fmtInt(nVal)} 行と少なめです。試行ごとの差が偶然で決まりやすいので、結果はテストデータの指標で確かめてください。`)}` : "");
     }
     const f = S.catalog.families.find((x) => x.id === S.family) || {};
@@ -553,7 +553,8 @@
     const label = (k) => (t.space.find((x) => x.key === k) || {}).label || k;
     const notes = [];
     if (nz.small) notes.push(`検証データが ${fmtInt(nz.n_val)} 行と少ないため、検証指標のばらつきが大きめです（目安 ±${fmt(nz.se)}）。`);
-    if (nz.few_class) notes.push(`検証データに、${fmtInt(nz.min_class)} 行しかないクラスがあります。${esc(tuneMetric(t))} はそのクラスの数件で大きく動くので、ばらつきの目安を広めに見積もっています（±${fmt(nz.se)}）。`);
+    if (nz.few_class) notes.push(`検証データに、${fmtInt(nz.min_class)} 行しかないクラスがあります。${esc(tuneMetric(t))} はそのクラスの数件で大きく動きます` + (nz.widened ? `。クラスごとの件数の偏りを踏まえて、ばらつきの目安を広めに見積もっています（±${fmt(nz.se)}）。` : `（ばらつきの目安 ±${fmt(nz.se)}）。`));
+    if (nz.empty_class) notes.push(`検証データに 1 行も無いクラスが ${fmtInt(nz.empty_class)} 個あります。そのクラスの F1 は 0 として平均に入るので、${esc(tuneMetric(t))} は低めに出ます。検証の割合を増やすか、件数の少ないクラスをまとめることを検討してください。`);
     if (best.cut) notes.push(`最良の試行は、「${esc(best.cut)}」のため ${fmtInt((t.trials.find((x) => x.n === best.n) || {}).epochs || 0)} エポックで学習を切り上げたモデルです（上限 ${t.max_epochs}）。最後まで学習すれば、さらに良くなる可能性があります。同じ設定で学習し直すと、結果は変わります。`);
     if (nz.within) notes.push(`最良との差がばらつきの目安（±${fmt(nz.se)}）に収まる試行が、ほかに ${nz.within} 件あります。これらの設定の優劣は、このデータでは区別できません。`);
     const sideJa = (k) => ({ low: "（下端）", high: "（上端）" }[(t.edge || {})[k]] || "");
@@ -591,6 +592,10 @@
     if (item.kind === "choice") { opts.xTicks = item.choices.map((_, i) => i); opts.xFmt = (v) => tuneVal(item.choices[Math.round(v)]); }
     else if (item.kind === "int") { opts.xTicks = Array.from({ length: item.high - item.low + 1 }, (_, i) => item.low + i).filter((x, i, a) => a.length <= 12 || i % Math.ceil(a.length / 12) === 0); opts.xFmt = (v) => String(Math.round(v)); }
     else opts.xFmt = (v) => tuneVal(item.log ? Math.pow(10, v) : v);
+    if (item.log && t.trials.some((x) => typeof x.params[key] === "number" && x.params[key] < item.low)) {
+      const lowX = Math.log10(item.low);                  // 範囲より小さい値（0 など）は下端に置いている
+      opts.xTip = (v) => (v <= lowX + 1e-9 ? `${tuneVal(item.low)} 以下（0 を含む）` : opts.xFmt(v));
+    }
     Charts.line($("#e-tune-param"), opts);
     $("#e-tune-param-note").textContent = `点は試行 1 回ぶん。範囲 ${tuneRange(item)}`;
   }

@@ -409,7 +409,7 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
                 original = meta_path.read_text(encoding="utf-8")
                 crafted = json.loads(original)
                 tn = crafted["tuning"]
-                tn["noise"].update(small=True, few_class=True, min_class=4, within=3)
+                tn["noise"].update(small=True, few_class=True, min_class=4, widened=True, empty_class=2, within=3)
                 tn.update(at_edge=["lr"], edge={"lr": "high"}, at_cap=True)
                 tn["best"].update(n=2, cut="時間の上限", test=0.5)
                 tn["base"].update(test=0.9, value=tn["best"]["value"] - 0.001, within_noise=True, state="done")
@@ -422,6 +422,7 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
                     page.wait_for_function(shows_cut + " === true", timeout=15000)
                     warn = page.locator("#e-tune-notes").inner_text()
                     for label, text in (("検証データが少ない", "行と少ないため"), ("件数の少ないクラス", "4 行しかないクラス"),
+                                        ("目安を広げた", "広めに見積もっています"), ("行の無いクラス", "1 行も無いクラスが 2 個"),
                                         ("区別できない試行", "ほかに 3 件"), ("途中で切り上げたモデル", "「時間の上限」のため"),
                                         ("探索範囲の端", "「学習率」（上端）"), ("範囲の広げ方", "範囲より外の値"),
                                         ("エポック数の上限", "エポック数の上限（4）"), ("テストでは元の設定が良い", "元の設定のほうが良い")):
@@ -445,8 +446,32 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
                 page.locator("[data-hp='epochs']").dispatch_event("input")
                 check("自動チューニング: エポック数の変更が説明に出る", "上限 6 エポック" in page.locator("#tu-note").inner_text(),
                       page.locator("#tu-note").inner_text())
+                page.locator("[data-hp='epochs']").fill("")          # 打ち直す途中の空欄で「NaN」を出さない
+                page.locator("[data-hp='epochs']").dispatch_event("input")
+                check("自動チューニング: エポック数が空欄のときの説明", "上限 – エポック" in page.locator("#tu-note").inner_text()
+                      and "NaN" not in page.locator("#tu-note").inner_text(), page.locator("#tu-note").inner_text())
                 page.locator("[data-hp='epochs']").fill("4")
                 page.locator("[data-hp='epochs']").dispatch_event("input")
+                # チャートのホバー: 利用者が入力した文字列（選択肢の値）を HTML として解釈しない。別の表示（xTip）があれば使う
+                tip = page.evaluate("""() => {
+                    const cv = document.createElement('canvas');
+                    cv.style.cssText = 'position:fixed;left:0;top:0;width:400px;height:240px;z-index:9999';
+                    document.body.appendChild(cv);
+                    const hover = (opts) => {
+                        Charts.line(cv, Object.assign({ series: [{ name: '<i id="xss-name">n</i>', points: [[0, 1], [1, 2]] }] }, opts));
+                        const r = cv.getBoundingClientRect();
+                        cv.dispatchEvent(new MouseEvent('mousemove', { clientX: r.left + 60, clientY: r.top + 100, bubbles: true }));
+                        const t = document.getElementById('tip');
+                        return { text: t.textContent, hidden: t.classList.contains('hidden'), nodes: t.querySelectorAll('#xss, #xss-name').length };
+                    };
+                    const out = { fmt: hover({ xLabel: 'x', xFmt: () => '<b id="xss">256,64</b>' }),
+                                  tip: hover({ xLabel: 'x', xFmt: () => 'tick', xTip: () => '1e-5 以下' }) };
+                    Charts.unbind(cv); cv.remove(); Charts.hideTip();
+                    return out;
+                }""")
+                check("チャートのホバー: 値を文字として表示", (tip["fmt"]["hidden"], tip["fmt"]["nodes"]) == (False, 0)
+                      and '<b id="xss">256,64</b>' in tip["fmt"]["text"] and '<i id="xss-name">n</i>' in tip["fmt"]["text"], str(tip["fmt"]))
+                check("チャートのホバー: ホバー用の表示を優先", "1e-5 以下" in tip["tip"]["text"] and "tick" not in tip["tip"]["text"], str(tip["tip"]))
                 # 途中で切り上げる: 「中止」は確認を出し（やめると続行）、「ここまでの最良で確定」は最良を残して終わる
                 page.locator("#tu-trials").select_option("50")
                 page.locator("#m-train").click()

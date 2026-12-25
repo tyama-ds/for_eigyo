@@ -554,6 +554,7 @@ class TestStudy(unittest.TestCase):
         self.assertAlmostEqual(t["noise"]["n_eff"], 104.0, delta=0.1)                    # 件数がそろっていれば行数どおり
         self.assertAlmostEqual(t["noise"]["se"], math.sqrt(p * (1 - p) / 103.98), places=4)
         self.assertEqual((t["noise"]["min_class"], t["noise"]["few_class"]), (34, False))
+        self.assertEqual((t["noise"]["widened"], t["noise"]["empty_class"]), (False, 0))
         # 90 / 10 / 4 行: 3² / (1/90 + 1/10 + 1/4) = 24.9 行ぶんの情報しかない
         res, t = run([90, 10, 4])
         p = t["best"]["value"]
@@ -561,6 +562,16 @@ class TestStudy(unittest.TestCase):
         self.assertAlmostEqual(t["noise"]["se"], math.sqrt(p * (1 - p) / 24.923), places=4)
         self.assertEqual((t["noise"]["n_val"], t["noise"]["small"], t["noise"]["min_class"], t["noise"]["few_class"]),
                          (104, False, 4, True))
+        self.assertEqual((t["noise"]["widened"], t["noise"]["empty_class"]), (True, 0))
+        # どのクラスも同じく少ない（13 クラス × 8 行）: 少ないことは伝えるが、目安は広がっていない
+        res, t = run([8] * 13)
+        nz = t["noise"]
+        self.assertAlmostEqual(nz["n_eff"], 104.0, delta=0.05)
+        self.assertEqual((nz["min_class"], nz["few_class"], nz["widened"], nz["empty_class"]), (8, True, False, 0))
+        # 検証データに 1 行も無いクラス: 「0 行しかないクラス」とは言わず、別に数える
+        res, t = run([50, 54, 0])
+        nz = t["noise"]
+        self.assertEqual((nz["min_class"], nz["few_class"], nz["widened"], nz["empty_class"]), (50, False, False, 1))
 
     def test_trial_one_is_the_form_as_it_is(self):
         # Weight decay 0 は対数の範囲に入らないが、試行 1 はフォームの値のまま学習する
@@ -751,6 +762,24 @@ class TestStudy(unittest.TestCase):
             quiet(tuning.run_study, self.table, req, job, train, store=store)
         self.assertEqual((store.runs, len(train.calls)), ({}, 3))
         self.assertIsNone(job.progress["tuning"]["best"])
+
+    def test_cancel_that_arrives_while_the_result_is_written(self):
+        """探索の記録を書いている最中の中止: モデルを消し、「完了」を画面にもログにも出さない。"""
+        store, train, job, req = self.study(tune={"n_trials": 3, "prune": False})
+        save = store.save_meta
+
+        def save_meta(run_id, meta):
+            save(run_id, meta)
+            if "tuning" in meta:                                           # 最良のモデルに探索の記録を書いた直後
+                job._cancel.set()
+        store.save_meta = save_meta
+        with self.assertRaises(JobCancelled):
+            quiet(tuning.run_study, self.table, req, job, train, store=store)
+        self.assertEqual(store.runs, {})
+        self.assertLess(job.progress["pct"], 100.0)
+        self.assertIn("中止しました", job.progress["phase"])
+        self.assertIsNone(job.progress["tuning"]["best"])
+        self.assertFalse([line for line in job.log_lines if "自動チューニング完了" in line])
 
     def test_finish_now_keeps_the_best_so_far(self):
         store, train, job, req = self.study(tune={"n_trials": 30, "prune": False})

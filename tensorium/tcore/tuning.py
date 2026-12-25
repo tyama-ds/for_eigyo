@@ -623,10 +623,13 @@ class Study:
                 "test": first.get("_test"),
                 "within_noise": (first["state"] == "done" and first.get("value") is not None
                                  and abs(first["value"] - t["value"]) <= se)}
-            few = min(self.val_classes) if self.val_classes else None
+            seen = [c for c in self.val_classes if c > 0]
+            few = min(seen) if seen else None               # 検証データで最も件数の少ないクラスの行数
             out["noise"] = {"se": se, "n_val": self.n_val, "small": self.n_val < SMALL_VAL,
                             "n_eff": round(self.n_eff(), 1), "min_class": few,
                             "few_class": few is not None and few < SMALL_CLASS,
+                            "empty_class": len(self.val_classes) - len(seen),      # 検証データに 1 行も無いクラスの数
+                            "widened": self.n_eff() < self.n_val - 0.5,            # 件数の偏りで目安を広げたか
                             "within": sum(1 for x in done if x is not t and abs(x["value"] - t["value"]) <= se)}
             # 最良の値が探索範囲の端にある項目（その先にもっと良い値があるかもしれない）と、どちらの端か
             fields = {f["key"]: f for f in HPARAMS.get(self.fid, [])}
@@ -801,9 +804,7 @@ class Study:
                 self._give_up("失敗")
                 last = next((t.get("reason") for t in reversed(self.trials) if t.get("reason")), "")
                 raise PrepError("完了した試行がありません" + (f"（{last}）" if last else ""))
-            out = self._finalize()
-            job.check_cancel()
-            return out
+            return self._finalize()
         except JobCancelled:                                # 中止: 途中の結果は残さない（残すなら「確定」を使う）
             if self.best is not None:
                 self._delete(self.best["run_id"])
@@ -838,6 +839,9 @@ class Study:
         if not (self.req.get("name") or "").strip():
             meta["name"] = f"{meta.get('name', '')}（自動調整）"[:80]
         self.store.save_meta(run_id, meta)
+        # 中止の最後の確認。ここを過ぎたら完了として扱う（この後に届いた中止では、モデルは残る）。
+        # 「完了」をログと画面に出してから取り消すと、消したモデルが完了と表示されたままになる
+        self.job.check_cancel()
         t = self.best["trial"]
         self.job.log(f"自動チューニング完了（{self.stop_reason}）: {summary['n_run']} 試行（完了 {summary['n_done']}・"
                      f"打ち切り {summary['n_pruned']}・失敗 {summary['n_failed']}）。最良は試行 {t['n']}: "
