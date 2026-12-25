@@ -485,6 +485,7 @@ def apply_looping(model: nn.Module, prelude: int = 2, core: int = 2, coda: int =
     region = all_layers[p:n - c]
     m = len(region)
     note = ""
+    groups = None
     if core_src is not None:                             # 復元: 構造だけ合わせる
         src = [int(i) for i in core_src]
         if len(src) != k or any(not p <= i < n - c for i in src):
@@ -492,9 +493,11 @@ def apply_looping(model: nn.Module, prelude: int = 2, core: int = 2, coda: int =
         core_layers = [all_layers[i] for i in src]
     elif core_init == "average" and m > k:
         src = [p + j for j in range(k)]
+        groups = [list(range(p + j, n - c, k)) for j in range(k)]   # 束ねて平均する層（コアの各層ごと）
         try:
             core_layers = [_average_layers(region[j::k]) for j in range(k)]
         except LoopError as e:
+            groups = None
             core_init, note = "stepwise", f"{e}。等間隔（stepwise）で初期化しました"
             src = [p + i for i in stepwise_indices(m, k)]
             core_layers = [all_layers[i] for i in src]
@@ -540,7 +543,8 @@ def apply_looping(model: nn.Module, prelude: int = 2, core: int = 2, coda: int =
         _patch_head_mask(model, False)
         raise LoopError("このモデルはループ化できませんでした（" + " / ".join(errors) + "）")
     info = {"kind": "layers", "mode": chosen, "layout": layout, "n_layers": n, "prelude": p, "core": k, "coda": c,
-            "core_src": src, "core_init": core_init if m > k else "kept", "natural_loops": natural,
+            "core_src": src, "core_groups": groups or [[i] for i in src],
+            "core_init": core_init if m > k else "kept", "natural_loops": natural,
             "loops": ctrl.loops, "loops_min": ctrl.loops_min, "injection": ctrl.injection,
             "unique_layers": p + k + c, "note": note}
     return ctrl, info
@@ -572,7 +576,8 @@ def _apply_albert(model: nn.Module, loops: int, loops_min: int, loops_eval: int,
         raise LoopError(f"この ALBERT はループ化できませんでした（{type(e).__name__}: {str(e)[:160]}）") from e
     inner = int(getattr(model.config, "inner_group_num", 1) or 1)
     info = {"kind": "albert", "mode": "block", "layout": "albert", "n_layers": natural, "prelude": 0, "core": inner,
-            "coda": 0, "core_src": [0], "core_init": "shared", "natural_loops": natural, "loops": ctrl.loops,
+            "coda": 0, "core_src": [0], "core_groups": [[0]], "core_init": "shared", "natural_loops": natural,
+            "loops": ctrl.loops,
             "loops_min": ctrl.loops_min, "injection": ctrl.injection, "unique_layers": inner,
             "note": "ALBERT は元から重み共有で事前学習されているため、層の分割は行わずループ回数だけを変えます"}
     return ctrl, info
@@ -675,10 +680,13 @@ def describe(info: dict) -> str:
     """ログ・画面用の 1 行説明。"""
     if info.get("kind") == "albert":
         return f"ALBERT（共有層グループ）× {info['loops']} ループ（元の深さ {info['natural_loops']}）"
-    src = ",".join(str(i + 1) for i in info["core_src"])
     lo = f"{info['loops_min']}〜{info['loops']}" if info["loops_min"] < info["loops"] else str(info["loops"])
-    init = {"stepwise": "・等間隔", "average": "・平均", "contiguous": "・連続", "late": "・末尾側",
-            "kept": ""}.get(info["core_init"], "")
-    return (f"{info['n_layers']} 層 → prelude {info['prelude']} 層 → コア {info['core']} 層"
-            f"（元の第 {src} 層{init}）× {lo} ループ → coda {info['coda']} 層"
-            f"（固有の層 {info['unique_layers']} / {info['n_layers']}）")
+    if info["core_init"] == "average":                   # 例: 元の第 3・5・7・9 層の平均 / 第 4・6・8・10 層の平均
+        src = " / ".join("第 " + "・".join(str(i + 1) for i in g) + " 層の平均"
+                         for g in info.get("core_groups") or [[i] for i in info["core_src"]])
+        origin = f"元の{src}"
+    else:
+        init = {"stepwise": "・等間隔", "contiguous": "・先頭側", "late": "・末尾側"}.get(info["core_init"], "")
+        origin = "元の第 " + ",".join(str(i + 1) for i in info["core_src"]) + f" 層{init}"
+    return (f"{info['n_layers']} 層 → prelude {info['prelude']} 層 → コア {info['core']} 層（{origin}）× {lo} ループ"
+            f" → coda {info['coda']} 層（固有の層 {info['unique_layers']} / {info['n_layers']}）")

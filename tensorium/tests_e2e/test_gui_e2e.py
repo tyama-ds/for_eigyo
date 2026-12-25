@@ -294,11 +294,25 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
                 page.wait_for_selector("#panel-predict.active")
                 page.wait_for_selector("#p-form [data-col]")
                 check("Looped×事前学習: 予測でループ回数を指定できる", not page.locator("#p-loops-wrap").evaluate("e => e.classList.contains('hidden')"))
-                page.locator("#p-loops").fill("3")
+                default_loops = page.locator("#p-loops").input_value()
+                want = "4" if default_loops != "4" else "2"         # 既定と違う回数を指定する
+                page.locator("#p-loops").fill(want)
                 page.locator("#p-form textarea[data-col='レビュー本文']").fill("掃除機を購入。期待以上でした。買ってよかった。")
                 page.locator("#p-one").click()
-                page.wait_for_selector("#p-one-res .result-hero", timeout=60000)
-                check("Looped×事前学習: 3 ループで予測", "3 ループで推論" in page.locator("#p-one-res").inner_text())
+                page.wait_for_function(f"document.querySelector('#p-one-res').textContent.includes('{want} ループで推論')", timeout=60000)
+                check(f"Looped×事前学習: {want} ループで予測", f"{want} ループで推論" in page.locator("#p-one-res").inner_text())
+                # ループ回数が実際に計算へ反映される（回数を変えると確率が変わる）
+                probs = page.evaluate("""async () => {
+                    const run = document.querySelector('#p-run').value;
+                    const row = {};                                   // 予測フォームと同じ列をそのまま送る
+                    document.querySelectorAll('#p-form [data-col]').forEach((el) => { row[el.dataset.col] = el.value; });
+                    const one = async (loops) => (await (await fetch('/api/predict', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({run_id: run, rows: [row], columns: Object.keys(row), loops})})).json());
+                    const a = await one(1), b = await one(4);
+                    if (!a.predictions || !b.predictions) return [a.error || a.loops, b.error || b.loops, 'x', 'x'];
+                    return [a.loops, b.loops, JSON.stringify(a.predictions[0].probs), JSON.stringify(b.predictions[0].probs)];
+                }""")
+                check("Looped×事前学習: ループ回数で予測の確率が変わる", probs[0] == 1 and probs[1] == 4 and probs[2] != probs[3], str(probs))
 
             # 8. 履歴 / 環境
             page.locator(".side-link[data-step='runs']").click()

@@ -486,8 +486,12 @@
   }
   function loopArchTitle(a) {
     if (a.kind === "albert") return `元の深さ ${a.natural_loops} ループ。${a.note || ""}`;
-    const init = { stepwise: "等間隔に選択", average: "束ねる層の重みを平均", contiguous: "中間の先頭側", late: "中間の末尾側", kept: "全層を残す構成" }[a.core_init] || "";
-    return `元 ${a.n_layers} 層のうち固有の層は ${a.unique_layers} 層。コアは元の第 ${a.core_src.map((i) => i + 1).join(", ")} 層${init ? `（${init}）` : ""}。元と同じ深さになるのは ${a.natural_loops} ループ`;
+    const nums = (xs) => xs.map((i) => i + 1).join("・");
+    let core;
+    if (a.core_init === "average" && a.core_groups) core = "コアは " + a.core_groups.map((g) => `元の第 ${nums(g)} 層の平均`).join(" と ");
+    else if (a.core_init === "kept") core = `コアは元の第 ${nums(a.core_src)} 層をそのまま使用`;
+    else core = `コアは元の第 ${nums(a.core_src)} 層` + ({ stepwise: "（中間の層から等間隔に選択）", contiguous: "（中間の先頭側）", late: "（中間の末尾側）" }[a.core_init] || "");
+    return `元 ${a.n_layers} 層のうち固有の層は ${a.unique_layers} 層。${core}。元と同じ深さになるのは ${a.natural_loops} ループ`;
   }
   function metricTile(k, v, t, best) { return `<div class="metric ${best ? "best" : ""}"><div class="k">${k}</div><div class="v">${v}</div><div class="t">${t}</div></div>`; }
   function renderEval(meta) {

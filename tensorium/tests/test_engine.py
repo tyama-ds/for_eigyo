@@ -345,6 +345,9 @@ class TestTorchFamilies(unittest.TestCase):
         m = AutoModel.from_config(cfg)
         orig = [layer.state_dict() for layer in m.encoder.layer]
         ctrl, info = apply_looping(m, 1, 2, 1, core_init="average", mode="sequence")
+        self.assertEqual(info["core_groups"], [[1, 3], [2, 4]])
+        from tcore.engine.looped_hf import describe
+        self.assertIn("第 2・4 層の平均 / 第 3・5 層の平均", describe(info))
         key = "attention.self.query.weight"
         got = list(m.encoder.layer._modules.values())
         self.assertTrue(torch.allclose(got[1].state_dict()[key], (orig[1][key] + orig[3][key]) / 2, atol=1e-7))
@@ -554,6 +557,11 @@ class TestTorchFamilies(unittest.TestCase):
         self.assertEqual([r["probs"] for r in again["predictions"]], [r["probs"] for r in out["predictions"]])
         out3 = p.predict_table(small, loops=3)
         self.assertEqual(out3["loops"], 3)
+        self.assertEqual(p.model.encoder.loop.last_loops, 3)                # 指定した回数で実際にループしている
+        out1 = p.predict_table(small, loops=1)
+        self.assertEqual(p.model.encoder.loop.last_loops, 1)
+        self.assertNotEqual([r["probs"] for r in out1["predictions"]], [r["probs"] for r in out3["predictions"]])
+        self.assertEqual(arch["core_groups"], [[1, 2]])                     # 平均した層（2・3 層目）を記録
         # 保存時の最良ループ回数と同じ指標を、復元した予測器でも再現できる（学習時の検証と一致）
         from tcore.engine.predictor import Predictor
         p2 = Predictor(res["run_id"])

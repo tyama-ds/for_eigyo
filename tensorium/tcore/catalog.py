@@ -78,7 +78,7 @@ FAMILIES = [
         "downloads": True,
         "color": "rose",
         "speed": "遅い（GPU 推奨）",
-        "accuracy": "高（ループ回数で調整）",
+        "accuracy": "実験的（通常の FT と比較）",
     },
     {
         "id": "tabular",
