@@ -53,6 +53,7 @@ class Worker:
         self.session_id: str | None = None
         self.busy = False
         self.reserved = False
+        self.reserved_since = 0.0   # 確認待ちで確保され始めた時刻（time.monotonic）
         self.last_used = 0.0
         self.turns = 0
         self.error: str = ""
@@ -105,11 +106,14 @@ class WorkerPool:
     # ウインドウを増やせなかったとき、この秒数は増やすのを試さない（要求のたびに起動を試して待たせないため）
     GROW_RETRY_SEC = 600.0
 
-    def __init__(self, workers: list[Worker], *, factory=None, max_workers: int = 0):
+    def __init__(self, workers: list[Worker], *, factory=None, max_workers: int = 0,
+                 pending_hold_sec: float = 0.0):
         self.workers = workers
         self._cv = threading.Condition()
         # factory(index) で担当を作れるなら、会話がウインドウより多くなったとき max_workers まで増やす
         self.factory = factory
+        # 確認待ちのウインドウを、ほかの会話に使わせるまでの時間（0 = 無期限に確保する）
+        self.pending_hold_sec = float(pending_hold_sec or 0)
         self.max_workers = max(len(workers), int(max_workers or 0))
         self._growing = 0
         self._next_index = len(workers)
@@ -170,13 +174,28 @@ class WorkerPool:
                     if idle:
                         victim = min(idle, key=lambda w: w.last_used)
                         return self._take(victim, session_id)
-                    if all(w.reserved and not w.busy for w in self.workers):
+                    held = [w for w in self.workers if not w.busy and w.reserved]
+                    if held and self.pending_hold_sec > 0:
+                        # 確認待ちのまま時間が過ぎたウインドウは、ほかの会話が使う（無期限に抱えると、全部が止まる）
+                        oldest = min(held, key=lambda w: w.reserved_since)
+                        if time.monotonic() - oldest.reserved_since >= self.pending_hold_sec:
+                            print(f"[{oldest.id}] 送信結果の確認待ちが {self.pending_hold_sec:.0f} 秒を過ぎたので、"
+                                  "このウインドウをほかの会話に使います", flush=True)
+                            return self._take(oldest, session_id)
+                    elif held and len(held) == len(self.workers):
                         raise BridgeError("すべての担当が送信結果の確認待ちです", code="conversation_unavailable")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise BridgeError(f"空きウインドウを {timeout:.0f} 秒待ちましたが取れませんでした",
                                       code="no_free_window")
-                self._cv.wait(timeout=min(remaining, 5.0))
+                wait = min(remaining, 5.0)
+                if self.pending_hold_sec > 0:
+                    # 確認待ちが明けるのを待つ（誰も release しないので、明ける時刻に自分で起きる）
+                    until = [w.reserved_since + self.pending_hold_sec - time.monotonic()
+                             for w in self.workers if not w.busy and w.reserved]
+                    if until:
+                        wait = min(wait, max(0.05, min(until)))
+                self._cv.wait(timeout=wait)
 
         return self._grow(index, session_id, max(1.0, deadline - time.monotonic()))
 
@@ -214,6 +233,8 @@ class WorkerPool:
 
     def _take(self, w: Worker, session_id: str) -> Worker:
         w.resumed = (w.session_id == session_id)
+        if not w.resumed:
+            w.reserved = False   # 別の会話が使う: 前の会話の確認待ちは終わり
         w.busy = True
         w.session_id = session_id
         w.last_used = time.time()
@@ -222,6 +243,8 @@ class WorkerPool:
     def release(self, w: Worker, *, detach: bool = False, reserve: bool = False) -> None:
         with self._cv:
             w.busy = False
+            if reserve and not w.reserved:
+                w.reserved_since = time.monotonic()   # 確認の再試行で延ばさない（最初に確認待ちになった時刻から数える）
             w.reserved = reserve
             w.last_used = time.time()
             if detach and not reserve:

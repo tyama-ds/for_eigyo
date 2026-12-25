@@ -164,3 +164,89 @@ class RecoveryTests(unittest.TestCase):
         self.ask("続き")
         self.assertEqual(session.turns, 2)
         self.assertEqual(sum(w.chats for w in self.workers), 1)
+
+
+class PendingHoldTests(unittest.TestCase):
+    """確認待ちの会話がウインドウを無期限に抱えない（2 つ詰まると全体が止まっていた）。"""
+
+    def setUp(self):
+        settings = patch.multiple(FakeWorker, addresses=True, known_chats=set(),
+                                  responder=staticmethod(lambda text, w: f"【最終回答】返信-{w.id}"))
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.bridge = Bridge(Config(backend="fake", windows=2, max_windows=2, acquire_timeout_sec=5, log_dir="",
+                                    pending_hold_sec=0.3, stall_retries=0))
+        self.addCleanup(self.bridge.close)
+        self.bridge.start()
+
+    def ask(self, text, key):
+        return self.bridge.complete({"messages": [user(text)]}, conversation_key=key)["choices"][0]["message"]["content"]
+
+    def stall(self, key, text="質問"):
+        def no_reply(text, worker):
+            err = BridgeError("90 秒たっても生成が始まりません", code="submission_uncertain")
+            err.submitted = True
+            raise err
+
+        with patch.object(FakeWorker, "responder", staticmethod(no_reply)):
+            with self.assertRaises(BridgeError) as caught:
+                self.ask(text, key)
+        self.assertEqual(caught.exception.code, "submission_uncertain")
+
+    def test_all_windows_pending_wait_for_the_hold_instead_of_refusing(self):
+        import time
+
+        self.stall("run/a")
+        self.stall("run/b")
+        self.assertTrue(all(w.reserved for w in self.bridge.pool.workers))
+        started = time.monotonic()
+        self.assertTrue(self.ask("別の会話", "run/c").startswith("返信-"))   # 以前は conversation_unavailable で即エラー
+        self.assertGreaterEqual(time.monotonic() - started, 0.1)
+        self.assertEqual(sum(w.reserved for w in self.bridge.pool.workers), 1)
+
+    def test_within_the_hold_the_window_is_kept_and_a_late_reply_is_recovered(self):
+        self.bridge.cfg.pending_hold_sec = self.bridge.pool.pending_hold_sec = 60
+        self.stall("run/a")
+        worker, = [w for w in self.bridge.pool.workers if w.reserved]
+        self.ask("別の会話", "run/b")
+        self.assertTrue(worker.reserved)                       # 期限内は、ほかの会話に使わせない
+        with patch.object(FakeWorker, "recover_reply", lambda self: "【最終回答】遅れて届いた回答"):
+            self.assertEqual(self.ask("質問", "run/a"), "遅れて届いた回答")
+        self.assertFalse(worker.reserved)
+        self.assertEqual(len(worker.sent_texts), 1)            # 送り直していない
+
+    def test_after_the_hold_the_same_conversation_continues_in_a_new_chat_with_its_history(self):
+        import time
+
+        self.assertTrue(self.ask("最初の質問", "run/a").startswith("返信-"))
+        self.stall("run/a", "二つ目の質問")
+        worker, = [w for w in self.bridge.pool.workers if w.reserved]
+        chats = worker.chats
+        time.sleep(0.35)
+        # 同じ要求の再試行: 元のタブに回答が無ければ、新しい会話に履歴ごと送り直す
+        body = {"messages": [user("最初の質問"), {"role": "assistant", "content": f"返信-{worker.id}"}, user("二つ目の質問")]}
+        self.assertTrue(self.bridge.complete(body, conversation_key="run/a")["choices"][0]["message"]["content"])
+        self.assertEqual(worker.chats, chats + 1)
+        self.assertIn("最初の質問", worker.sent_texts[-1])
+        self.assertIn("二つ目の質問", worker.sent_texts[-1])
+        self.assertFalse(any(w.reserved for w in self.bridge.pool.workers))
+        session, = self.bridge.store.with_prefix("run/")
+        self.assertIsNone(session.pending)
+
+    def test_after_the_window_went_to_another_conversation_a_different_request_is_not_blocked_forever(self):
+        import time
+
+        self.stall("run/a")
+        self.stall("run/b")
+        time.sleep(0.35)
+        self.ask("別の会話 1", "run/c")
+        self.ask("別の会話 2", "run/d")                         # 2 つとも、ほかの会話に渡った
+        self.assertTrue(self.ask("次の質問", "run/a").startswith("返信-"))   # 以前は「前の送信結果が未確認です」のまま
+
+    def test_hold_zero_keeps_the_old_behaviour(self):
+        self.bridge.cfg.pending_hold_sec = self.bridge.pool.pending_hold_sec = 0
+        self.stall("run/a")
+        self.stall("run/b")
+        with self.assertRaises(BridgeError) as caught:
+            self.ask("別の会話", "run/c")
+        self.assertEqual(caught.exception.code, "conversation_unavailable")
