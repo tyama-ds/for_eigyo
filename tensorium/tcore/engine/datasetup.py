@@ -30,7 +30,7 @@ def prepare(table: dict, req: dict, log=None) -> dict:
     model_id = (req.get("model") or "").strip() or None
     if fam.get("needs_text") and not spec["text_cols"]:
         raise PrepError(f"{fam['name']} にはテキスト列（ロール=テキスト）が 1 つ以上必要です")
-    if fam_id in ("hf", "sbert") and not model_id:
+    if fam.get("uses_model") and not model_id:
         raise PrepError("事前学習モデルの ID（または保存フォルダのパス）を指定してください")
     if fam_id == "tabular" and not (spec["num_cols"] or spec["cat_cols"]):
         raise PrepError("FT-Transformer には数値またはカテゴリの列が必要です")
@@ -147,7 +147,10 @@ def short_model_name(model_id: str | None) -> str:
 def build_meta(bundle: dict, run_id: str, req: dict, extra: dict, started: float) -> dict:
     fam = bundle["family_info"]
     label = fam["name"] if bundle["family"] != "hf" else "FT"
-    default_name = f"{short_model_name(bundle['model_id']) or label} → {bundle['spec']['target']}"
+    model_label = short_model_name(bundle["model_id"])
+    if model_label and bundle["family"] == "looped_hf":
+        model_label = "Looped " + model_label
+    default_name = f"{model_label or label} → {bundle['spec']['target']}"
     val_eval, test_eval = extra.get("eval", {}).get("val"), extra.get("eval", {}).get("test")
     pm_name, pm_val = M.primary_metric(bundle["task"], val_eval["metrics"]) if val_eval else (None, None)
     meta = {

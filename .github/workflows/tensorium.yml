@@ -1,6 +1,7 @@
 # tensorium のテスト。
 #  core   : 標準ライブラリのみ（サーバ API・データ読み込み・ベースライン学習）。torch 系テストは自動 skip
 #  engine : CPU 版 PyTorch + transformers + sentence-transformers を入れ、全ファミリーの学習と GUI E2E（Playwright）
+#  engine-transformers4 : transformers 4 系で Looped × 事前学習モデルのエンジンテスト
 name: tensorium tests
 
 on:
@@ -54,3 +55,25 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
         run: python tests_e2e/test_gui_e2e.py
+
+  # Looped × 事前学習モデルは層の組み込み方が transformers の版で変わる（4 系 / 5 系）。古い系列でも確かめる
+  engine-transformers4:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: tensorium
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install CPU PyTorch and transformers 4.x
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "transformers<5" openpyxl
+      - name: Looped × 事前学習モデルのエンジンテスト（transformers 4.x）
+        env:
+          HF_HUB_OFFLINE: "1"
+        run: python -m unittest tests.test_engine -k looped_hf -v

@@ -1,4 +1,4 @@
-"""torch 系ファミリー（hf / sbert / scratch / tabular）の学習パイプライン。"""
+"""torch 系ファミリー（hf / sbert / scratch / looped / looped_hf / tabular）の学習パイプライン。"""
 from __future__ import annotations
 
 import math
@@ -15,6 +15,7 @@ from ..runs import new_run_id, run_dir, save_meta, write_json
 from .common import FusionModel, TabularFeatures, count_params, make_loss, parse_hidden, set_seed
 from .datasetup import build_meta, evaluate_split, prepare
 from .looped import LoopedFTTransformer, LoopedTextEncoder, loop_core_kwargs
+from .looped_hf import LoopedHFEncoder, LoopError, apply_looping, canonical_state, describe, loop_kwargs
 from .sbert import SentenceEmbedder
 from .tabular import FTTransformer
 from .text import (
@@ -23,11 +24,13 @@ from .text import (
     ScratchCollate,
     ScratchEncoder,
     ScratchTokenizer,
+    effective_max_len,
     load_hf_model,
     load_hf_tokenizer,
 )
 
 EVAL_BATCH_MULT = 2
+FAST_LR = 3e-3              # 新規パラメータ（注入ゲート）の学習率の下限
 
 
 # ---------------------------------------------------------------- テンソル化
@@ -82,6 +85,22 @@ class BatchMaker:
 
 # ---------------------------------------------------------------- 学習ループ
 
+def param_groups(model, lr: float) -> list[dict]:
+    """オプティマイザのパラメータグループ。
+
+    事前学習済みの重みに後から足したパラメータ（Looped × 事前学習の注入ゲート）は、微調整用の小さな学習率では
+    ほとんど動かないので、別グループにして高い学習率・weight decay なしで学習する。
+    """
+    params = [p for p in model.parameters() if p.requires_grad]
+    fast_fn = getattr(getattr(model, "encoder", None), "fast_parameters", None)
+    fast = [p for p in (fast_fn() if fast_fn else []) if p.requires_grad]
+    fast_ids = {id(p) for p in fast}
+    groups = [{"params": [p for p in params if id(p) not in fast_ids]}]
+    if fast:
+        groups.append({"params": fast, "lr": max(lr, FAST_LR), "weight_decay": 0.0})
+    return groups
+
+
 class Trainer:
     def __init__(self, model, bundle: dict, device: str, job, make_batch, loss_fn):
         self.model = model
@@ -135,7 +154,8 @@ class Trainer:
         params = [p for p in self.model.parameters() if p.requires_grad]
         if not params:
             raise PrepError("学習対象のパラメータがありません（エンコーダ凍結時はヘッドが必要）")
-        opt = torch.optim.AdamW(params, lr=float(hp["lr"]), weight_decay=float(hp.get("weight_decay", 0.0)))
+        opt = torch.optim.AdamW(param_groups(self.model, float(hp["lr"])), lr=float(hp["lr"]),
+                                weight_decay=float(hp.get("weight_decay", 0.0)))
 
         def lr_lambda(step):
             if warmup and step < warmup:
@@ -231,6 +251,14 @@ def _texts(bundle):
     return [e["text"] for e in bundle["examples"]]
 
 
+def _fit_max_len(tok, config, max_len: int, job) -> int:
+    """最大トークン長をモデルの上限に合わせる（hf / looped_hf 共通。同じ設定なら同じ入力になる）。"""
+    fitted = effective_max_len(tok, max_len, config)
+    if fitted != int(max_len):
+        job.log(f"最大トークン長をモデルの上限に合わせて {fitted} にしました")
+    return fitted
+
+
 def build_model(bundle: dict, device: str, cfg: dict, job):
     """→ (model, text_collate, emb, arch, saver)"""
     hp = bundle["hparams"]
@@ -248,6 +276,7 @@ def build_model(bundle: dict, device: str, cfg: dict, job):
         base = load_hf_model(bundle["model_id"], trust)
         enc = HFEncoder(base, hp["pooling"], hp["freeze_encoder"])
         model = FusionModel(enc, enc.out_dim, tab, parse_hidden(hp["head_hidden"]), n_out, hp["dropout"])
+        hp["max_len"] = _fit_max_len(tok, base.config, hp["max_len"], job)
         collate = HFCollate(tok, hp["max_len"], device)
         arch.update({"enc_dim": enc.out_dim, "pooling": hp["pooling"]})
 
@@ -256,6 +285,41 @@ def build_model(bundle: dict, device: str, cfg: dict, job):
             tok.save_pretrained(d / "encoder")
             head = {k: v for k, v in model.state_dict().items() if not k.startswith("encoder.model.")}
             torch.save(head, d / "head.pt")
+        return model, collate, None, arch, saver
+
+    if fam == "looped_hf":
+        job.update(phase="モデルを読み込み中", pct=2.0)
+        job.log(f"事前学習モデルを読み込み: {bundle['model_id']}")
+        tok = load_hf_tokenizer(bundle["model_id"], trust)
+        base = load_hf_model(bundle["model_id"], trust).float().to(device)   # 自己検証は学習と同じデバイスで行う
+        n_before = count_params(base)
+        try:
+            block, info = apply_looping(base, **loop_kwargs(hp))
+            enc = LoopedHFEncoder(base, block, info, hp["pooling"], hp["freeze"])
+        except LoopError as e:
+            raise PrepError(str(e)) from e
+        hp["loops"], hp["loops_min"] = block.loops, (block.loops_min if block.loops_min < block.loops else 0)
+        job.log("Looped 化: " + describe(info))
+        if info.get("note"):
+            job.log(info["note"])
+        job.log(f"エンコーダのパラメータ数: {n_before:,} → {count_params(base):,}"
+                f"（実効的な深さ {enc.depth()} 層 / 元 {info['n_layers']} 層）")
+        if block.backprop_loops and block.injection == "none" and block.backprop_loops < block.loops:
+            job.log("注意: 入力注入なしで truncated backprop を使うと、"
+                    "勾配が届かない prelude と埋め込みは更新されません")
+        model = FusionModel(enc, enc.out_dim, tab, parse_hidden(hp["head_hidden"]), n_out, hp["dropout"])
+        hp["max_len"] = _fit_max_len(tok, base.config, hp["max_len"], job)   # 通常の FT と同じ規則で切り詰める
+        collate = HFCollate(tok, hp["max_len"], device)
+        arch.update({"enc_dim": enc.out_dim, "pooling": hp["pooling"], "looped": True,
+                     "loop": {**info, "state_layout": "canonical"}})
+
+        def saver(d):
+            (d / "encoder").mkdir(parents=True, exist_ok=True)
+            base.config.save_pretrained(d / "encoder")                  # 構造の再現用（重みは model.pt）
+            tok.save_pretrained(d / "encoder")
+            # 重みは差し替え方（block / sequence）に依らない並びで保存する。transformers の版が変わって
+            # 使える方式が変わっても、同じファイルを読み込める
+            torch.save(canonical_state(model.state_dict(), info, "encoder.model."), d / "model.pt")
         return model, collate, None, arch, saver
 
     if fam == "sbert":
@@ -354,10 +418,14 @@ def evaluate_loops(trainer: Trainer, bundle: dict, enc, hp: dict, job) -> dict:
         return {}
     train_loops = enc.core.loops
     requested = int(hp.get("loops_eval", 0) or 0)
-    r_max = min(MAX_LOOP_EVAL, max(train_loops * 2, 8, requested))
+    if hasattr(enc, "loop_eval_max"):                       # 事前学習モデルは 1 回の評価が重いので範囲を絞る
+        r_max = min(MAX_LOOP_EVAL, enc.loop_eval_max(requested))
+    else:
+        r_max = min(MAX_LOOP_EVAL, max(train_loops * 2, 8, requested))
     curve = []
     for r in range(1, r_max + 1):
         job.check_cancel()
+        job.update(phase=f"ループ回数ごとに評価中 {r}/{r_max}")
         enc.set_loops(r)
         preds, probs, loss = trainer.predict(idx)
         ev = evaluate_split(bundle, idx, preds, probs)
@@ -415,6 +483,8 @@ def train_run(table: dict, req: dict, job) -> dict:
         job.update(phase="ループ回数ごとに評価中", pct=97.0)
         loop_info = evaluate_loops(trainer, b, model.encoder, b["hparams"], job)
         arch["hparams"] = b["hparams"]
+        if arch.get("loop"):
+            loop_info["loop_arch"] = arch["loop"]
 
     job.update(phase="評価中", pct=99.0)
     evals = {}
