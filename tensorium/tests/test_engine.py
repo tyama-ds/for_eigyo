@@ -387,6 +387,27 @@ class TestTorchFamilies(unittest.TestCase):
             self.assertGreater(float(ctrl.inj_gate.grad.abs()), 0.0, mode)
             layers = list(find_layer_list(m)[2]._modules.values())
             self.assertTrue(any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in layers[0].parameters()), mode)
+        # ループ回数の一時上書きはスレッドごと（予測器は複数のリクエストで共有されるので、混ざってはいけない）
+        import threading
+        seen_in_thread, started, release = [], threading.Event(), threading.Event()
+
+        def other():
+            ctrl.override = 3
+            started.set()
+            release.wait(5)
+            seen_in_thread.append(ctrl.override)
+            ctrl.override = None
+
+        t = threading.Thread(target=other)
+        t.start()
+        started.wait(5)
+        self.assertIsNone(ctrl.override)
+        ctrl.override = 5
+        release.set()
+        t.join(5)
+        self.assertEqual((seen_in_thread, ctrl.override), ([3], 5))
+        ctrl.override = None
+        self.assertIsNone(ctrl.override)
         # 凍結
         m = AutoModel.from_config(cfg)
         ctrl, info = apply_looping(m, 2, 1, 1)

@@ -133,6 +133,9 @@ PRESETS = [
      "families": ["sbert"], "params": "111M", "note": "日本語 SentenceBERT の定番", "extra_pip": ["fugashi", "ipadic"]},
     {"id": "pkshatech/GLuCoSE-base-ja-v2", "name": "GLuCoSE base 日本語 v2（PKSHA）", "lang": "ja",
      "families": ["sbert"], "params": "133M", "note": "日本語文埋め込み。sentencepiece 必要", "extra_pip": ["sentencepiece"]},
+    {"id": "ken11/albert-base-japanese-v1", "name": "ALBERT base 日本語 v1（ken11）", "lang": "ja",
+     "families": ["hf", "looped_hf"], "params": "12M", "note": "元から層の重みを共有して事前学習された Looped 型。"
+     "sentencepiece 必要", "extra_pip": ["sentencepiece"]},
     # ---- 多言語
     {"id": "intfloat/multilingual-e5-small", "name": "multilingual-e5-small", "lang": "multi",
      "families": ["sbert", "hf", "looped_hf"], "params": "118M", "note": "多言語文埋め込み（軽量・日本語可）。追加ライブラリ不要",

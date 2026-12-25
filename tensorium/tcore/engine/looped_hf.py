@@ -33,6 +33,7 @@ from __future__ import annotations
 import copy
 import inspect
 import random
+import threading
 
 import torch
 from torch import nn
@@ -47,6 +48,9 @@ LAYOUTS = ("deepen", "compress", "custom")
 MODES = ("block", "sequence")
 MAX_LOOPS = 64
 VERIFY_LOOPS = 8            # 自己検証で 1 回ずつ確かめるループ回数の上限（それより上は最大値だけ確かめる）
+
+
+_TLS = threading.local()    # 呼び出し 1 回ぶんのループ回数の上書き（スレッドごと。予測器は複数リクエストで共有される）
 
 
 class LoopError(ValueError):
@@ -188,9 +192,21 @@ class LoopControl(nn.Module):
         self.backprop_loops = max(0, int(backprop_loops))
         self.injection = injection if injection in ("none", "gate") else "none"
         self.inj_gate = nn.Parameter(torch.zeros(())) if self.injection == "gate" else None
-        self.override: int | None = None
         self.last_loops = self.loops
         self._rng = random.Random(0)
+
+    @property
+    def override(self) -> int | None:
+        """この呼び出しだけのループ回数（None = 上書きなし）。設定したスレッドの中でだけ効く。"""
+        return getattr(_TLS, "override", {}).get(id(self))
+
+    @override.setter
+    def override(self, r: int | None) -> None:
+        table = _TLS.__dict__.setdefault("override", {})
+        if r:
+            table[id(self)] = int(r)
+        else:
+            table.pop(id(self), None)
 
     def set_loops(self, r: int) -> None:
         self.loops_eval = max(1, min(MAX_LOOPS, int(r)))
@@ -202,8 +218,9 @@ class LoopControl(nn.Module):
 
     def plan(self, training: bool) -> tuple[int, int]:
         """→ (ループ回数 r, 勾配を通す末尾ループ数)。"""
-        if self.override:
-            r = max(1, min(MAX_LOOPS, int(self.override)))
+        forced = self.override
+        if forced:
+            r = max(1, min(MAX_LOOPS, forced))
         else:
             r = self.sample_train_loops() if training else self.loops_eval
         self.last_loops = r
