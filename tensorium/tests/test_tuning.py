@@ -1,0 +1,640 @@
+"""自動チューニングの探索ロジックのテスト（標準ライブラリのみ。学習は偽の関数で置き換える）。"""
+from __future__ import annotations
+
+import contextlib
+import io
+import math
+import os
+import statistics
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+_TMP = tempfile.mkdtemp(prefix="tensorium-tune-")
+os.environ.setdefault("TENSORIUM_DATA_DIR", _TMP)
+os.environ.setdefault("TENSORIUM_CONFIG_FILE", str(Path(_TMP) / "config.json"))
+
+from tcore import dataio, tuning  # noqa: E402
+from tcore.catalog import HPARAMS, TUNE, coerce_hparams, tune_space  # noqa: E402
+from tcore.jobs import Job, JobCancelled, JobManager  # noqa: E402
+from tcore.prep import PrepError  # noqa: E402
+
+SAMPLES = ROOT / "sample_data"
+SPEC = {"target": "価格_万円", "task": "regression",
+        "roles": {"車両説明": "ignore", "メーカー": "categorical", "年式": "numeric", "走行距離_万km": "numeric",
+                  "排気量_cc": "numeric", "色": "categorical", "車検": "categorical"},
+        "split": {"val": 0.2, "test": 0.1, "seed": 1}}
+BASE_HP = {"epochs": 8, "lr": 1e-2, "dropout": 0.4, "d_token": 128, "layers": 4}
+
+
+def rmse_of(hp: dict) -> float:
+    """偽の目的関数: lr=1e-3, dropout=0.1, d_token=64, layers=2 で最小（10）。離れるほど悪い。"""
+    return (10 + 30 * abs(math.log10(hp["lr"]) + 3) + 40 * abs(hp["dropout"] - 0.1)
+            + 6 * abs(math.log2(hp["d_token"]) - 6) + 4 * abs(hp["layers"] - 2))
+
+
+class Store:
+    """runs モジュールの代わり（メモリ上）。"""
+
+    def __init__(self):
+        self.runs: dict[str, dict] = {}
+        self.deleted: list[str] = []
+        self.locked: set[str] = set()
+
+    def load_meta(self, run_id):
+        return self.runs.get(run_id)
+
+    def save_meta(self, run_id, meta):
+        self.runs[run_id] = meta
+
+    def delete_run(self, run_id):
+        if run_id in self.locked:                             # 開いているファイルがあって消せない（Windows など）
+            self.locked.discard(run_id)
+            raise PermissionError(f"使用中: {run_id}")
+        self.deleted.append(run_id)
+        self.runs.pop(run_id, None)
+
+
+class FakeTrain:
+    """train_run の代わり。エポックごとに検証指標を報告し、最後に run を保存する。"""
+
+    def __init__(self, store: Store, fail=None, sleep: float = 0.0, on_epoch=None, n_val=104, record=None,
+                 val_extra=None):
+        self.store, self.fail, self.sleep, self.on_epoch = store, fail, sleep, on_epoch
+        self.n_val, self.record, self.val_extra = n_val, record, val_extra
+        self.calls: list[dict] = []
+        self.caches: list = []
+
+    def __call__(self, table, req, job):
+        hp = req["hparams"]
+        n = len(self.calls) + 1
+        self.calls.append(dict(hp))
+        self.caches.append(req.get("_cache"))
+        if self.fail is not None:
+            self.fail(n, hp)
+        final = rmse_of(hp)
+        best, ep = None, 0
+        for ep in range(1, hp["epochs"] + 1):
+            job.check_cancel()
+            if self.sleep:
+                time.sleep(self.sleep)
+            if self.on_epoch is not None:
+                self.on_epoch(n, ep)
+                job.check_cancel()                                        # 学習中はステップごとに確認が入る
+            rmse = final + 60.0 * math.exp(-ep / 2.0)
+            job.update(phase="学習中", pct=5.0 + 90.0 * ep / hp["epochs"], epoch=ep, epochs=hp["epochs"], loss=0.5)
+            rec = {"epoch": ep, "train_loss": rmse / 100, "val_loss": rmse / 100, "rmse": rmse}
+            if self.record is not None:
+                rec.update(self.record(n, ep) or {})
+            job.epoch_done(rec)
+            best = rmse if best is None else min(best, rmse)
+            if getattr(job, "stop_requested", lambda: False)():
+                break
+        run_id = f"run{n:03d}"
+        job.update(phase="保存中")                                         # pct の無い更新
+        val = {"rmse": best, **((self.val_extra(n) or {}) if self.val_extra else {})}
+        self.store.save_meta(run_id, {"id": run_id, "name": "FT → 価格", "best_epoch": ep, "epochs_run": ep,
+                                      "curves": [{"epoch": ep, "rmse": best}], "step_losses": [[1, 0.5]],
+                                      "n_val": self.n_val, "hparams": {**hp, "loops_eval": 7},
+                                      "metrics": {"val": val, "test": {"rmse": final + 2.0}}})
+        return {"run_id": run_id, "metrics": {"val": val, "test": {"rmse": final + 2.0}},
+                "primary_metric": {"name": "rmse", "value": best, "higher_is_better": False}}
+
+
+def quiet(fn, *args, **kwargs):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(*args, **kwargs)
+
+
+class TestSpace(unittest.TestCase):
+    def test_every_tunable_key_is_a_real_hyperparameter_with_legal_values(self):
+        for fid, items in TUNE.items():
+            fields = {f["key"]: f for f in HPARAMS[fid]}
+            for item in items:
+                f = fields[item["key"]]                                   # 存在しない項目なら KeyError
+                if item["kind"] == "choice":
+                    for c in item["choices"]:                             # 選択肢はすべてフォームの検証を通る値
+                        self.assertEqual(coerce_hparams(fid, f.get("task", "classification"), {f["key"]: c})[f["key"]], c,
+                                         (fid, f["key"], c))
+                else:
+                    self.assertLess(item["low"], item["high"], (fid, item["key"]))
+                    self.assertGreaterEqual(item["low"], f.get("min", item["low"]), (fid, item["key"]))
+                    self.assertLessEqual(item["high"], f.get("max", item["high"]), (fid, item["key"]))
+                    if item.get("log"):
+                        self.assertGreater(item["low"], 0)
+            self.assertTrue(any(i.get("on") for i in items), fid)         # 既定で調整する項目が 1 つはある
+            keys = {i["key"] for i in items}
+            self.assertFalse({"epochs", "early_stopping"} & keys, fid)    # エポック数と早期終了は探索しない
+        self.assertNotIn("baseline", TUNE)
+
+    def test_default_and_selected_keys_and_task_filter(self):
+        self.assertEqual([i["key"] for i in tune_space("tabular", "regression")],
+                         ["lr", "dropout", "d_token", "layers", "weight_decay"])
+        self.assertEqual([i["key"] for i in tune_space("tabular", "regression", ["dropout", "loss", "class_weight"])],
+                         ["dropout", "loss"])                             # class_weight は分類だけ
+        self.assertEqual([i["key"] for i in tune_space("tabular", "classification", ["loss", "class_weight"])],
+                         ["class_weight"])
+        self.assertEqual(tune_space("baseline", "regression"), [])
+        self.assertTrue(all(i["label"] for i in tune_space("hf", "classification")))
+
+    def test_unit_conversion(self):
+        lr = {"key": "lr", "kind": "float", "low": 1e-5, "high": 1e-3, "log": True}
+        self.assertAlmostEqual(tuning.to_unit(lr, 1e-4), 0.5)
+        self.assertEqual(tuning.from_unit(lr, 0.5), 1e-4)
+        self.assertEqual((tuning.from_unit(lr, -1), tuning.from_unit(lr, 2)), (1e-5, 1e-3))      # 範囲に収める
+        self.assertEqual(tuning.from_unit(lr, 0.123), float(f"{tuning.from_unit(lr, 0.123):.3g}"))   # 有効 3 桁
+        drop = {"key": "dropout", "kind": "float", "low": 0.0, "high": 0.4}
+        self.assertAlmostEqual(tuning.to_unit(drop, 0.1), 0.25)
+        self.assertAlmostEqual(tuning.from_unit(drop, 0.25), 0.1)
+        layers = {"key": "layers", "kind": "int", "low": 1, "high": 4}
+        self.assertEqual([tuning.from_unit(layers, u) for u in (0.0, 0.24, 0.26, 0.5, 0.76, 1.0)], [1, 1, 2, 3, 4, 4])
+        for v in (1, 2, 3, 4):
+            self.assertEqual(tuning.from_unit(layers, tuning.to_unit(layers, v)), v)
+        pool = {"key": "pooling", "kind": "choice", "choices": ["cls", "mean"]}
+        self.assertEqual(tuning.to_unit(pool, "mean"), 1.0)
+
+    def test_space_grows_to_include_the_current_settings(self):
+        base = coerce_hparams("tabular", "regression", {"lr": 0.05, "d_token": 96, "layers": 6, "weight_decay": 0.0})
+        space = {i["key"]: i for i in tuning.resolve_space("tabular", "regression", None, base)}
+        self.assertEqual(space["lr"]["high"], 0.05)                       # 範囲の外の現在値を含むように広げる
+        self.assertIn(96, space["d_token"]["choices"])
+        self.assertEqual(space["layers"]["high"], 6)
+        self.assertEqual(space["weight_decay"]["low"], 1e-6)              # 対数の項目に 0 は入れられない
+        first = tuning.base_params(list(space.values()), base)
+        self.assertEqual((first["lr"], first["d_token"], first["layers"]), (0.05, 96, 6))
+        self.assertEqual(first["weight_decay"], 1e-6)                     # 0 は範囲の下限に寄せる
+        self.assertEqual(TUNE["tabular"][2]["choices"], [32, 64, 128])    # 元の定義は書き換えない
+
+    def test_ordered_choices_keep_their_order(self):
+        d = {"key": "d_token", "kind": "choice", "choices": [32, 64, 128], "ordered": True}
+        self.assertEqual([tuning.from_unit(d, tuning.to_unit(d, v)) for v in d["choices"]], d["choices"])
+        self.assertEqual([tuning.from_unit(d, u) for u in (0.0, 0.33, 0.34, 0.66, 0.67, 1.0)],
+                         [32, 32, 64, 64, 128, 128])
+        self.assertLess(tuning.to_unit(d, 32), tuning.to_unit(d, 64))     # 隣の値が近くに並ぶ
+        base = coerce_hparams("tabular", "regression", {"d_token": 96})
+        space = {i["key"]: i for i in tuning.resolve_space("tabular", "regression", None, base)}
+        self.assertEqual(space["d_token"]["choices"], [32, 64, 96, 128])  # 足した現在値も大きさの順に入る
+        for fid, items in TUNE.items():                                   # 順序つきの選択肢は小さい順
+            for item in items:
+                if item.get("ordered"):
+                    self.assertEqual(item["choices"], sorted(item["choices"]), (fid, item["key"]))
+
+    def test_only_combinations_that_divide_are_searched(self):
+        """d_model / d_token は nhead で割り切れる値だけを試す（割り切れないと学習が始まらない）。"""
+        def choices(fid, keys, **hp):
+            base = coerce_hparams(fid, "regression", hp)
+            return {i["key"]: i.get("choices") for i in tuning.resolve_space(fid, "regression", keys, base)}
+        self.assertEqual(choices("tabular", ["d_token"], nhead=8)["d_token"], [32, 64, 128])
+        self.assertEqual(choices("tabular", ["d_token"], nhead=6, d_token=96)["d_token"], [96])
+        self.assertNotIn("d_token", choices("tabular", ["d_token", "lr"], nhead=5, d_token=64))   # 使える値が無い
+        self.assertEqual(choices("scratch", ["nhead"], d_model=100)["nhead"], [2, 4])
+        self.assertEqual(choices("looped", ["d_model"], nhead=3, d_model=96)["d_model"], [96])
+        both = choices("scratch", ["d_model", "nhead"], d_model=100)       # 両方を動かすときは絞らない
+        self.assertEqual((both["d_model"], both["nhead"]), ([32, 64, 100, 128, 256], [2, 4, 8]))
+        self.assertTrue(tuning.compatible({"d_model": 64, "nhead": 8, "d_token": 32}))
+        self.assertFalse(tuning.compatible({"d_model": 100, "nhead": 8}))
+        self.assertTrue(tuning.compatible({"lr": 0.1}))
+
+
+class TestSampler(unittest.TestCase):
+    def setUp(self):
+        self.space = tuning.resolve_space("tabular", "regression", None, coerce_hparams("tabular", "regression", {}))
+
+    def test_parzen_is_a_density_on_the_unit_interval(self):
+        import random
+        est = tuning._Parzen([0.1, 0.12, 0.5, 0.9])
+        n = 4000
+        area = sum(math.exp(est.logpdf((i + 0.5) / n)) for i in range(n)) / n
+        self.assertAlmostEqual(area, 1.0, places=2)
+        rng = random.Random(0)
+        xs = [est.sample(rng) for _ in range(2000)]
+        self.assertTrue(all(0.0 <= x <= 1.0 for x in xs))
+        near = sum(1 for x in xs if abs(x - 0.11) < 0.05) / len(xs)        # 点が集まっている所からよく引く
+        far = sum(1 for x in xs if abs(x - 0.3) < 0.05) / len(xs)
+        self.assertGreater(near, far)
+        self.assertEqual(len(tuning._Parzen([]).comps), 1)                 # 観測が無くても事前分布だけで動く
+
+    def test_random_then_tpe_and_determinism(self):
+        def run(seed):
+            s = tuning.Sampler(self.space, seed=seed, n_startup=4)
+            trials, how = [], []
+            for _ in range(14):
+                p = s.suggest(trials)
+                how.append(s.last_how)
+                for item in self.space:                                   # 値は必ず範囲・選択肢の中
+                    if item["kind"] == "choice":
+                        self.assertIn(p[item["key"]], item["choices"])
+                    else:
+                        self.assertTrue(item["low"] <= p[item["key"]] <= item["high"], (item["key"], p))
+                trials.append({"params": p, "score": -rmse_of(p), "state": "done"})
+            return trials, how
+        a, how = run(3)
+        b, _ = run(3)
+        self.assertEqual([t["params"] for t in a], [t["params"] for t in b])        # 同じ seed なら同じ探索
+        self.assertNotEqual([t["params"] for t in a], [t["params"] for t in run(4)[0]])
+        self.assertEqual(how[:4], ["ランダム"] * 4)
+        self.assertEqual(set(how[4:]), {"TPE"})
+
+    def test_tpe_moves_toward_the_good_region(self):
+        """良かった試行の近くを次に試す: TPE が選ぶ学習率は、最適値（1e-3）にランダムより近い。"""
+        lr = next(i for i in self.space if i["key"] == "lr")
+        dist_tpe, dist_rand = [], []
+        for seed in range(8):
+            s = tuning.Sampler(self.space, seed=seed, n_startup=8)
+            trials = []
+            for _ in range(8):
+                p = s.random()
+                trials.append({"params": p, "score": -rmse_of(p), "state": "done"})
+            for _ in range(12):
+                p = s.suggest(trials)
+                dist_tpe.append(abs(math.log10(p["lr"]) + 3))
+                dist_rand.append(abs(math.log10(s.random()["lr"]) + 3))
+                trials.append({"params": p, "score": -rmse_of(p), "state": "done"})
+            self.assertTrue(all(lr["low"] <= t["params"]["lr"] <= lr["high"] for t in trials))
+        self.assertLess(statistics.mean(dist_tpe), statistics.mean(dist_rand) * 0.8)
+
+    def test_does_not_use_the_global_random_state(self):
+        """学習側は試行のたびに random.seed() で全体の乱数を巻き戻す。それでも毎回ちがう設定を出す。"""
+        import random
+        s = tuning.Sampler(self.space, seed=5, n_startup=3)
+        trials, seen = [], set()
+        for _ in range(10):
+            random.seed(1)
+            p = s.suggest(trials)
+            seen.add(s.key(p))
+            trials.append({"params": p, "score": -rmse_of(p), "state": "done"})
+        self.assertEqual(len(seen), 10)
+
+    def test_incompatible_combinations_are_never_suggested(self):
+        space = [{"key": "d_model", "kind": "choice", "choices": [30, 64, 100], "ordered": True},
+                 {"key": "nhead", "kind": "choice", "choices": [2, 4, 8], "ordered": True}]
+        s = tuning.Sampler(space, seed=2, n_startup=2, valid=tuning.compatible)
+        self.assertEqual(s.n_combos(), 6)                                  # 30:2 / 64:2,4,8 / 100:2,4
+        trials = []
+        for _ in range(6):
+            self.assertFalse(s.exhausted(trials))
+            p = s.suggest(trials)
+            self.assertTrue(tuning.compatible(p), p)
+            trials.append({"params": p, "score": float(p["d_model"]), "state": "done"})
+        self.assertEqual(len({s.key(t["params"]) for t in trials}), 6)     # 6 通りを重複なく
+        self.assertTrue(s.exhausted(trials))
+        self.assertIsNone(tuning.Sampler(self.space).n_combos())           # 連続値があれば数えない
+
+    def test_pruned_trials_rank_after_completed_ones(self):
+        s = tuning.Sampler(self.space, seed=1)
+        mk = lambda score, state, n=3: {"params": s.random(), "score": score, "state": state, "curve": [0] * n}  # noqa: E731
+        trials = [mk(-50, "done"), mk(-10, "pruned", 2), mk(-60, "done"), mk(-70, "done"), mk(-5, "pruned", 4)]
+        good, bad = s.split(trials)
+        self.assertEqual([t["score"] for t in good], [-50, -60])           # 途中までの値が良くても、良い組は完了から
+        self.assertEqual([t["score"] for t in bad], [-70, -5, -10])
+        only_pruned = [mk(-10, "pruned", 2), mk(-5, "pruned", 4), mk(-7, "pruned", 4)]
+        self.assertEqual([t["score"] for t in s.split(only_pruned)[0]], [-5])   # 完了が無ければ、長く進んだものから
+
+    def test_failed_trials_go_to_the_bad_group_and_no_duplicates(self):
+        s = tuning.Sampler(self.space, seed=1)
+        trials = [{"params": s.random(), "score": float(i), "state": "done"} for i in range(8)]
+        trials.append({"params": s.random(), "score": None, "state": "failed"})
+        good, bad = s.split(trials)
+        self.assertEqual([t["score"] for t in good], [7.0, 6.0])           # 上位 25%（切り上げ）
+        self.assertEqual(len(bad), 7)
+        self.assertIn(None, [t["score"] for t in bad])
+        small = [{"key": "pooling", "kind": "choice", "choices": ["cls", "mean"]},
+                 {"key": "flag", "kind": "choice", "choices": [False, True]}]
+        s2 = tuning.Sampler(small, seed=0, n_startup=1)
+        seen = []
+        for _ in range(4):                                                 # 4 通りしかない空間を重複なく回る
+            p = s2.suggest(seen)
+            self.assertNotIn(s2.key(p), {s2.key(t["params"]) for t in seen})
+            seen.append({"params": p, "score": 1.0, "state": "done"})
+        self.assertEqual(len({s2.key(t["params"]) for t in seen}), 4)
+
+
+class TestPruner(unittest.TestCase):
+    def test_median_rule(self):
+        done = [{"state": "done", "curve": [-50, -40, -30]}, {"state": "done", "curve": [-45, -35, -25]},
+                {"state": "pruned", "curve": [-80]}, {"state": "done", "curve": [-60, -50, -45]}]
+        p = tuning.MedianPruner(min_peers=4)
+        self.assertTrue(p.should_prune(1, -70, done))                      # 1 エポック目の中央値 −55 を下回る
+        self.assertFalse(p.should_prune(1, -52, done))
+        self.assertFalse(p.should_prune(2, -99, done))                     # 2 エポック目まで進んだ相手は 3 つだけ
+        self.assertTrue(tuning.MedianPruner(min_peers=3).should_prune(2, -41, done))
+        self.assertFalse(tuning.MedianPruner(min_peers=3).should_prune(2, -40, done))    # 中央値と同じなら続ける
+        self.assertFalse(tuning.MedianPruner(min_peers=4, warmup=1).should_prune(1, -999, done))
+        running = [{"state": "running", "curve": [-1]}, {"state": "failed", "curve": [-1]}] * 4
+        self.assertFalse(p.should_prune(1, -999, running))                 # 実行中・失敗は比べる相手にしない
+
+    def test_early_stopped_trials_stay_as_peers_and_small_gaps_are_kept(self):
+        # 早期終了で 2 エポックで終わった試行は、その最良を 3 エポック目以降にも引き継いで相手にする
+        done = [{"state": "done", "curve": [-50, -40]}, {"state": "done", "curve": [-45, -35]},
+                {"state": "done", "curve": [-60, -50, -45, -44]}, {"state": "done", "curve": [-30, -20]},
+                {"state": "pruned", "curve": [-90, -85]}]
+        p = tuning.MedianPruner(min_peers=4)
+        self.assertEqual([p.value_at(t, 4) for t in done], [-40, -35, -44, -20, None])   # 打ち切った試行は引き継がない
+        self.assertTrue(p.should_prune(4, -42, done))                      # 中央値は −37.5
+        self.assertFalse(p.should_prune(4, -37, done))
+        # ばらつきの範囲の差では打ち切らない
+        soft = tuning.MedianPruner(min_peers=4, margin=lambda median: 5.0)
+        self.assertFalse(soft.should_prune(4, -42, done))
+        self.assertTrue(soft.should_prune(4, -43, done))
+        # 出足の遅い設定を切らない: warmup エポックまでは判断しない
+        slow = tuning.MedianPruner(min_peers=4, warmup=2)
+        self.assertEqual([slow.should_prune(e, -999, done) for e in (1, 2, 3)], [False, False, True])
+
+
+class TestStudy(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.table = dataio.read_table_bytes((SAMPLES / "used_cars_ja.csv").read_bytes(), "used_cars_ja.csv")
+
+    def study(self, tune=None, hparams=None, spec=None, family="tabular", **fake):
+        store = Store()
+        train = FakeTrain(store, **fake)
+        req = {"family": family, "spec": spec or SPEC, "hparams": dict(hparams or BASE_HP),
+               "tune": {"n_trials": 20, **(tune or {})}}
+        job = Job("tune", {})
+        return store, train, job, req
+
+    def test_full_study_keeps_only_the_best_run(self):
+        store, train, job, req = self.study()
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        t = store.runs[res["run_id"]]["tuning"]
+        self.assertEqual(list(store.runs), [res["run_id"]])               # 残るのは最良の run だけ
+        self.assertEqual(len(store.deleted), t["n_done"] - 1)
+        self.assertEqual((t["n_run"], t["n_done"] + t["n_pruned"] + t["n_failed"]), (20, 20))
+        self.assertGreater(t["n_pruned"], 0)                               # 見込みの薄い試行は打ち切る
+        self.assertEqual(len(train.calls), 20)
+        # 試行 1 は画面の設定そのまま
+        self.assertEqual({k: train.calls[0][k] for k in ("lr", "dropout", "d_token", "layers")},
+                         {"lr": 1e-2, "dropout": 0.4, "d_token": 128, "layers": 4})
+        self.assertEqual((t["trials"][0]["how"], t["base"]["value"]), ("現在の設定", t["trials"][0]["value"]))
+        # 最良は完了した試行の中で検証指標が最小で、元の設定より良い
+        done = [x for x in t["trials"] if x["state"] == "done"]
+        self.assertEqual(t["best"]["value"], min(x["value"] for x in done))
+        self.assertLess(t["best"]["value"], t["base"]["value"])
+        self.assertEqual(res["primary_metric"]["value"], t["best"]["value"])
+        self.assertEqual(res["tuning"]["best"]["n"], t["best"]["n"])
+        self.assertEqual((t["metric"], t["higher_is_better"], t["stop_reason"]), ("rmse", False, "予定の試行を終了"))
+        # 打ち切った試行は保存していない（run を作っていない）
+        self.assertEqual(len(store.deleted) + 1, t["n_done"])
+        meta = store.runs[res["run_id"]]
+        self.assertEqual(meta["tuned"], {"trials": 20, "done": t["n_done"], "pruned": t["n_pruned"]})
+        self.assertTrue(meta["name"].endswith("（自動調整）"))
+        # エポック数は上限、早期終了は既定の我慢エポック数で各試行へ渡る。探索する値はフォームの検証を通る
+        self.assertTrue(all(c["epochs"] == 8 and c["early_stopping"] == 8 for c in train.calls))
+        for c in train.calls:
+            self.assertEqual(coerce_hparams("tabular", "regression", c), c)
+        self.assertEqual([x["how"] for x in t["trials"][:7]], ["現在の設定"] + ["ランダム"] * 6)
+        self.assertIn("TPE", {x["how"] for x in t["trials"]})
+        # 試行をまたいで同じキャッシュを渡す
+        self.assertTrue(all(c is train.caches[0] for c in train.caches) and isinstance(train.caches[0], dict))
+        # 進捗: 試行の一覧と最良、終了後のチャートは採用した run のもの
+        prog = job.progress
+        self.assertEqual((prog["pct"], prog["tuning"]["n_run"]), (100.0, 20))
+        self.assertIn(f"試行 {t['best']['n']} を採用", prog["phase"])
+        self.assertEqual((job.curves, job.step_losses), (meta["curves"], meta["step_losses"]))
+        self.assertNotIn("epoch", prog)
+
+    def test_result_is_reported_honestly(self):
+        """元の設定との比較・テストデータの指標・ばらつきの目安・範囲の端を、結果に書く。"""
+        store, train, job, req = self.study(hparams=dict(BASE_HP, early_stopping=0, lr=3e-3))
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        t = store.runs[res["run_id"]]["tuning"]
+        best = next(x for x in t["trials"] if x["n"] == t["best"]["n"])
+        self.assertEqual(t["best"]["test"], rmse_of(best["params"]) + 2.0)             # 選んだモデルのテスト指標
+        self.assertEqual(t["base"]["test"], rmse_of(t["trials"][0]["params"]) + 2.0)   # 元の設定のテスト指標
+        self.assertTrue(all("test" not in x and "_test" not in x for x in t["trials"]))  # 試行ごとには出さない
+        se = t["best"]["value"] / math.sqrt(2 * 104)
+        self.assertAlmostEqual(t["noise"]["se"], se)
+        self.assertEqual((t["noise"]["n_val"], t["noise"]["small"]), (104, False))
+        done = [x for x in t["trials"] if x["state"] == "done" and x["n"] != t["best"]["n"]]
+        self.assertEqual(t["noise"]["within"], sum(1 for x in done if abs(x["value"] - t["best"]["value"]) <= se))
+        self.assertEqual(t["base"]["within_noise"], abs(t["base"]["value"] - t["best"]["value"]) <= se)
+        # 「フォームに反映」用の値は探索が指定したもの: 早期終了は利用者の値（0）のまま、学習側が書き換えた値は使わない
+        self.assertEqual({k: t["hparams"][k] for k in t["best"]["params"]}, t["best"]["params"])
+        self.assertEqual((t["hparams"]["early_stopping"], t["hparams"]["epochs"]), (0, 8))
+        self.assertEqual(t["hparams"]["loops_eval"], 0)                    # 保存された実効値（7）ではなく、指定した 0
+        self.assertEqual((t["patience"], t["warmup"], t["prune"]), (3, 2, True))
+        self.assertTrue(t["at_cap"])                                       # 上限の 8 エポックまで改善が続いた
+        self.assertEqual(t["best"]["run_id"], res["run_id"])
+        # 検証データが少ないときの注意と、最良が範囲の端にあるときの注意
+        store, train, job, req = self.study(tune={"n_trials": 4, "params": ["layers"]}, n_val=40,
+                                            hparams=dict(BASE_HP, lr=1e-3, dropout=0.1, d_token=64, layers=4))
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        t = store.runs[res["run_id"]]["tuning"]
+        self.assertEqual((t["noise"]["n_val"], t["noise"]["small"]), (40, True))
+        self.assertEqual(t["best"]["params"]["layers"], 2)
+        self.assertEqual(t["at_edge"], [])
+        self.assertTrue(t["at_cap"])
+        self.assertEqual((t["n_run"], t["stop_reason"]), (4, "予定の試行を終了"))
+
+    def test_search_stops_when_every_combination_was_tried(self):
+        store, train, job, req = self.study(tune={"n_trials": 30, "params": ["d_token", "nhead"], "prune": False})
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        t = store.runs[res["run_id"]]["tuning"]
+        self.assertEqual((t["n_run"], t["stop_reason"]), (9, "選べる組み合わせをすべて試した"))   # 3 × 3 通り
+        self.assertEqual(len({(c["d_token"], c["nhead"]) for c in train.calls}), 9)
+
+    def test_progress_never_goes_back_and_trial_values_are_cleared(self):
+        store, train, job, req = self.study(tune={"n_trials": 6, "prune": False})
+        seen, stale = [], []
+        update = job.update
+
+        def spy(**kw):
+            update(**kw)
+            seen.append(job.progress["pct"])
+            if str(job.progress.get("phase", "")).endswith("準備中"):
+                stale.append(job.progress.get("epoch"))
+        job.update = spy
+        quiet(tuning.run_study, self.table, req, job, train, store=store)
+        self.assertEqual(seen, sorted(seen))                               # 「保存中」など pct の無い更新でも戻らない
+        self.assertEqual((seen[-1], set(stale)), (100.0, {None}))          # 次の試行に前の epoch を残さない
+        self.assertGreaterEqual(len(stale), 6)
+
+    def test_a_broken_trial_never_costs_the_best_model(self):
+        # 最良を更新したとき、前の最良の run が消せなくても、新しい最良を保ったまま最後にもう一度消す
+        store, train, job, req = self.study(tune={"n_trials": 8, "prune": False})
+        store.locked.add("run001")
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        self.assertEqual(list(store.runs), [res["run_id"]])
+        self.assertIn("run001", store.deleted)
+        self.assertTrue(any("削除できませんでした" in line for line in job.log_lines))
+
+        # 途中からモデルが読めなくなった: そこで探索をやめ、それまでの最良を残す
+        class ModelLoadError(Exception):
+            pass
+
+        def fail(n, hp):
+            if n == 4:
+                raise ModelLoadError("モデルを取得できません")
+        store, train, job, req = self.study(tune={"n_trials": 10, "prune": False}, fail=fail)
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        t = store.runs[res["run_id"]]["tuning"]
+        self.assertEqual((t["n_run"], t["n_done"], t["n_failed"]), (4, 3, 1))
+        self.assertIn("エラーで中断", t["stop_reason"])
+        self.assertEqual(list(store.runs), [res["run_id"]])
+
+        # 探索中に最良の run を消された: 黙って別の run を結果にしない
+        def wipe(n, hp):
+            if n == 3:
+                store.runs.clear()
+                raise PrepError("この設定では学習できません")
+        store, train, job, req = self.study(tune={"n_trials": 3, "prune": False}, fail=wipe)
+        with self.assertRaises(PrepError) as cm:
+            quiet(tuning.run_study, self.table, req, job, train, store=store)
+        self.assertIn("見つかりません", str(cm.exception))
+
+    def test_non_finite_values_fail_the_trial(self):
+        """学習が発散した試行（NaN / inf）は失敗として扱い、画面にも記録にも流さない。"""
+        nan = float("nan")
+        store, train, job, req = self.study(tune={"n_trials": 5, "prune": False},
+                                            record=lambda n, ep: {"val_loss": nan} if (n, ep) == (2, 3) else None,
+                                            val_extra=lambda n: {"log_loss": float("inf")} if n == 4 else None)
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        t = store.runs[res["run_id"]]["tuning"]
+        self.assertEqual([x["state"] for x in t["trials"]], ["done", "failed", "done", "failed", "done"])
+        self.assertIn("数値になりません", t["trials"][1]["reason"])
+        self.assertIn("run004", store.deleted)                             # 保存済みでも結果には使わず、消す
+        self.assertEqual(list(store.runs), [res["run_id"]])
+        import json
+        json.dumps(job.snapshot(), allow_nan=False)                        # 進捗に NaN が混ざらない
+        json.dumps(store.runs[res["run_id"]], allow_nan=False)
+
+    def test_empty_validation_split_aborts(self):
+        store, train, job, req = self.study(n_val=0)
+        with self.assertRaises(tuning.StudyAbort) as cm:
+            quiet(tuning.run_study, self.table, req, job, train, store=store)
+        self.assertIn("検証データが 0 行", str(cm.exception))
+        self.assertEqual((len(train.calls), store.runs), (1, {}))          # 学習行での評価を結果にしない
+
+    def test_selected_params_and_named_run(self):
+        store, train, job, req = self.study(tune={"n_trials": 6, "params": ["dropout", "loss"]})
+        req["name"] = "価格モデル v2"
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        meta = store.runs[res["run_id"]]
+        self.assertEqual([s["key"] for s in meta["tuning"]["space"]], ["dropout", "loss"])
+        self.assertEqual({c["lr"] for c in train.calls}, {1e-2})           # 選ばなかった項目はフォームの値のまま
+        self.assertGreater(len({c["dropout"] for c in train.calls}), 3)
+        self.assertEqual(meta["name"], "FT → 価格")                        # 名前を付けた実行には何も足さない
+
+    def test_failures_are_skipped_and_too_many_stop_the_search(self):
+        def fail_some(n, hp):
+            if n in (2, 4):
+                raise PrepError("損失が発散しました")
+        store, train, job, req = self.study(tune={"n_trials": 8, "prune": False}, fail=fail_some)
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        t = store.runs[res["run_id"]]["tuning"]
+        self.assertEqual((t["n_run"], t["n_failed"], t["n_done"]), (8, 2, 6))
+        self.assertIn("発散", t["trials"][1]["reason"])
+        self.assertIsNone(t["trials"][1]["value"])
+
+        def fail_later(n, hp):
+            if n >= 2:
+                raise ValueError("out of memory")
+        store, train, job, req = self.study(tune={"n_trials": 10}, fail=fail_later)
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        t = store.runs[res["run_id"]]["tuning"]
+        self.assertEqual((t["n_run"], t["n_failed"], t["best"]["n"]), (4, 3, 1))    # 3 回続けて失敗したらやめ、最良は残す
+        self.assertIn("続けて失敗", t["stop_reason"])
+
+        def fail_all(n, hp):
+            raise PrepError("テキスト列が必要です")
+        store, train, job, req = self.study(tune={"n_trials": 10}, fail=fail_all)
+        with self.assertRaises(PrepError) as cm:
+            quiet(tuning.run_study, self.table, req, job, train, store=store)
+        self.assertIn("テキスト列が必要です", str(cm.exception))
+        self.assertEqual(len(train.calls), 3)
+        self.assertEqual(store.runs, {})
+
+    def test_model_load_error_aborts_at_once(self):
+        class ModelLoadError(Exception):
+            pass
+
+        def fail(n, hp):
+            raise ModelLoadError("モデルを取得できません")
+        store, train, job, req = self.study(fail=fail)
+        with self.assertRaises(ModelLoadError):
+            quiet(tuning.run_study, self.table, req, job, train, store=store)
+        self.assertEqual(len(train.calls), 1)
+
+    def test_cancel_discards_everything(self):
+        store, train, job, req = self.study(tune={"n_trials": 10, "prune": False})
+        train.on_epoch = lambda n, ep: job._cancel.set() if (n, ep) == (3, 2) else None
+        with self.assertRaises(JobCancelled):
+            quiet(tuning.run_study, self.table, req, job, train, store=store)
+        self.assertEqual(store.runs, {})                                   # 中止したら途中の最良も残さない
+        self.assertEqual(len(train.calls), 3)
+
+    def test_finish_now_keeps_the_best_so_far(self):
+        store, train, job, req = self.study(tune={"n_trials": 30, "prune": False})
+        train.on_epoch = lambda n, ep: job._finish.set() if (n, ep) == (4, 2) else None
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        t = store.runs[res["run_id"]]["tuning"]
+        self.assertEqual((t["n_run"], t["n_done"], t["stop_reason"]), (4, 3, "ここまでの最良で確定"))
+        self.assertEqual(t["trials"][3]["state"], "pruned")                # 実行中だった試行はすぐやめる
+        self.assertEqual(list(store.runs), [res["run_id"]])
+        # 残せるモデルがまだ無いうちの確定: 最初の試行をそのエポックで切り上げて、それを結果にする
+        store, train, job, req = self.study(tune={"n_trials": 30})
+        train.on_epoch = lambda n, ep: job._finish.set() if (n, ep) == (1, 3) else None
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        t = store.runs[res["run_id"]]["tuning"]
+        self.assertEqual((t["n_run"], t["n_done"], t["best"]["n"], t["trials"][0]["epochs"]), (1, 1, 1, 3))
+
+    def test_time_limit(self):
+        store, train, job, req = self.study(tune={"n_trials": 50, "time_limit_min": 0.004}, sleep=0.02)
+        t0 = time.time()
+        res = quiet(tuning.run_study, self.table, req, job, train, store=store)
+        t = store.runs[res["run_id"]]["tuning"]
+        self.assertLess(time.time() - t0, 5.0)
+        self.assertEqual(t["stop_reason"], "時間の上限")
+        self.assertLess(t["n_run"], 50)
+        self.assertGreaterEqual(t["n_done"], 1)                            # 時間切れでも最初の試行は結果にする
+        self.assertEqual(t["time_limit_sec"], 0.24)
+
+    def test_rejects_what_cannot_be_tuned(self):
+        store, train, job, req = self.study(spec=dict(SPEC, split={"val": 0.0, "test": 0.2, "seed": 1}))
+        with self.assertRaises(PrepError) as cm:
+            tuning.run_study(self.table, req, job, train, store=store)
+        self.assertIn("検証データ", str(cm.exception))
+        store, train, job, req = self.study(family="baseline")
+        with self.assertRaises(PrepError):
+            tuning.run_study(self.table, req, job, train, store=store)
+        store, train, job, req = self.study(tune={"params": ["class_weight"]})    # 回帰に無い項目だけ
+        with self.assertRaises(PrepError) as cm:
+            tuning.run_study(self.table, req, job, train, store=store)
+        self.assertIn("調整する項目", str(cm.exception))
+        self.assertEqual(train.calls, [])
+
+    def test_settings_are_clamped(self):
+        self.assertEqual(tuning.tune_settings({})["n_trials"], 15)
+        s = tuning.tune_settings({"tune": {"n_trials": "9999", "time_limit_min": -5, "params": ["lr", 3], "prune": False}})
+        self.assertEqual((s["n_trials"], s["time_limit_sec"], s["params"], s["prune"]), (200, 0.0, ["lr", "3"], False))
+        s = tuning.tune_settings({"tune": {"n_trials": 1, "time_limit_min": "abc", "params": "lr"}})
+        self.assertEqual((s["n_trials"], s["time_limit_sec"], s["params"], s["prune"]), (2, 0.0, None, True))
+        self.assertEqual(tuning.tune_settings({"tune": {"n_trials": float("nan")}})["n_trials"], 15)
+
+
+class TestJobHooks(unittest.TestCase):
+    def test_reset_show_and_finish(self):
+        job = Job("tune", {})
+        job.epoch_done({"epoch": 1})
+        for i in range(5):
+            job.step_loss(i, 1.0)
+        job.update(epoch=1, loss=0.5, pct=10.0)
+        job.reset_curves()
+        self.assertEqual((job.curves, job.step_losses, job._step_every), ([], [], 1))
+        job.show_run([{"epoch": 2}], [[1, 0.1]])
+        self.assertEqual((job.curves, job.step_losses), ([{"epoch": 2}], [[1, 0.1]]))
+        self.assertEqual(job.progress, {"pct": 10.0, "phase": "待機中"})
+        self.assertFalse(job.finish_requested)
+        jm = JobManager()
+        self.assertFalse(jm.finish("nope"))
+        done = quiet(jm.start, "train", {}, lambda j: {"ok": True})        # 学習ジョブには「確定」は無い
+        self.assertFalse(jm.finish(done.id))
+
+
+if __name__ == "__main__":
+    unittest.main()

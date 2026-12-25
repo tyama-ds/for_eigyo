@@ -853,6 +853,86 @@ class TestTorchFamilies(unittest.TestCase):
         with self.assertRaises(PrepError):
             train_run(self.reviews, req, Job("t", req))
 
+    # ---- 自動チューニング（実際の学習で）
+
+    def test_auto_tuning_keeps_one_run_and_it_predicts(self):
+        from tcore import tuning
+        from tcore.engine.pipeline import train_run
+        from tcore.runs import list_runs, load_meta
+        before = {r["id"] for r in list_runs()}
+        req = {"family": "tabular", "spec": SPEC_REG, "hparams": {"epochs": 6, "early_stopping": 2, "batch_size": 64},
+               "tune": {"n_trials": 5}}
+        job = Job("tune", req)
+        res = tuning.run_study(self.cars, req, job, train_run)
+        self.assertEqual({r["id"] for r in list_runs()} - before, {res["run_id"]})      # 残る run は最良の 1 つ
+        meta = load_meta(res["run_id"])
+        t = meta["tuning"]
+        self.assertEqual((t["n_run"], t["n_done"] + t["n_pruned"] + t["n_failed"]), (5, 5))
+        self.assertGreaterEqual(t["n_done"], 1)
+        self.assertEqual(t["best"]["value"], meta["metrics"]["val"]["rmse"])            # 記録と保存したモデルが一致
+        done = [x["value"] for x in t["trials"] if x["state"] == "done"]
+        self.assertEqual(t["best"]["value"], min(done))
+        for item in t["space"]:
+            self.assertEqual(meta["hparams"][item["key"]], t["best"]["params"][item["key"]], item["key"])
+        self.assertEqual((meta["hparams"]["epochs"], meta["hparams"]["early_stopping"]), (6, 2))
+        self.assertEqual(next(r for r in list_runs() if r["id"] == res["run_id"])["tuned"]["trials"], 5)
+        self.assertEqual(job.curves, meta["curves"])                                    # チャートは採用した試行
+        p, out = self._roundtrip(res["run_id"], self.cars)
+        self.assertIsInstance(out["predictions"][0]["pred"], float)
+        # 選ばれた設定を「フォームに反映」して普通に学習し直すと、同じ結果になる（試行の順番に依らない）
+        self.assertEqual(t["hparams"]["early_stopping"], 2)
+        again, _ = self._train(self.cars, {"family": "tabular", "spec": SPEC_REG, "hparams": t["hparams"]})
+        self.assertAlmostEqual(again["metrics"]["val"]["rmse"], t["best"]["value"], delta=1e-3 * t["best"]["value"])
+        self.assertAlmostEqual(again["metrics"]["test"]["rmse"], t["best"]["test"], delta=1e-3 * t["best"]["test"])
+
+    def test_trainer_stops_at_epoch_end_when_asked(self):
+        """時間切れ・確定の要求: いまのエポックが終わったところで切り上げ、そこまでの最良を保存する。"""
+        from tcore.engine.pipeline import train_run
+        from tcore.runs import load_meta
+
+        class StopJob(Job):
+            def stop_requested(self):
+                return len(self.curves) >= 2
+        req = {"family": "tabular", "spec": SPEC_REG, "hparams": {"epochs": 10, "early_stopping": 0}}
+        job = StopJob("train", req)
+        res = train_run(self.cars, req, job)
+        meta = load_meta(res["run_id"])
+        self.assertEqual((meta["epochs_run"], len(meta["curves"])), (2, 2))
+        self.assertTrue(any("切り上げ" in line for line in job.log_lines))
+        self.assertIn(meta["best_epoch"], (1, 2))
+
+    @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
+    def test_auto_tuning_embeds_sentences_once(self):
+        """文埋め込みはヘッドの設定に依らないので、試行をまたいで 1 回だけ計算する。"""
+        from unittest import mock
+
+        import tcore.engine.pipeline as pl
+        from tcore import tuning
+        path = make_tiny_bert(self.tmp / "tiny-tune", [r[0] for r in self.cars["rows"]])
+        made = []
+
+        class Counting(pl.SentenceEmbedder):
+            def __init__(self, *a, **k):
+                made.append(1)
+                super().__init__(*a, **k)
+        req = {"family": "sbert", "model": path, "spec": SPEC_REG, "tune": {"n_trials": 3, "prune": False},
+               "hparams": {"epochs": 3, "early_stopping": 0, "max_len": 48}}
+        job = Job("tune", req)
+        with mock.patch.object(pl, "SentenceEmbedder", Counting):
+            res = tuning.run_study(self.cars, req, job, pl.train_run)
+            self.assertEqual(len(made), 1)
+            pl.train_run(self.cars, {k: v for k, v in req.items() if k != "tune"}, Job("train", req))
+            self.assertEqual(len(made), 2)                                              # 通常の学習は毎回計算する
+        self.assertEqual(sum("使い回します" in line for line in job.log_lines), 2)
+        self.assertEqual(sum("文埋め込みモデルを読み込み" in line for line in job.log_lines), 1)
+        self._roundtrip(res["run_id"], self.cars)
+        # 埋め込みを使い回した試行も、同じ設定で普通に学習し直したときと同じ結果になる
+        from tcore.runs import load_meta
+        t = load_meta(res["run_id"])["tuning"]
+        again = pl.train_run(self.cars, {"family": "sbert", "model": path, "spec": SPEC_REG,
+                                         "hparams": {**t["hparams"], "early_stopping": t["patience"]}}, Job("train", req))
+        self.assertAlmostEqual(again["metrics"]["val"]["rmse"], t["best"]["value"], delta=1e-3 * t["best"]["value"])
+
     def test_max_len_follows_model_limit(self):
         from types import SimpleNamespace as NS
 

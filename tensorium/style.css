@@ -340,6 +340,7 @@ details.adv .hp-grid { margin-top: 10px; }
 .chart canvas { width: 100%; height: 100%; display: block; }
 .chart.tall { height: 340px; }
 .chart.short { height: 200px; }
+.nowrap { white-space: nowrap; }
 .chart-title { font-size: 12.5px; font-weight: 700; color: var(--fg-2); margin: 0 0 6px; display: flex; justify-content: space-between; align-items: center; }
 .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11.5px; color: var(--fg-2); }
 .legend span { display: inline-flex; align-items: center; gap: 5px; }

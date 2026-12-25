@@ -111,8 +111,9 @@
         if (s.dash) ctx.setLineDash(s.dash); else ctx.setLineDash([]);
         ctx.beginPath(); let started = false;
         s.points.forEach((p) => { if (!isFinite(p[1])) return; const x = X(p[0]), y = Y(p[1]); if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y); });
-        ctx.stroke(); ctx.setLineDash([]);
-        if (s.dots || s.points.length < 40) {
+        if (!s.noLine) ctx.stroke();                       // noLine: 点だけを描く（試行ごとの結果など、順につなぐ意味がない系列）
+        ctx.setLineDash([]);
+        if (s.dots ?? s.points.length < 40) {             // dots を明示すればそれに従う（false なら点を描かない）
           s.points.forEach((p) => { if (!isFinite(p[1])) return; ctx.beginPath(); ctx.arc(X(p[0]), Y(p[1]), 3.5, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill(); ctx.strokeStyle = th.surface; ctx.lineWidth = 2; ctx.stroke(); });
         }
         ctx.globalAlpha = 1;

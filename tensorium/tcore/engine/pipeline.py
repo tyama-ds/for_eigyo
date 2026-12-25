@@ -1,8 +1,10 @@
 """torch 系ファミリー（hf / sbert / scratch / looped / looped_hf / tabular）の学習パイプライン。"""
 from __future__ import annotations
 
+import hashlib
 import math
 import random
+import shutil
 import time
 
 import torch
@@ -240,6 +242,10 @@ class Trainer:
                 if patience and bad >= patience:
                     job.log(f"早期終了: {patience} エポック改善なし（ベスト epoch {best_epoch}）")
                     break
+            stop = getattr(job, "stop_requested", None)     # 自動チューニング: 時間切れ・確定の要求
+            if stop is not None and stop() and epoch < epochs:
+                job.log(f"切り上げ: epoch {epoch} で学習を終了（ベスト epoch {best_epoch}）")
+                break
         if best_state is not None:
             self.model.load_state_dict(best_state)
         return {"best_epoch": best_epoch, "epochs_run": epoch, "train_seconds": round(time.time() - t0, 1)}
@@ -323,18 +329,37 @@ def build_model(bundle: dict, device: str, cfg: dict, job):
         return model, collate, None, arch, saver
 
     if fam == "sbert":
-        job.update(phase="埋め込みモデルを読み込み中", pct=2.0)
-        job.log(f"文埋め込みモデルを読み込み: {bundle['model_id']}")
-        embedder = SentenceEmbedder(bundle["model_id"], hp["max_len"], device, hp["normalize"],
-                                    hp["embed_batch"], trust, job.log)
         texts = _texts(bundle)
-        job.update(phase="テキストを埋め込み中", pct=5.0)
-        t0 = time.time()
-        emb = embedder.encode(texts, progress=lambda done, tot: job.update(
-            pct=5.0 + 25.0 * done / max(tot, 1), phase=f"テキストを埋め込み中 {done}/{tot}"))
-        job.log(f"埋め込み完了: {len(texts)} 件 / {embedder.dim} 次元 / {time.time() - t0:.1f} 秒")
-        model = FusionModel(None, embedder.dim, tab, parse_hidden(hp["head_hidden"]), n_out, hp["dropout"])
-        arch.update({"enc_dim": embedder.dim, "backend": embedder.backend})
+        # 埋め込みはヘッドの設定に依らないので、自動チューニングでは最初の試行で計算したものを使い回す
+        cache = cfg.get("_cache")
+        key = ("sbert", bundle["model_id"], hp["max_len"], hp["normalize"], len(texts),
+               hashlib.sha1("\x1f".join(texts).encode("utf-8", "replace")).hexdigest())
+        hit = cache.get(key) if isinstance(cache, dict) else None
+        if hit is not None:
+            emb, dim, backend = hit
+            job.log(f"埋め込みは前の試行のものを使い回します（{len(texts)} 件 / {dim} 次元）")
+        else:
+            job.update(phase="埋め込みモデルを読み込み中", pct=2.0)
+            job.log(f"文埋め込みモデルを読み込み: {bundle['model_id']}")
+            embedder = SentenceEmbedder(bundle["model_id"], hp["max_len"], device, hp["normalize"],
+                                        hp["embed_batch"], trust, job.log)
+            job.update(phase="テキストを埋め込み中", pct=5.0)
+            t0 = time.time()
+
+            def on_progress(done, tot):
+                job.check_cancel()                           # 行数が多いと数分かかるので、途中でも中止できるように
+                job.update(pct=5.0 + 25.0 * done / max(tot, 1), phase=f"テキストを埋め込み中 {done}/{tot}")
+            emb = embedder.encode(texts, progress=on_progress)
+            dim, backend = embedder.dim, embedder.backend
+            job.log(f"埋め込み完了: {len(texts)} 件 / {dim} 次元 / {time.time() - t0:.1f} 秒")
+            if isinstance(cache, dict):
+                cache.clear()
+                cache[key] = (emb, dim, backend)
+        # 埋め込みモデルの読み込みが乱数を進めることがある。埋め込みを使い回した試行でもヘッドの初期値が
+        # 同じになるように、ここで乱数を巻き戻す
+        set_seed(bundle["spec"]["split"]["seed"])
+        model = FusionModel(None, dim, tab, parse_hidden(hp["head_hidden"]), n_out, hp["dropout"])
+        arch.update({"enc_dim": dim, "backend": backend})
 
         def saver(d):
             torch.save(model.state_dict(), d / "model.pt")
@@ -454,7 +479,7 @@ def evaluate_loops(trainer: Trainer, bundle: dict, enc, hp: dict, job) -> dict:
 
 def train_run(table: dict, req: dict, job) -> dict:
     started = time.time()
-    cfg = load_settings()
+    cfg = dict(load_settings(), _cache=req.get("_cache"))     # _cache: 試行をまたいで使い回す計算結果
     b = prepare(table, req, job.log)
     device = resolve_device(cfg.get("device", "auto"))
     if cfg.get("num_threads"):
@@ -504,13 +529,17 @@ def train_run(table: dict, req: dict, job) -> dict:
     run_id = new_run_id()
     d = run_dir(run_id, create=True)
     job.update(phase="保存中")
-    saver(d)
-    write_json(d / "preproc.json", b["preproc"].to_dict())
-    write_json(d / "arch.json", arch)
-    extra = {"eval": evals, "curves": job.curves, "step_losses": job.step_losses, "device": device,
-             "n_params": n_params, "n_trainable": n_train, **fit_info, **loop_info}
-    meta = build_meta(b, run_id, req, extra, started)
-    save_meta(run_id, meta)
+    try:
+        saver(d)
+        write_json(d / "preproc.json", b["preproc"].to_dict())
+        write_json(d / "arch.json", arch)
+        extra = {"eval": evals, "curves": job.curves, "step_losses": job.step_losses, "device": device,
+                 "n_params": n_params, "n_trainable": n_train, **fit_info, **loop_info}
+        meta = build_meta(b, run_id, req, extra, started)
+        save_meta(run_id, meta)
+    except BaseException:                                    # 保存に失敗（ディスク不足など）: 半端なフォルダを残さない
+        shutil.rmtree(d, ignore_errors=True)
+        raise
     job.update(pct=100.0, phase="完了")
     job.log(f"保存: {run_id}（{meta['duration_sec']} 秒）")
     return {"run_id": run_id, "metrics": meta["metrics"], "primary_metric": meta["primary_metric"]}
