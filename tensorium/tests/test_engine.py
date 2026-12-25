@@ -315,6 +315,94 @@ class TestTorchFamilies(unittest.TestCase):
         self.assertEqual(idx, {0, 1, 2, 3})
 
     @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
+    def test_looped_hf_architectures(self):
+        """README に「確認済み」と書いたアーキテクチャ: 全層 1 ループで元と一致し、保存した重みを骨組みから復元できる。
+
+        入っている transformers に無いもの・torch と合わず読み込めないものは飛ばす。非対応と書いたものは断ること。
+        """
+        import copy
+
+        import torch
+        import transformers as T
+        from transformers import AutoModel
+
+        from tcore.engine.looped_hf import (
+            LoopedHFEncoder,
+            LoopError,
+            apply_looping,
+            canonical_state,
+            localize_state,
+            restore_kwargs,
+        )
+        kw = {"vocab_size": 60, "hidden_size": 32, "num_hidden_layers": 6, "num_attention_heads": 2,
+              "intermediate_size": 64, "max_position_embeddings": 64}
+        rel = {"relative_attention": True, "pos_att_type": ["p2c", "c2p"]}
+        tok = {"pad_token_id": 0, "bos_token_id": 1, "eos_token_id": 2}
+        specs = {
+            "BertConfig": kw, "RobertaConfig": {**kw, "pad_token_id": 1}, "XLMRobertaConfig": {**kw, "pad_token_id": 1},
+            "ElectraConfig": {**kw, "embedding_size": 32}, "MPNetConfig": {**kw, "pad_token_id": 1},
+            "DebertaV2Config": {**kw, **rel, "position_buckets": 16, "norm_rel_ebd": "layer_norm", "share_att_key": True},
+            "DebertaConfig": {**kw, **rel, "max_relative_positions": 16},
+            "DistilBertConfig": {"vocab_size": 60, "dim": 32, "n_layers": 6, "n_heads": 2, "hidden_dim": 64,
+                                 "max_position_embeddings": 64},
+            "LukeConfig": {**kw, "entity_vocab_size": 10, "entity_emb_size": 16, "pad_token_id": 1},
+            "MobileBertConfig": {**kw, "embedding_size": 16, "intra_bottleneck_size": 16},
+            "ConvBertConfig": {**kw, "embedding_size": 32}, "RoFormerConfig": {**kw, "embedding_size": 32},
+            "ModernBertConfig": {**kw, **tok, "global_attn_every_n_layers": 3, "local_attention": 8,
+                                 "cls_token_id": 1, "sep_token_id": 2},
+            "EuroBertConfig": {**kw, **tok}, "NomicBertConfig": kw,
+            "LongformerConfig": {**kw, "attention_window": [4] * 6, "pad_token_id": 1},
+        }
+        batch = self._tiny_batch()
+
+        def build(name, args):
+            cls = getattr(T, name, None)
+            if cls is None:
+                return None
+            try:
+                torch.manual_seed(0)
+                return AutoModel.from_config(cls(**args)).eval()
+            except (AttributeError, ImportError, ValueError):
+                return None
+
+        tested = []
+        for name, args in specs.items():
+            base = build(name, args)
+            if base is None:
+                continue
+            with self.subTest(arch=name), torch.no_grad():
+                ref = base(**batch).last_hidden_state[:, 0]
+                for layout in ("deepen", "compress"):
+                    m = copy.deepcopy(base)
+                    ctrl, info = apply_looping(m, layout=layout, loops=1 if layout == "deepen" else 0)
+                    enc = LoopedHFEncoder(m, ctrl, info).eval()
+                    out = enc(batch)
+                    if layout == "deepen":
+                        self.assertTrue(torch.allclose(out, ref, atol=1e-5), "1 ループで元のモデルと一致しない")
+                    else:
+                        self.assertEqual((info["unique_layers"], ctrl.loops), (4, 2))
+                    m2 = build(name, args)
+                    c2, i2 = apply_looping(m2, **restore_kwargs({**info, "state_layout": "canonical"},
+                                                                {"loops_eval": ctrl.loops_eval}))
+                    enc2 = LoopedHFEncoder(m2, c2, i2).eval()
+                    enc2.load_state_dict(localize_state(canonical_state(enc.state_dict(), info, "model."), i2, "model."))
+                    self.assertTrue(torch.allclose(enc2(batch), out, atol=1e-6), "復元後に出力が変わる")
+            tested.append(name)
+        self.assertGreaterEqual(len(tested), 8, tested)
+        refused = {
+            "XLMConfig": {"vocab_size": 60, "emb_dim": 32, "n_layers": 4, "n_heads": 2, "max_position_embeddings": 64},
+            "GPT2Config": {"vocab_size": 60, "n_embd": 32, "n_layer": 4, "n_head": 2, "n_positions": 64},
+            "SqueezeBertConfig": {**kw, "embedding_size": 32, "q_groups": 1, "k_groups": 1, "v_groups": 1,
+                                  "post_attention_groups": 1, "intermediate_groups": 1, "output_groups": 1},
+        }
+        for name, args in refused.items():
+            base = build(name, args)
+            if base is None:
+                continue
+            with self.subTest(refused=name), self.assertRaises(LoopError):
+                apply_looping(base, layout="deepen")
+
+    @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
     def test_looped_hf_saved_weights_do_not_depend_on_mode(self):
         """保存する重みは差し替え方に依らない並び。block で学習した重みを sequence で（その逆も）読み込める。
 
@@ -428,6 +516,8 @@ class TestTorchFamilies(unittest.TestCase):
                 self.assertTrue(torch.allclose(enc.eval()(batch), enc0.eval()(batch), atol=1e-6), mode)
                 ctrl.inj_gate.fill_(0.5)
                 self.assertFalse(torch.allclose(enc(batch), enc0(batch), atol=1e-4), mode)
+                # 注入は 2 回目以降のループだけ: ゲートが 0 でなくても 1 ループなら注入なしと同じ
+                self.assertTrue(torch.allclose(enc({**batch, "loops": 1}), enc0({**batch, "loops": 1}), atol=1e-6), mode)
             enc.train()
             (enc(batch) * w).pow(2).sum().backward()
             self.assertGreater(float(ctrl.inj_gate.grad.abs()), 0.0, mode)
@@ -462,6 +552,18 @@ class TestTorchFamilies(unittest.TestCase):
         self.assertFalse(any(p.requires_grad for p in m.embeddings.parameters()))
         self.assertFalse(any(p.requires_grad for layer in layers[:2] for p in layer.parameters()))
         self.assertTrue(all(p.requires_grad for layer in layers[2:] for p in layer.parameters()))
+        m = AutoModel.from_config(cfg)
+        ctrl, info = apply_looping(m, 2, 1, 1)
+        LoopedHFEncoder(m, ctrl, info, freeze="embeddings")                 # 埋め込みだけ凍結: 層はすべて学習対象
+        self.assertFalse(any(p.requires_grad for p in m.embeddings.parameters()))
+        self.assertTrue(all(p.requires_grad for p in m.encoder.parameters()))
+        # 層が少なくて減らせないモデルで「軽くする」を選ぶと注意を出す
+        from transformers import BertConfig
+        two = AutoModel.from_config(BertConfig(vocab_size=60, hidden_size=32, num_hidden_layers=2, num_attention_heads=2,
+                                               intermediate_size=64, max_position_embeddings=64))
+        ctrl, info = apply_looping(two, layout="compress")
+        self.assertEqual((info["unique_layers"], info["n_layers"]), (2, 2))
+        self.assertIn("層は減りません", info["note"])
         # エンコーダ・デコーダ型は断る
         from transformers import T5Config
         t5 = AutoModel.from_config(T5Config(vocab_size=60, d_model=32, d_kv=16, d_ff=64, num_layers=2, num_heads=2))
@@ -529,6 +631,40 @@ class TestTorchFamilies(unittest.TestCase):
                     h = layer(h, scale=0.5 + i if self.by_position else 1.0)
                 return SimpleNamespace(last_hidden_state=h)
 
+        class AfterFirst(Toy):
+            """リストの先頭の要素の直後に、もう 1 つ処理をはさむエンコーダ（DeBERTa-v2 の畳み込みと同じ形）。"""
+
+            def forward(self, input_ids, attention_mask=None):
+                h = self.emb(input_ids)
+                for i, layer in enumerate(self.layers):
+                    h = layer(h)
+                    if i == 0:
+                        h = h * 0.5
+                return SimpleNamespace(last_hidden_state=h)
+
+        class Twice(Toy):
+            """層のリストを 2 周するエンコーダ: 各層が 1 回ずつ呼ばれるという前提が成り立たない。"""
+
+            def forward(self, input_ids, attention_mask=None):
+                h = self.emb(input_ids)
+                for _ in range(2):
+                    for layer in self.layers:
+                        h = layer(h)
+                return SimpleNamespace(last_hidden_state=h)
+
+        torch.manual_seed(5)
+        af = AfterFirst(by_position=False)
+        with torch.no_grad():
+            ref_af = af(**batch).last_hidden_state
+        ctrl, info = apply_looping(af, 0, 2, 2, loops=1)                    # prelude なし: block だと処理の位置がずれる
+        self.assertEqual(info["mode"], "sequence")
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(af(**batch).last_hidden_state, ref_af, atol=1e-6))
+        with self.assertRaises(LoopError):
+            apply_looping(AfterFirst(by_position=False), 0, 2, 2, loops=1, mode="block")
+        with self.assertRaises(LoopError) as cm:                            # 呼び出し回数の確認で断る
+            apply_looping(Twice(by_position=False), layout="deepen")
+        self.assertIn("1 回ずつ", str(cm.exception))
         ok = Toy(by_position=False)
         ctrl, info = apply_looping(ok, layout="compress")                   # 位置に依らないモデルはそのまま通る
         self.assertEqual((info["prelude"], info["core"], info["coda"]), (0, 2, 0))
@@ -683,7 +819,7 @@ class TestTorchFamilies(unittest.TestCase):
         # 注入ゲートは 0 から動く。事前学習済みの重みとは別の、学習率の高いグループで学習される
         from tcore.engine.pipeline import FAST_LR, param_groups
         gate = float(torch.load(d / "model.pt", map_location="cpu")["encoder.loop.inj_gate"])
-        self.assertNotEqual(gate, 0.0)
+        self.assertGreater(abs(gate), 5e-4)       # 学習率 1e-5 のままでは届かない大きさ（高い学習率のグループで学習されている）
         groups = param_groups(p2.model, 1e-5)
         self.assertEqual(len(groups), 2)
         self.assertEqual((len(groups[1]["params"]), groups[1]["lr"], groups[1]["weight_decay"]), (1, FAST_LR, 0.0))
@@ -694,6 +830,15 @@ class TestTorchFamilies(unittest.TestCase):
                 "hparams": {"epochs": 1, "batch_size": 32, "lr": 1e-3, "max_len": 48, "early_stopping": 0}}
         res2, _ = self._train(self.reviews, req2)
         meta2 = load_meta(res2["run_id"])
+        self.assertEqual(meta2["n_trainable"], meta2["n_params"])           # 既定は全体を微調整
+        # 凍結の指定が学習に反映される（学習対象のパラメータが減る。prelude まで凍結するとさらに減る）
+        trainable = {}
+        for part in ("embeddings", "prelude"):
+            req3 = dict(req2, hparams=dict(req2["hparams"], freeze=part))
+            res3, _ = self._train(self.reviews, req3)
+            trainable[part] = load_meta(res3["run_id"])["n_trainable"]
+        self.assertLess(trainable["prelude"], trainable["embeddings"])
+        self.assertLess(trainable["embeddings"], meta2["n_params"])
         a2 = meta2["loop_arch"]
         self.assertEqual((a2["layout"], a2["prelude"], a2["core"], a2["coda"], a2["unique_layers"]), ("deepen", 1, 2, 1, 4))
         self.assertEqual((meta2["loops_train"], meta2["hparams"]["loops"], meta2["hparams"]["loops_min"]), (2, 2, 1))
@@ -707,6 +852,21 @@ class TestTorchFamilies(unittest.TestCase):
         req = {"family": "looped_hf", "spec": SPEC_CLS, "hparams": {"epochs": 1}}
         with self.assertRaises(PrepError):
             train_run(self.reviews, req, Job("t", req))
+
+    def test_max_len_follows_model_limit(self):
+        from types import SimpleNamespace as NS
+
+        from tcore.engine.text import effective_max_len
+        declared, unlimited = NS(model_max_length=512), NS(model_max_length=int(1e30))
+        bert = NS(max_position_embeddings=512, position_embedding_type="absolute")
+        self.assertEqual(effective_max_len(declared, 4000, bert), 512)      # トークナイザが宣言する上限
+        self.assertEqual(effective_max_len(declared, 128, bert), 128)
+        self.assertEqual(effective_max_len(unlimited, 4000, bert), 510)     # 宣言が無ければ位置埋め込み数 − 2
+        self.assertEqual(effective_max_len(unlimited, 4000, NS(max_position_embeddings=512)), 510)
+        relative = NS(max_position_embeddings=512, position_biased_input=False)
+        self.assertEqual(effective_max_len(unlimited, 4000, relative), 4000)  # 相対位置だけのモデルは切らない
+        self.assertEqual(effective_max_len(unlimited, 4000, None), 4000)
+        self.assertEqual(effective_max_len(NS(), 300, NS()), 300)
 
     def test_model_load_error_is_explained(self):
         from tcore.engine.pipeline import train_run

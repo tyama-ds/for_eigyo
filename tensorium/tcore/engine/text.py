@@ -63,14 +63,22 @@ def load_hf_skeleton(model_dir: str, trust_remote_code: bool = False):
         raise ModelLoadError(explain_load_error(e, model_dir)) from e
 
 
-def effective_max_len(tokenizer, max_len: int) -> int:
-    """最大トークン長を、トークナイザが宣言するモデルの上限（model_max_length）までに収める。
+def effective_max_len(tokenizer, max_len: int, config=None) -> int:
+    """最大トークン長をモデルの上限までに収める。
 
-    上限が無いモデル（相対位置のモデルなど。巨大な値が入っている）はそのまま。
+    1. トークナイザが上限（model_max_length）を宣言していればそれに従う
+    2. 宣言が無く（巨大な値が入っている）、絶対位置の埋め込みを使うモデルなら、位置埋め込み数 − 2
+       （RoBERTa 系は先頭の 2 つをパディング用に使うため。BERT 系でも安全側）
+    3. 相対位置だけのモデル（position_biased_input = False の DeBERTa など）は切らない
     """
     limit = getattr(tokenizer, "model_max_length", None)
     if isinstance(limit, int) and 0 < limit < 1_000_000:
         return min(int(max_len), limit)
+    max_pos = getattr(config, "max_position_embeddings", None)
+    absolute = ((getattr(config, "position_embedding_type", None) or "absolute") == "absolute"
+                and getattr(config, "position_biased_input", True))
+    if isinstance(max_pos, int) and max_pos > 8 and absolute:
+        return min(int(max_len), max_pos - 2)
     return int(max_len)
 
 

@@ -485,13 +485,14 @@
     return `prelude ${a.prelude} → コア ${a.core} × ${a.loops} → coda ${a.coda}`;
   }
   function loopArchTitle(a) {
-    if (a.kind === "albert") return `元の深さ ${a.natural_loops} ループ。${a.note || ""}`;
+    if (a.kind === "albert") return `元のモデルは ${a.natural_loops} ループ。${a.note || ""}`;
     const nums = (xs) => xs.map((i) => i + 1).join("・");
     let core;
     if (a.core_init === "average" && a.core_groups) core = "コアは " + a.core_groups.map((g) => `元の第 ${nums(g)} 層の平均`).join(" と ");
     else if (a.core_init === "kept") core = `コアは元の第 ${nums(a.core_src)} 層をそのまま使用`;
     else core = `コアは元の第 ${nums(a.core_src)} 層` + ({ stepwise: "（中間の層から等間隔に選択）", contiguous: "（中間の先頭側）", late: "（中間の末尾側）" }[a.core_init] || "");
-    return `元 ${a.n_layers} 層のうち固有の層は ${a.unique_layers} 層。${core}。元と同じ深さになるのは ${a.natural_loops} ループ`;
+    const depth = a.prelude + a.core * a.natural_loops + a.coda;
+    return `元 ${a.n_layers} 層のうち固有の層は ${a.unique_layers} 層。${core}。元の深さ以上になるのは ${a.natural_loops} ループ（実効 ${depth} 層）`;
   }
   function metricTile(k, v, t, best) { return `<div class="metric ${best ? "best" : ""}"><div class="k">${k}</div><div class="v">${v}</div><div class="t">${t}</div></div>`; }
   function renderEval(meta) {

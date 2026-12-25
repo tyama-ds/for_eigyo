@@ -533,6 +533,8 @@ def apply_looping(model: nn.Module, prelude: int = 2, core: int = 2, coda: int =
         core_layers = [all_layers[i] for i in src]
     natural = max(1, -(-m // k))                         # ceil(M / k): 元と同じ深さになるループ回数
     ctrl = LoopControl(int(loops) or max(2, natural), loops_min, loops_eval, backprop_loops, injection)
+    if layout == "compress" and p + k + c == n and core_src is None:
+        note = f"{note} このモデルは {n} 層しかないため、「軽くする」構成でも層は減りません".strip()
     if k == 1 and n > 1 and core_src is None:
         warn = "コアが 1 層だけのループは事前学習済みの重みでは崩れやすいと報告されています（2 層以上のコアを推奨）"
         note = f"{note} {warn}".strip()

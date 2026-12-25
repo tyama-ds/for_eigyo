@@ -251,9 +251,9 @@ def _texts(bundle):
     return [e["text"] for e in bundle["examples"]]
 
 
-def _fit_max_len(tok, max_len: int, job) -> int:
+def _fit_max_len(tok, config, max_len: int, job) -> int:
     """最大トークン長をモデルの上限に合わせる（hf / looped_hf 共通。同じ設定なら同じ入力になる）。"""
-    fitted = effective_max_len(tok, max_len)
+    fitted = effective_max_len(tok, max_len, config)
     if fitted != int(max_len):
         job.log(f"最大トークン長をモデルの上限に合わせて {fitted} にしました")
     return fitted
@@ -276,7 +276,7 @@ def build_model(bundle: dict, device: str, cfg: dict, job):
         base = load_hf_model(bundle["model_id"], trust)
         enc = HFEncoder(base, hp["pooling"], hp["freeze_encoder"])
         model = FusionModel(enc, enc.out_dim, tab, parse_hidden(hp["head_hidden"]), n_out, hp["dropout"])
-        hp["max_len"] = _fit_max_len(tok, hp["max_len"], job)
+        hp["max_len"] = _fit_max_len(tok, base.config, hp["max_len"], job)
         collate = HFCollate(tok, hp["max_len"], device)
         arch.update({"enc_dim": enc.out_dim, "pooling": hp["pooling"]})
 
@@ -308,7 +308,7 @@ def build_model(bundle: dict, device: str, cfg: dict, job):
             job.log("注意: 入力注入なしで truncated backprop を使うと、"
                     "勾配が届かない prelude と埋め込みは更新されません")
         model = FusionModel(enc, enc.out_dim, tab, parse_hidden(hp["head_hidden"]), n_out, hp["dropout"])
-        hp["max_len"] = _fit_max_len(tok, hp["max_len"], job)          # 通常の FT と同じ規則で切り詰める
+        hp["max_len"] = _fit_max_len(tok, base.config, hp["max_len"], job)   # 通常の FT と同じ規則で切り詰める
         collate = HFCollate(tok, hp["max_len"], device)
         arch.update({"enc_dim": enc.out_dim, "pooling": hp["pooling"], "looped": True,
                      "loop": {**info, "state_layout": "canonical"}})
