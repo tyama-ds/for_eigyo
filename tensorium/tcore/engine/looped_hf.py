@@ -193,6 +193,7 @@ class LoopControl(nn.Module):
         self.injection = injection if injection in ("none", "gate") else "none"
         self.inj_gate = nn.Parameter(torch.zeros(())) if self.injection == "gate" else None
         self.last_loops = self.loops
+        self.prelude_layers: tuple = ()                   # apply_looping が入れる（凍結用の参照）
         self._rng = random.Random(0)
 
     @property
@@ -344,8 +345,8 @@ class LoopedLayers(nn.ModuleList):
 class _NoHeadMask(list):
     """どの層番号を引いても None を返すヘッドマスク（層の数がループで増えても足りなくならない）。"""
 
-    def __getitem__(self, _index):
-        return None
+    def __getitem__(self, index):
+        return self if isinstance(index, slice) else None
 
 
 def _patch_head_mask(model: nn.Module, on: bool) -> None:
@@ -376,17 +377,36 @@ def _install(model: nn.Module, parent: nn.Module, name: str, prelude: list, core
 
 
 def _dummy_batch(model: nn.Module) -> dict:
-    """自己検証用の小さな入力（2 行。2 行目は後半がパディングで、注意マスクが効く）。"""
+    """自己検証用の入力（2 行。2 行目は後半がパディングで、注意マスクが効く）。
+
+    層ごとに違う注意マスク（局所注意の窓など）を見分けられるよう、窓より長い系列にする。
+    トークンは語彙の中で順に変え、モデルと同じデバイスに置く。
+    """
     cfg = model.config
     vocab = int(getattr(cfg, "vocab_size", 0) or 8)
     pad = getattr(cfg, "pad_token_id", None)
     pad = pad if isinstance(pad, int) and 0 <= pad < vocab else 0
-    tok = next((t for t in (5, 6, 4, 3, 2, 1) if t < vocab and t != pad), 0)
-    ids = torch.full((2, 8), tok, dtype=torch.long)
+    length = max(64, int(getattr(cfg, "local_attention", 0) or 0) + 16)
+    max_pos = getattr(cfg, "max_position_embeddings", None)
+    if isinstance(max_pos, int) and max_pos > 0:
+        length = min(length, max_pos - 2)
+    length = max(length, 4)
+    usable = [t for t in range(min(vocab, 64)) if t != pad] or [0]
+    row = torch.tensor([usable[i % len(usable)] for i in range(length)], dtype=torch.long)
+    ids = torch.stack([row, row.flip(0)])
     mask = torch.ones_like(ids)
-    ids[1, 4:] = pad
-    mask[1, 4:] = 0
-    return {"input_ids": ids, "attention_mask": mask}
+    ids[1, length // 2:] = pad
+    mask[1, length // 2:] = 0
+    try:
+        device = next(model.parameters()).device
+    except StopIteration:
+        device = torch.device("cpu")
+    return {"input_ids": ids.to(device), "attention_mask": mask.to(device)}
+
+
+def _attention_state(model: nn.Module):
+    """入力の長さで切り替わるモデル設定（BigBird の attention_type など）。検証で変わっていないかを見る。"""
+    return (getattr(model, "attention_type", None), getattr(getattr(model, "config", None), "attention_type", None))
 
 
 def _probe(model: nn.Module, layers: list[nn.Module], batch: dict, ctrl: LoopControl | None = None,
@@ -465,12 +485,12 @@ def _verify(model: nn.Module, parent: nn.Module, name: str, pre: list, region: l
 def apply_looping(model: nn.Module, prelude: int = 2, core: int = 2, coda: int = 2, loops: int = 0,
                   loops_min: int = 0, loops_eval: int = 0, backprop_loops: int = 0, injection: str = "none",
                   core_init: str = "stepwise", core_src: list[int] | None = None, mode: str | None = None,
-                  layout: str = "custom"):
+                  layout: str = "custom", prefer: str | None = None):
     """model の層リストをループ構造に差し替える（破壊的）。→ (LoopControl, info)
 
     loops = 0 は自動: 元のモデルと同じ深さになる回数（全層を残す構成では 2 回）。
-    core_src / mode を渡すと、その層番号と差し替え方を使う（保存した run の復元用。重みは後から state_dict で入る）。
-    info は保存・表示用の辞書。
+    core_src を渡すと、その層番号をコアの構造として使う（保存した run の復元用。重みは後から state_dict で入る）。
+    mode は差し替え方を固定、prefer は最初に試す差し替え方（だめなら他方）。info は保存・表示用の辞書。
     """
     if core_init not in CORE_INITS:
         core_init = "stepwise"
@@ -479,6 +499,7 @@ def apply_looping(model: nn.Module, prelude: int = 2, core: int = 2, coda: int =
     if is_albert(model):
         return _apply_albert(model, loops, loops_min, loops_eval, backprop_loops, injection)
     parent, name, layers = find_layer_list(model)
+    list_path = next((path for path, mod in model.named_modules() if mod is layers), name)
     all_layers = list(layers)
     n = len(all_layers)
     p, k, c = layout_partition(n, layout, prelude, core, coda)
@@ -520,9 +541,15 @@ def apply_looping(model: nn.Module, prelude: int = 2, core: int = 2, coda: int =
     r_check = min(MAX_LOOPS, loop_eval_max(ctrl.loops))   # ループ回数の曲線で使う範囲まで確かめる
     errors = []
     chosen = None
+    unsupported = "入力の長さで注意の方式を切り替えるモデル（BigBird など）のループ化には対応していません"
+    if hasattr(model, "set_attention_type"):             # 短い入力が来ると全層の注意方式を恒久的に切り替える
+        raise LoopError(unsupported)
     try:
         batch = _dummy_batch(model)
+        before = _attention_state(model)
         ref_out, ref_calls = _probe(model, all_layers, batch)
+        if _attention_state(model) != before:            # 検証の入力でモデルの設定が変わった
+            raise LoopError(unsupported)
         if any(len(v) != 1 for v in ref_calls.values()):
             raise LoopError("層の並びを特定できませんでした（各層が 1 回ずつ呼ばれていません）")
         sig = {key: v[0] for key, v in ref_calls.items()}
@@ -530,7 +557,11 @@ def apply_looping(model: nn.Module, prelude: int = 2, core: int = 2, coda: int =
         raise
     except Exception as e:  # noqa: BLE001
         raise LoopError(f"このモデルは検証用の入力を処理できませんでした（{type(e).__name__}: {str(e)[:160]}）") from e
-    for cand in ([mode] if mode in MODES else MODES):
+    if mode in MODES:
+        candidates = [mode]
+    else:
+        candidates = ([prefer] if prefer in MODES else []) + [x for x in MODES if x != prefer]
+    for cand in candidates:
         try:
             _verify(model, parent, name, pre, region, core_layers, origin, post, ctrl, cand, batch, ref_out, sig,
                     r_check)
@@ -542,7 +573,9 @@ def apply_looping(model: nn.Module, prelude: int = 2, core: int = 2, coda: int =
         setattr(parent, name, nn.ModuleList(all_layers))  # 元に戻す
         _patch_head_mask(model, False)
         raise LoopError("このモデルはループ化できませんでした（" + " / ".join(errors) + "）")
-    info = {"kind": "layers", "mode": chosen, "layout": layout, "n_layers": n, "prelude": p, "core": k, "coda": c,
+    ctrl.prelude_layers = tuple(pre)                      # 凍結用（タプルなのでモジュールとしては登録されない）
+    info = {"kind": "layers", "mode": chosen, "list_path": list_path, "layout": layout, "n_layers": n,
+            "prelude": p, "core": k, "coda": c,
             "core_src": src, "core_groups": groups or [[i] for i in src],
             "core_init": core_init if m > k else "kept", "natural_loops": natural,
             "loops": ctrl.loops, "loops_min": ctrl.loops_min, "injection": ctrl.injection,
@@ -560,6 +593,7 @@ def _apply_albert(model: nn.Module, loops: int, loops_min: int, loops_eval: int,
                         "ループ化には対応していません")
     natural = int(enc.config.num_hidden_layers)
     ctrl = LoopControl(int(loops) or natural, loops_min, loops_eval, backprop_loops, injection)
+    orig_groups, orig_config = enc.albert_layer_groups, enc.config
     try:
         batch = _dummy_batch(model)
         ref_out, _ = _probe(model, groups, batch)
@@ -567,15 +601,19 @@ def _apply_albert(model: nn.Module, loops: int, loops_min: int, loops_eval: int,
         enc.config = copy.copy(enc.config)               # エンコーダ側だけ「1 回呼ぶ」設定に（model.config は元のまま）
         enc.config.num_hidden_layers = 1
         enc.config.num_hidden_groups = 1
+        _patch_head_mask(model, True)                    # transformers 4 系: 層グループ内の層数ぶんのヘッドマスクが要る
         out, calls = _probe(model, groups, batch, ctrl, natural)
         if len(calls[id(groups[0])]) != natural or not _close(out, ref_out):
             raise LoopError("元の層数ぶんループしても元のモデルと出力が一致しません")
-    except LoopError:
-        raise
     except Exception as e:  # noqa: BLE001
+        enc.albert_layer_groups, enc.config = orig_groups, orig_config   # 失敗したら元の構造に戻す
+        _patch_head_mask(model, False)
+        if isinstance(e, LoopError):
+            raise
         raise LoopError(f"この ALBERT はループ化できませんでした（{type(e).__name__}: {str(e)[:160]}）") from e
     inner = int(getattr(model.config, "inner_group_num", 1) or 1)
-    info = {"kind": "albert", "mode": "block", "layout": "albert", "n_layers": natural, "prelude": 0, "core": inner,
+    info = {"kind": "albert", "mode": "block", "list_path": "", "layout": "albert", "n_layers": natural,
+            "prelude": 0, "core": inner,
             "coda": 0, "core_src": [0], "core_groups": [[0]], "core_init": "shared", "natural_loops": natural,
             "loops": ctrl.loops,
             "loops_min": ctrl.loops_min, "injection": ctrl.injection, "unique_layers": inner,
@@ -604,9 +642,8 @@ class LoopedHFEncoder(nn.Module):
             emb = self.model.get_input_embeddings()
         for p in emb.parameters():
             p.requires_grad_(False)
-        if with_prelude and self.info.get("kind") == "layers":
-            _, _, layers = find_layer_list(self.model)
-            for layer in list(layers._modules.values())[: self.info["prelude"]]:
+        if with_prelude:
+            for layer in self.loop.prelude_layers:
                 for p in layer.parameters():
                     p.requires_grad_(False)
 
@@ -672,8 +709,56 @@ def restore_kwargs(info: dict, hp: dict) -> dict:
         "coda": int(info["coda"]), "loops": int(info["loops"]), "loops_min": int(info.get("loops_min", 0) or 0),
         "loops_eval": int(hp.get("loops_eval", 0) or 0), "backprop_loops": 0,
         "injection": info.get("injection", "none"), "core_init": "contiguous", "layout": "custom",
-        "core_src": list(info["core_src"]) if layered else None, "mode": info.get("mode") if layered else None,
+        "core_src": list(info["core_src"]) if layered else None,
+        # 重みが方式に依らない並びで保存されていれば、保存時の方式を先に試し、だめなら他方（transformers の版が
+        # 変わると使える方式が変わることがある）。古い保存形式は保存時の方式でしか読めない
+        "prefer": info.get("mode") if layered else None,
+        "mode": info.get("mode") if (layered and info.get("state_layout") != "canonical") else None,
     }
+
+
+def _remap_state(state: dict, info: dict, prefix: str, to_block: bool) -> dict:
+    """層リストの重みキーを、方式に依らない並び（層番号 0..p+k+c-1）と block の並びの間で付け替える。
+
+    block は [prelude..., LoopBlock(core), coda...] なので、コアは <p>.layers.<j>、coda は p+1+i 番になる。
+    """
+    if info.get("kind") != "layers":
+        return state
+    head = prefix + info["list_path"] + "."
+    p, k = int(info["prelude"]), len(info["core_src"])
+    out = {}
+    for key, value in state.items():
+        if not key.startswith(head):
+            out[key] = value
+            continue
+        idx, _, tail = key[len(head):].partition(".")
+        i = int(idx)
+        if to_block:
+            if i < p:
+                new = f"{i}.{tail}"
+            elif i < p + k:
+                new = f"{p}.layers.{i - p}.{tail}"
+            else:
+                new = f"{i - k + 1}.{tail}"
+        elif i < p:
+            new = f"{i}.{tail}"
+        elif i == p:
+            j, _, rest = tail[len("layers."):].partition(".")
+            new = f"{p + int(j)}.{rest}"
+        else:
+            new = f"{i - 1 + k}.{tail}"
+        out[head + new] = value
+    return out
+
+
+def canonical_state(state: dict, info: dict, prefix: str = "") -> dict:
+    """保存用: 重みキーを差し替え方（block / sequence）に依らない並びにする。prefix は model までのキー接頭辞。"""
+    return _remap_state(state, info, prefix, to_block=False) if info.get("mode") == "block" else state
+
+
+def localize_state(state: dict, info: dict, prefix: str = "") -> dict:
+    """読み込み用: canonical_state の並びを、いま組み込まれている差し替え方の並びに直す。"""
+    return _remap_state(state, info, prefix, to_block=True) if info.get("mode") == "block" else state
 
 
 def describe(info: dict) -> str:

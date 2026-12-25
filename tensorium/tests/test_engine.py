@@ -315,6 +315,49 @@ class TestTorchFamilies(unittest.TestCase):
         self.assertEqual(idx, {0, 1, 2, 3})
 
     @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
+    def test_looped_hf_saved_weights_do_not_depend_on_mode(self):
+        """保存する重みは差し替え方に依らない並び。block で学習した重みを sequence で（その逆も）読み込める。
+
+        transformers の版が変わると使える差し替え方が変わるモデルがあるため（ModernBERT は 4 系 block / 5 系 sequence）。
+        """
+        import torch
+        from transformers import AutoModel
+
+        from tcore.engine.looped_hf import (
+            LoopedHFEncoder,
+            apply_looping,
+            canonical_state,
+            localize_state,
+            restore_kwargs,
+        )
+        batch = self._tiny_batch()
+        cfg = self._tiny_cfg("bert")
+        for src_mode, dst_mode in (("block", "sequence"), ("sequence", "block")):
+            torch.manual_seed(3)
+            m = AutoModel.from_config(cfg)
+            ctrl, info = apply_looping(m, 1, 2, 2, loops=3, core_init="average", injection="gate", mode=src_mode)
+            enc = LoopedHFEncoder(m, ctrl, info).eval()
+            with torch.no_grad():
+                ctrl.inj_gate.fill_(0.3)
+                want = enc(batch)
+            saved = canonical_state(enc.state_dict(), info, "model.")
+            layer_keys = [k for k in saved if k.startswith("model.encoder.layer.")]
+            self.assertEqual({int(k.split(".")[3]) for k in layer_keys}, {0, 1, 2, 3, 4})   # prelude 1 + コア 2 + coda 2
+            self.assertFalse(any(".layers." in k for k in layer_keys))
+            self.assertEqual(len(saved), len(enc.state_dict()))
+            # 保存時と違う方式で組み込んだモデルに読み込む
+            m2 = AutoModel.from_config(cfg)
+            kw = restore_kwargs({**info, "state_layout": "canonical"}, {"loops_eval": 3})
+            self.assertEqual((kw["mode"], kw["prefer"]), (None, src_mode))
+            c2, i2 = apply_looping(m2, **{**kw, "mode": dst_mode})
+            enc2 = LoopedHFEncoder(m2, c2, i2).eval()
+            enc2.load_state_dict(localize_state(saved, i2, "model."))
+            with torch.no_grad():
+                self.assertTrue(torch.allclose(enc2(batch), want, atol=1e-6), f"{src_mode} → {dst_mode}")
+        # 古い保存形式（並びが方式ごと）は保存時の方式に固定して読む
+        self.assertEqual(restore_kwargs(info, {})["mode"], "sequence")
+
+    @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
     def test_looped_hf_core_init_and_training_controls(self):
         import torch
         from transformers import AutoModel
@@ -469,16 +512,20 @@ class TestTorchFamilies(unittest.TestCase):
                 return hidden_states + scale * torch.tanh(self.lin(hidden_states))
 
         class Toy(nn.Module):
-            def __init__(self, by_position: bool):
+            def __init__(self, by_position: bool, attr: str = "layers"):
                 super().__init__()
                 self.config = SimpleNamespace(vocab_size=60, num_hidden_layers=4, pad_token_id=0, hidden_size=8)
                 self.emb = nn.Embedding(60, 8)
-                self.layers = nn.ModuleList([ToyLayer() for _ in range(4)])
+                setattr(self, attr, nn.ModuleList([ToyLayer() for _ in range(4)]))
+                self.attr = attr
                 self.by_position = by_position
+
+            def get_input_embeddings(self):
+                return self.emb
 
             def forward(self, input_ids, attention_mask=None):
                 h = self.emb(input_ids)
-                for i, layer in enumerate(self.layers):
+                for i, layer in enumerate(getattr(self, self.attr)):
                     h = layer(h, scale=0.5 + i if self.by_position else 1.0)
                 return SimpleNamespace(last_hidden_state=h)
 
@@ -492,6 +539,26 @@ class TestTorchFamilies(unittest.TestCase):
         self.assertIn("引数", str(cm.exception))
         self.assertIs(type(bad.layers), nn.ModuleList)                      # 失敗したら元の層リストに戻す
         self.assertEqual([id(x) for x in bad.layers], [id(x) for x in before])
+        # 既知の場所に無い層リスト（層数の一致で見つける）でも、ループ化後に prelude を凍結できる
+        odd = Toy(by_position=False, attr="my_blocks")
+        first = odd.my_blocks[0]
+        ctrl, info = apply_looping(odd, layout="deepen")
+        self.assertEqual((info["list_path"], info["prelude"]), ("my_blocks", 1))
+        LoopedHFEncoder(odd, ctrl, info, freeze="prelude")
+        self.assertFalse(any(q.requires_grad for q in first.parameters()))
+        self.assertFalse(odd.emb.weight.requires_grad)
+        # 入力の長さで注意の方式を恒久的に切り替える BigBird は断る（検証の入力でモデルの設定が変わってしまう）
+        try:
+            from transformers import BigBirdConfig
+            bird = AutoModel.from_config(BigBirdConfig(
+                vocab_size=60, hidden_size=32, num_hidden_layers=4, num_attention_heads=2, intermediate_size=64,
+                max_position_embeddings=128, attention_type="block_sparse", block_size=2, num_random_blocks=2))
+        except (AttributeError, ImportError, ValueError):
+            bird = None
+        if bird is not None:
+            with self.assertRaises(LoopError):
+                apply_looping(bird, layout="deepen")
+            self.assertEqual(bird.attention_type, "block_sparse")           # モデルには触らない
 
     @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
     def test_looped_hf_albert_keeps_pretrained_sharing(self):
@@ -522,6 +589,28 @@ class TestTorchFamilies(unittest.TestCase):
         enc2.load_state_dict(enc.state_dict())
         with torch.no_grad():
             self.assertTrue(torch.allclose(enc2(batch), ref, atol=1e-5))
+        # 層グループの中に複数の層がある ALBERT（inner_group_num = 2）
+        from transformers import AlbertConfig
+        cfg2 = AlbertConfig(vocab_size=60, embedding_size=16, hidden_size=32, num_hidden_layers=3, num_attention_heads=2,
+                            intermediate_size=64, max_position_embeddings=64, inner_group_num=2)
+        base2 = AutoModel.from_config(cfg2).eval()
+        with torch.no_grad():
+            ref2 = base2(**batch).last_hidden_state[:, 0]
+        ctrl2, info2 = apply_looping(base2)
+        self.assertEqual((info2["core"], info2["natural_loops"]), (2, 3))
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(LoopedHFEncoder(base2, ctrl2, info2).eval()(batch), ref2, atol=1e-5))
+        # 層グループが複数ある ALBERT は断り、モデルは元のまま
+        from tcore.engine.looped_hf import LoopError
+        multi = AutoModel.from_config(AlbertConfig(
+            vocab_size=60, embedding_size=16, hidden_size=32, num_hidden_layers=4, num_hidden_groups=2,
+            num_attention_heads=2, intermediate_size=64, max_position_embeddings=64)).eval()
+        with torch.no_grad():
+            before = multi(**batch).last_hidden_state
+        with self.assertRaises(LoopError):
+            apply_looping(multi)
+        with torch.no_grad():
+            self.assertTrue(torch.equal(multi(**batch).last_hidden_state, before))
 
     @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
     def test_looped_hf_train_save_predict(self):
@@ -548,6 +637,10 @@ class TestTorchFamilies(unittest.TestCase):
         self.assertTrue((d / "encoder" / "config.json").exists())
         self.assertTrue((d / "model.pt").exists())
         self.assertFalse(list((d / "encoder").glob("*.safetensors")) + list((d / "encoder").glob("*.bin")))
+        import torch
+        saved_keys = list(torch.load(d / "model.pt", map_location="cpu"))
+        self.assertEqual({int(k.split(".")[4]) for k in saved_keys if k.startswith("encoder.model.encoder.layer.")}, {0, 1, 2})
+        self.assertFalse(any(".layers." in k for k in saved_keys))             # 差し替え方に依らない並びで保存
         p, out = self._roundtrip(res["run_id"], self.reviews)
         self.assertTrue(p.looped)
         self.assertEqual(out["loops"], meta["loops_selected"])
@@ -566,9 +659,20 @@ class TestTorchFamilies(unittest.TestCase):
         from tcore.engine.predictor import Predictor
         p2 = Predictor(res["run_id"])
         self.assertEqual(p2.model.encoder.loops_eval, meta["loops_selected"])
+        # 保存時と違う差し替え方でも復元でき、同じ予測になる（transformers の版が変わった場合に相当）
+        import json
+        arch_file = d / "arch.json"
+        arch_json = json.loads(arch_file.read_text(encoding="utf-8"))
+        self.assertEqual((arch_json["loop"]["state_layout"], arch_json["loop"]["mode"]), ("canonical", "block"))
+        arch_json["loop"]["mode"] = "sequence"
+        arch_file.write_text(json.dumps(arch_json, ensure_ascii=False), encoding="utf-8")
+        p3 = Predictor(res["run_id"])
+        self.assertEqual(p3.model.encoder.info["mode"], "sequence")
+        other = p3.predict_table(small)
+        for a, b in zip(other["predictions"], out["predictions"], strict=True):
+            for x, y in zip(a["probs"], b["probs"], strict=True):
+                self.assertAlmostEqual(x, y, places=5)
         # 注入ゲートは 0 から動く。事前学習済みの重みとは別の、学習率の高いグループで学習される
-        import torch
-
         from tcore.engine.pipeline import FAST_LR, param_groups
         gate = float(torch.load(d / "model.pt", map_location="cpu")["encoder.loop.inj_gate"])
         self.assertNotEqual(gate, 0.0)

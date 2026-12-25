@@ -15,7 +15,7 @@ from ..runs import new_run_id, run_dir, save_meta, write_json
 from .common import FusionModel, TabularFeatures, count_params, make_loss, parse_hidden, set_seed
 from .datasetup import build_meta, evaluate_split, prepare
 from .looped import LoopedFTTransformer, LoopedTextEncoder, loop_core_kwargs
-from .looped_hf import LoopedHFEncoder, LoopError, apply_looping, describe, loop_kwargs
+from .looped_hf import LoopedHFEncoder, LoopError, apply_looping, canonical_state, describe, loop_kwargs
 from .sbert import SentenceEmbedder
 from .tabular import FTTransformer
 from .text import (
@@ -281,13 +281,13 @@ def build_model(bundle: dict, device: str, cfg: dict, job):
         job.update(phase="モデルを読み込み中", pct=2.0)
         job.log(f"事前学習モデルを読み込み: {bundle['model_id']}")
         tok = load_hf_tokenizer(bundle["model_id"], trust)
-        base = load_hf_model(bundle["model_id"], trust).float()
+        base = load_hf_model(bundle["model_id"], trust).float().to(device)   # 自己検証は学習と同じデバイスで行う
         n_before = count_params(base)
         try:
             block, info = apply_looping(base, **loop_kwargs(hp))
+            enc = LoopedHFEncoder(base, block, info, hp["pooling"], hp["freeze"])
         except LoopError as e:
             raise PrepError(str(e)) from e
-        enc = LoopedHFEncoder(base, block, info, hp["pooling"], hp["freeze"])
         hp["loops"], hp["loops_min"] = block.loops, (block.loops_min if block.loops_min < block.loops else 0)
         job.log("Looped 化: " + describe(info))
         if info.get("note"):
@@ -306,13 +306,16 @@ def build_model(bundle: dict, device: str, cfg: dict, job):
             job.log(f"最大トークン長をモデルの上限に合わせて {max_len} にしました")
             hp["max_len"] = max_len
         collate = HFCollate(tok, max_len, device)
-        arch.update({"enc_dim": enc.out_dim, "pooling": hp["pooling"], "looped": True, "loop": info})
+        arch.update({"enc_dim": enc.out_dim, "pooling": hp["pooling"], "looped": True,
+                     "loop": {**info, "state_layout": "canonical"}})
 
         def saver(d):
             (d / "encoder").mkdir(parents=True, exist_ok=True)
             base.config.save_pretrained(d / "encoder")                  # 構造の再現用（重みは model.pt）
             tok.save_pretrained(d / "encoder")
-            torch.save(model.state_dict(), d / "model.pt")
+            # 重みは差し替え方（block / sequence）に依らない並びで保存する。transformers の版が変わって
+            # 使える方式が変わっても、同じファイルを読み込める
+            torch.save(canonical_state(model.state_dict(), info, "encoder.model."), d / "model.pt")
         return model, collate, None, arch, saver
 
     if fam == "sbert":

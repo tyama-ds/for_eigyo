@@ -37,7 +37,7 @@ class Predictor:
 
         from .common import FusionModel, TabularFeatures, parse_hidden
         from .looped import LoopedFTTransformer, LoopedTextEncoder, loop_core_kwargs
-        from .looped_hf import LoopedHFEncoder, LoopError, apply_looping, restore_kwargs
+        from .looped_hf import LoopedHFEncoder, LoopError, apply_looping, localize_state, restore_kwargs
         from .pipeline import feature_tensors
         from .sbert import SentenceEmbedder
         from .tabular import FTTransformer
@@ -75,14 +75,18 @@ class Predictor:
         elif self.family == "looped_hf":
             enc_dir = str(self.dir / "encoder")
             tok = load_hf_tokenizer(enc_dir, trust)
-            base = load_hf_skeleton(enc_dir, trust).float()
+            base = load_hf_skeleton(enc_dir, trust).float().to(self.device)
+            saved = self.arch["loop"]
             try:
-                block, info = apply_looping(base, **restore_kwargs(self.arch["loop"], hp))
+                block, info = apply_looping(base, **restore_kwargs(saved, hp))
             except LoopError as e:
                 raise PrepError(f"保存されたモデルを復元できません: {e}") from e
             enc = LoopedHFEncoder(base, block, info, self.arch["pooling"])
             self.model = FusionModel(enc, enc.out_dim, tab, parse_hidden(hp["head_hidden"]), n_out, 0.0)
-            self.model.load_state_dict(torch.load(self.dir / "model.pt", map_location="cpu"))
+            state = torch.load(self.dir / "model.pt", map_location="cpu")
+            if saved.get("state_layout") == "canonical":            # 方式に依らない並び → いまの方式の並びへ
+                state = localize_state(state, info, "encoder.model.")
+            self.model.load_state_dict(state)
             self.text_collate = HFCollate(tok, hp["max_len"], self.device)
         elif self.family == "sbert":
             self.embedder = SentenceEmbedder(self.arch["model_path"], hp["max_len"], self.device,
