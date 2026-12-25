@@ -89,6 +89,13 @@
   "updated": "2026-12-25",
   "images": [
     {
+      "file": "images/tensorium/2026-12-25-looped-hf-loops.jpg",
+      "kind": "change",
+      "caption": "評価画面: ループ回数ごとの検証指標と層の構成（東北大 BERT 由来の重みを「軽くする」構成でループ化した実行）",
+      "date": "2026-12-25",
+      "ref": "#148"
+    },
+    {
       "file": "images/tensorium/2026-12-25-model.jpg",
       "kind": "gui",
       "caption": "ステップ 3: モデル選択（7 つのモデルファミリーと事前学習モデルのカタログ）",
@@ -99,13 +106,6 @@
       "file": "images/tensorium/2026-12-25-looped-hf-model.jpg",
       "kind": "change",
       "caption": "モデル選択に「Looped × 事前学習モデル」を追加（東北大 BERT などの重みをループ構造に載せる）",
-      "date": "2026-12-25",
-      "ref": "#148"
-    },
-    {
-      "file": "images/tensorium/2026-12-25-looped-hf-loops.jpg",
-      "kind": "change",
-      "caption": "評価画面: 層の構成（prelude → コア × ループ → coda）とループ回数ごとの検証指標",
       "date": "2026-12-25",
       "ref": "#148"
     },
