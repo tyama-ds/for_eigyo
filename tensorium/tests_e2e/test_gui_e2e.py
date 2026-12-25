@@ -279,8 +279,12 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
                 status = page.locator("#j-status").inner_text()
                 check("Looped×事前学習: 学習が完了", "完了" in status, status + " / " + page.locator("#j-log").inner_text()[-300:])
                 check("Looped×事前学習: ログに層の組み替え", "Looped 化" in page.locator("#j-log").inner_text())
-                page.locator("#j-eval").click()
+                page.locator("#j-eval").click()                      # 完了の直後に押しても、今回の実行の評価が出る
                 page.wait_for_selector("#panel-eval.active")
+                try:
+                    page.wait_for_function("document.querySelector('#e-head').textContent.includes('Looped')", timeout=15000)
+                except Exception:  # noqa: BLE001 — 下の check で内容つきの失敗にする
+                    pass
                 page.wait_for_selector("#e-body .metric")
                 head = page.locator("#e-head").inner_text()
                 check("Looped×事前学習: 層の構成チップ", "prelude 1 → コア 2 × 2 → coda 1" in head, head)

@@ -67,7 +67,8 @@
   "log": [
     {
       "date": "2026-12-25",
-      "summary": "Looped × 事前学習モデルを追加（東北大 BERT などの層を prelude / 再帰コア / coda に組み替え。差し替え時に自己検証）"
+      "summary": "Looped × 事前学習モデルを追加（東北大 BERT などの層を prelude / 再帰コア / coda に組み替え。差し替え時に自己検証）",
+      "ref": "#148"
     },
     {
       "date": "2026-09-28",
@@ -87,6 +88,27 @@
   ],
   "updated": "2026-12-25",
   "images": [
+    {
+      "file": "images/tensorium/2026-12-25-looped-hf-loops.jpg",
+      "kind": "change",
+      "caption": "評価画面: 層の構成（prelude → コア × ループ → coda）とループ回数ごとの検証指標",
+      "date": "2026-12-25",
+      "ref": "#148"
+    },
+    {
+      "file": "images/tensorium/2026-12-25-model.jpg",
+      "kind": "gui",
+      "caption": "ステップ 3: モデル選択（7 つのモデルファミリーと事前学習モデルのカタログ）",
+      "date": "2026-12-25",
+      "ref": "#148"
+    },
+    {
+      "file": "images/tensorium/2026-12-25-looped-hf-model.jpg",
+      "kind": "change",
+      "caption": "モデル選択に「Looped × 事前学習モデル」を追加（東北大 BERT などの重みをループ構造に載せる）",
+      "date": "2026-12-25",
+      "ref": "#148"
+    },
     {
       "file": "images/tensorium/2026-11-09-augment.jpg",
       "kind": "change",

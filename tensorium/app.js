@@ -444,9 +444,10 @@
     $("#j-metric-legend").innerHTML = ms.map((s) => `<span><i style="background:${s.color}"></i>${s.name}</span>`).join("");
   }
   async function onJobFinished(j) {
+    // 実行の一覧を読み直す前に選択を切り替える（完了直後に「評価へ」を押しても前回の実行を表示しないように）
+    if (j.status === "done" && j.result) { S.evalRun = j.result.run_id; S.predRun = j.result.run_id; }
     await loadRuns();
     if (j.status === "done" && j.result) {
-      S.evalRun = j.result.run_id; S.predRun = j.result.run_id;
       const pm = j.result.primary_metric || {};
       toast(`学習完了: ${pm.name || ""} ${pm.value !== undefined && pm.value !== null ? fmt(pm.value) : ""}（検証）`, "ok", 6000);
     } else if (j.status === "failed") toast("学習に失敗しました: " + (j.error || ""), "err", 10000);
@@ -485,8 +486,8 @@
   }
   function loopArchTitle(a) {
     if (a.kind === "albert") return `元の深さ ${a.natural_loops} ループ。${a.note || ""}`;
-    const init = { stepwise: "等間隔に選択", average: "重みを平均", contiguous: "連続する層" }[a.core_init] || a.core_init;
-    return `元 ${a.n_layers} 層のうち固有の層は ${a.unique_layers} 層。コアは元の第 ${a.core_src.map((i) => i + 1).join(", ")} 層から（${init}）。元と同じ深さになるのは ${a.natural_loops} ループ`;
+    const init = { stepwise: "等間隔に選択", average: "束ねる層の重みを平均", contiguous: "中間の先頭側", late: "中間の末尾側", kept: "全層を残す構成" }[a.core_init] || "";
+    return `元 ${a.n_layers} 層のうち固有の層は ${a.unique_layers} 層。コアは元の第 ${a.core_src.map((i) => i + 1).join(", ")} 層${init ? `（${init}）` : ""}。元と同じ深さになるのは ${a.natural_loops} ループ`;
   }
   function metricTile(k, v, t, best) { return `<div class="metric ${best ? "best" : ""}"><div class="k">${k}</div><div class="v">${v}</div><div class="t">${t}</div></div>`; }
   function renderEval(meta) {
