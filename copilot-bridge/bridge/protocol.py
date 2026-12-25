@@ -127,6 +127,44 @@ NUDGE_INVALID_EN = ("Use only action names listed under [Actions the operator ca
                     "Rewrite the correct action(s) as <tool_call> block(s) only.")
 
 
+# Copilot 自身の機能（コード実行・ファイル生成・ページ作成）で作られたものは、依頼者の PC に届かない。
+# 呼び出し元の書式（この中継の <tool_call> / 呼び出し元の JSON）に関係なく、新しい会話の冒頭に付ける。
+NO_COPILOT_FILES = ("【実行環境についての注意】この会話では、Copilot 自身の機能でファイル・文書・表・スライド・画像・ページを"
+                    "作成したり、コードを実行したりしないでください（/mnt/data などに作ったものは、依頼者の PC には届きません）。"
+                    "ファイルの作成や保存が必要なときは、以下の指示にある方法（操作の依頼や、担当者への委任）で頼み、"
+                    "内容そのものは回答の本文に文字で書いてください。ダウンロード用のリンクや添付で渡してはいけません。")
+NO_COPILOT_FILES_EN = ("[Note on the environment] In this conversation, do not use Copilot's own features to create files, "
+                       "documents, spreadsheets, slides, images or pages, and do not run code (anything created under "
+                       "/mnt/data never reaches the requester's computer). When a file must be created or saved, ask for it "
+                       "the way the instructions below describe (an operation request, or delegating to a worker), and write "
+                       "the content itself as text in your reply. Never hand it over as a download link or an attachment.")
+# 回答に Copilot 側のファイルが含まれていたときの、やり直しの依頼（書式には触れない）
+REDO_WITHOUT_FILES = ("先ほどの回答は、Copilot 側でファイルを作成している（/mnt/data やダウンロード用のリンク）ため、受け取れません。"
+                      "Copilot 側で作ったファイルは、依頼者の PC に届きません。ファイルを作らず、コードも実行せずに、"
+                      "これまでの指示の書式どおりに回答をやり直してください。ファイルの作成や保存が必要なら、"
+                      "指示にある方法（操作の依頼や、担当者への委任）で頼み、内容は本文に文字で書いてください。")
+REDO_WITHOUT_FILES_EN = ("Your last reply created a file on Copilot's side (/mnt/data or a download link), so it cannot be "
+                         "accepted: such files never reach the requester's computer. Without creating files or running code, "
+                         "redo the reply in the format the instructions define. If a file must be created or saved, ask for it "
+                         "the way the instructions describe (an operation request, or delegating to a worker) and write the "
+                         "content as text.")
+# Copilot 側のファイルへのリンク。本文で /mnt/data に触れただけ（説明・引用）では当てない
+_COPILOT_FILE = re.compile(r"sandbox:/|\]\(\s*/?mnt/data/[^)\s]+\)", re.I)
+
+
+def has_copilot_file(reply: str) -> bool:
+    """回答が、Copilot 側で作ったファイル（sandbox: のリンク、/mnt/data へのリンク）を渡そうとしているか。"""
+    return bool(_COPILOT_FILE.search(reply or ""))
+
+
+def no_copilot_files_text(lang: str = "ja") -> str:
+    return NO_COPILOT_FILES_EN if lang == "en" else NO_COPILOT_FILES
+
+
+def redo_without_files_text(lang: str = "ja") -> str:
+    return REDO_WITHOUT_FILES_EN if lang == "en" else REDO_WITHOUT_FILES
+
+
 def tool_names(tools: list | None) -> set[str]:
     names = set()
     for t in tools or []:
@@ -426,7 +464,8 @@ def _args_obj(args: str):
 
 def render_opening(messages: list[dict], tools: list | None, *,
                    max_tool_result_chars: int = 0, max_chars: int = 0, lang: str = "ja",
-                   own_format: bool = False, min_history_chars: int = 0) -> str:
+                   own_format: bool = False, min_history_chars: int = 0,
+                   no_copilot_files: bool = False) -> str:
     """新しい Copilot 会話の最初の送信文（規則＋操作一覧＋元の指示＋これまでの会話全部）。
 
     own_format: 呼び出し元が自分の書式を指示（system）に書いている。この中継の規則・書式・念押しは付けず、
@@ -434,13 +473,14 @@ def render_opening(messages: list[dict], tools: list | None, *,
     """
     head, body = _opening_parts(messages, tools, max_tool_result_chars=max_tool_result_chars,
                                 max_chars=max_chars, lang=lang, own_format=own_format,
-                                min_history_chars=min_history_chars)
+                                min_history_chars=min_history_chars, no_copilot_files=no_copilot_files)
     return head + body
 
 
 def render_warmup(messages: list[dict], tools: list | None, *,
                   max_tool_result_chars: int = 0, max_chars: int = 0, lang: str = "ja",
-                  own_format: bool = False, min_history_chars: int = 0) -> tuple[str, str]:
+                  own_format: bool = False, min_history_chars: int = 0,
+                  no_copilot_files: bool = False) -> tuple[str, str]:
     """新しい Copilot 会話を 2 回に分けて始めるときの送信文（決まりだけ, 会話）。
 
     実機での様子: 決まりと最初の指示を 1 通にまとめて送ると、その返事では操作の書式が出ず、
@@ -450,7 +490,8 @@ def render_warmup(messages: list[dict], tools: list | None, *,
     # 2 通に分けて送るので、会話は決まりの長さにかかわらず上限いっぱいまで使える
     head, body = _opening_parts(messages, tools, max_tool_result_chars=max_tool_result_chars,
                                 max_chars=max_chars, lang=lang, own_format=own_format,
-                                min_history_chars=max(min_history_chars, max_chars))
+                                min_history_chars=max(min_history_chars, max_chars),
+                                no_copilot_files=no_copilot_files)
     return head.rstrip("\n") + "\n\n" + (WARMUP_HINT_EN if lang == "en" else WARMUP_HINT), body.lstrip("\n")
 
 
@@ -466,7 +507,8 @@ def has_instructions(messages: list[dict]) -> bool:
 
 def _opening_parts(messages: list[dict], tools: list | None, *,
                    max_tool_result_chars: int = 0, max_chars: int = 0, lang: str = "ja",
-                   own_format: bool = False, min_history_chars: int = 0) -> tuple[str, str]:
+                   own_format: bool = False, min_history_chars: int = 0,
+                   no_copilot_files: bool = False) -> tuple[str, str]:
     """(決まりの部分, 会話の部分)。つなげると最初の送信文になる。
 
     実機での様子: 上限（max_chars）から決まりの長さを引いた残りだけを会話に使っていた。呼び出し元の指示が長いと
@@ -479,17 +521,19 @@ def _opening_parts(messages: list[dict], tools: list | None, *,
     def room(head: str) -> int:
         return max(max_chars - len(head), min_history_chars, 1000) if max_chars else 0
 
+    note = (no_copilot_files_text(lang) + "\n\n") if no_copilot_files else ""
     if own_format:
         # 呼び出し元の指示だけが決まり。この中継の規則・書式の例・念押しは付けない
-        head = "\n\n".join(system_parts)
+        # （実行環境の注意だけは、書式に触れない文として先頭に置く）
+        head = note + "\n\n".join(system_parts) if system_parts else ""
         body = fit_turns(rest, room(head), max_tool_result_chars=max_tool_result_chars, lang=lang)
         return (head + "\n\n" if head else ""), body
     rules = RULES_EN if lang == "en" else RULES
     no_tools = "(no actions; just answer normally)" if lang == "en" else NO_TOOLS
     no_system = "(none)" if lang == "en" else NO_SYSTEM
-    head = (rules.replace("{tools}", render_tools(tools) if tools else no_tools)
-            .replace("{example}", render_example(tools, lang))
-            .replace("{system}", "\n\n".join(system_parts) or no_system))
+    head = note + (rules.replace("{tools}", render_tools(tools) if tools else no_tools)
+                   .replace("{example}", render_example(tools, lang))
+                   .replace("{system}", "\n\n".join(system_parts) or no_system))
     body = fit_turns(rest, room(head), max_tool_result_chars=max_tool_result_chars, lang=lang)
     if any(m["role"] == "tool" for m in rest):
         body += "\n\n" + (CONTINUE_HINT_EN if lang == "en" else CONTINUE_HINT)

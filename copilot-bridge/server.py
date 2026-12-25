@@ -41,6 +41,7 @@ try:
     from bridge.protocol import (  # noqa: E402
         has_instructions, has_rules_to_explain, needs_nudge, normalize_message, nudge_invalid_text, nudge_text, parse_reply,
         render_delta, render_opening, render_warmup, split_post, validate_calls,
+        has_copilot_file, redo_without_files_text,
     )
     from bridge.instdiff import changes as instruction_changes  # noqa: E402
     from bridge.session import PendingTurn, SessionStore, split_instructions  # noqa: E402
@@ -206,7 +207,8 @@ class Bridge:
                     worker.new_chat(model=model_label)
                     limits = {"max_tool_result_chars": self.cfg.max_tool_result_chars,
                               "max_chars": self.cfg.max_resend_chars, "lang": lang, "own_format": own,
-                              "min_history_chars": self.cfg.min_history_chars}
+                              "min_history_chars": self.cfg.min_history_chars,
+                              "no_copilot_files": bool(self.cfg.forbid_copilot_files)}
                     if not warm:
                         return render_opening(norm, tools, **limits)
                     rules, conversation = render_warmup(norm, tools, **limits)
@@ -261,6 +263,19 @@ class Bridge:
                     print(f"{e}", flush=True)
                     detach = True
                     raise
+                # Copilot 側でファイルを作った回答は、依頼者の PC に届かない。同じ会話で、作らずにやり直させる
+                # （呼び出し元の書式には触れない文で頼むので、自分の書式を持つ呼び出し元でも行う）
+                file_redos = 0
+                while (self.cfg.forbid_copilot_files and file_redos < int(self.cfg.file_redo_retries or 0)
+                       and has_copilot_file(reply)):
+                    file_redos += 1
+                    print(f"[{session.id}] 回答に Copilot 側のファイルがあります → 作らずにやり直させます（{file_redos} 回目）", flush=True)
+                    try:
+                        reply = worker.send(redo_without_files_text(lang))
+                    except BridgeError as e:
+                        print(f"{e}", flush=True)
+                        detach = True
+                        raise
                 if own:
                     # 回答はそのまま返す（操作として読まない・印を取らない・言い直させない）。読むのは呼び出し元
                     content, calls = reply or "", []

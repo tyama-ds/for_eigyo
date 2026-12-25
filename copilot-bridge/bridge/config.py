@@ -126,6 +126,11 @@ class Config:
     min_history_chars: int = 30000
     # ツールがあるのに <tool_call> を出さず「自分で探して無かった」「ツールが使えない」等と答えたときの言い直し回数
     nudge_retries: int = 2
+    # Copilot 自身の機能でファイルを作らせない（作られても依頼者の PC に届かない）。
+    # true: 新しい会話の冒頭に注意を付け、回答に Copilot 側のファイル（sandbox: / /mnt/data へのリンク）が
+    # あれば同じ会話でやり直させる（file_redo_retries 回まで）。false: 何もしない
+    forbid_copilot_files: bool = True
+    file_redo_retries: int = 1
     # Copilot へ送る規則文の言語（ja / en）。日本語で断られるときは en を試す
     prompt_lang: str = "ja"
     # 暖機: 新しい会話を始めるとき、決まり（規則・操作一覧・元の指示）だけを先に送って「了解」をもらい、
