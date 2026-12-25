@@ -8,7 +8,7 @@
   --radius: 16px; --radius-sm: 10px; --radius-xs: 7px;
   --grad-brand: linear-gradient(120deg, #7c6cff 0%, #22b8cf 55%, #34d399 100%);
   --grad-run: linear-gradient(120deg, #6d5dff, #22b8cf);
-  --violet: #8b7cff; --cyan: #22b8cf; --amber: #f5a524; --green: #34d399; --gray: #8b93a7; --pink: #f472b6;
+  --violet: #8b7cff; --cyan: #22b8cf; --amber: #f5a524; --green: #34d399; --gray: #8b93a7; --pink: #f472b6; --orange: #fb7a3c;
   /* dataviz（検証済みカテゴリカル / 状態色） */
   --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767;
   --st-good: #0ca30c; --st-warn: #fab219; --st-serious: #ec835a; --st-crit: #d03b3b;

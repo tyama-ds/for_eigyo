@@ -82,8 +82,13 @@ class TestStaticAndMeta(ApiTestCase):
         self.assertEqual(st, 200)
         self.assertIn("version", status)
         st, cat = self.call("GET", "/api/catalog")
-        self.assertEqual({f["id"] for f in cat["families"]}, {"hf", "sbert", "scratch", "looped", "tabular", "baseline"})
+        self.assertEqual({f["id"] for f in cat["families"]},
+                         {"hf", "sbert", "scratch", "looped", "looped_hf", "tabular", "baseline"})
         self.assertIn("looped", cat["hparams"])
+        self.assertEqual({f["id"] for f in cat["families"] if f.get("uses_model")}, {"hf", "sbert", "looped_hf"})
+        self.assertIn("core_init", {h["key"] for h in cat["hparams"]["looped_hf"]})
+        loopable = [p["id"] for p in cat["presets"] if "looped_hf" in p["families"]]
+        self.assertIn("tohoku-nlp/bert-base-japanese-v3", loopable)       # 東北大 BERT をループ構造に載せられる
         self.assertTrue(any(f["key"] == "loops" for f in cat["hparams"]["tabular"]))
         st, env = self.call("GET", "/api/env")
         self.assertIn("libs", env)

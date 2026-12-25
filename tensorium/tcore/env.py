@@ -100,6 +100,7 @@ def env_payload(cfg: dict) -> dict:
             "sbert": {"torch", "transformers"} <= have,
             "scratch": "torch" in have,
             "looped": "torch" in have,
+            "looped_hf": {"torch", "transformers"} <= have,
             "tabular": "torch" in have,
             "baseline": True,
         },

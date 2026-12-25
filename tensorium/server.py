@@ -158,7 +158,7 @@ def api_train(body: dict) -> dict:
             import torch  # noqa: F401
         except ImportError as e:
             raise ApiError("PyTorch が見つかりません。「環境」タブのコマンドでインストールしてください") from e
-        if fam_id in ("hf", "sbert"):
+        if "transformers" in fam.get("requires", []):
             try:
                 import transformers  # noqa: F401
             except ImportError as e:

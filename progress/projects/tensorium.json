@@ -2,10 +2,10 @@
   "slug": "tensorium",
   "name": "Tensorium",
   "path": "tensorium/",
-  "summary": "CSV / XLSX を読み込み、Transformer 系モデルで回帰・分類を行う GUI スタジオ。LLM 知識蒸留によるデータ拡張つき。",
+  "summary": "CSV / XLSX を読み込み、Transformer 系モデルで回帰・分類を行う GUI スタジオ。LLM 知識蒸留によるデータ拡張、Looped Transformer（事前学習済みの重みも利用可）つき。",
   "status": "active",
-  "phase": "データ拡張タブを追加",
-  "progress": 75,
+  "phase": "Looped × 事前学習モデルを追加",
+  "progress": 80,
   "started": "2026-09-14",
   "ports": [
     8740
@@ -40,19 +40,41 @@
       "date": "2026-09-24"
     },
     {
+      "title": "Looped Transformer（重み共有の再帰コア・ループ回数の曲線）",
+      "state": "done",
+      "date": "2026-09-28"
+    },
+    {
+      "title": "Looped × 事前学習モデル（東北大 BERT などの重みをループ構造に載せる）",
+      "state": "done",
+      "date": "2026-12-25"
+    },
+    {
       "title": "実データでの精度検証",
       "state": "todo"
     }
   ],
   "next": [
+    "Looped × 事前学習: エポック数・ループ回数の固定などの条件を振り、通常のファインチューニングとの差を詰められるか確認（実重み 1 シードでは通常 FT の検証 F1 0.89 に対し 0.76〜0.81）",
     "実データで拡張前後の精度を比較",
     "GPU 環境での学習時間の確認"
   ],
   "risks": [
     "合成データの品質が LLM に依存する",
-    "学習には PyTorch などの別途インストールが必要"
+    "学習には PyTorch などの別途インストールが必要",
+    "ループ化した事前学習モデルは実験的で、少量データの微調整では元のモデルの精度に届かない場合がある"
   ],
   "log": [
+    {
+      "date": "2026-12-25",
+      "summary": "Looped × 事前学習モデルを追加（東北大 BERT などの層を prelude / 再帰コア / coda に組み替え。差し替え時に自己検証）",
+      "ref": "#148"
+    },
+    {
+      "date": "2026-09-28",
+      "summary": "Looped Transformer ファミリー（ゼロから学習・FT-Transformer のループ化）を追加",
+      "ref": "#51"
+    },
     {
       "date": "2026-09-24",
       "summary": "LLM 知識蒸留のデータ拡張タブを追加、レビュー指摘を修正",
@@ -64,8 +86,29 @@
       "ref": "#47"
     }
   ],
-  "updated": "2026-09-24",
+  "updated": "2026-12-25",
   "images": [
+    {
+      "file": "images/tensorium/2026-12-25-looped-hf-loops.jpg",
+      "kind": "change",
+      "caption": "評価画面: ループ回数ごとの検証指標と層の構成（東北大 BERT 由来の重みを「軽くする」構成でループ化した実行）",
+      "date": "2026-12-25",
+      "ref": "#148"
+    },
+    {
+      "file": "images/tensorium/2026-12-25-model.jpg",
+      "kind": "gui",
+      "caption": "ステップ 3: モデル選択（7 つのモデルファミリーと事前学習モデルのカタログ）",
+      "date": "2026-12-25",
+      "ref": "#148"
+    },
+    {
+      "file": "images/tensorium/2026-12-25-looped-hf-model.jpg",
+      "kind": "change",
+      "caption": "モデル選択に「Looped × 事前学習モデル」を追加（東北大 BERT などの重みをループ構造に載せる）",
+      "date": "2026-12-25",
+      "ref": "#148"
+    },
     {
       "file": "images/tensorium/2026-11-09-augment.jpg",
       "kind": "change",
