@@ -324,7 +324,34 @@ class LoopedLayers(nn.ModuleList):
 
 # ---------------------------------------------------------------- 差し替えと自己検証
 
-def _install(parent: nn.Module, name: str, prelude: list, core: list, coda: list, ctrl: LoopControl, mode: str):
+class _NoHeadMask(list):
+    """どの層番号を引いても None を返すヘッドマスク（層の数がループで増えても足りなくならない）。"""
+
+    def __getitem__(self, _index):
+        return None
+
+
+def _patch_head_mask(model: nn.Module, on: bool) -> None:
+    """transformers 4 系は「層数ぶんのヘッドマスクのリスト」を作って層番号で引く。sequence モードでは
+    エンコーダから見える層の数がループで増えるので、未指定のときは長さに依らないものを返すようにする。"""
+    if not on:
+        model.__dict__.pop("get_head_mask", None)         # インスタンスに足した差し替えを外す
+        return
+    orig = getattr(type(model), "get_head_mask", None)
+    if orig is None or "get_head_mask" in model.__dict__:
+        return
+
+    def get_head_mask(head_mask, num_hidden_layers, *args, **kwargs):
+        if head_mask is None:
+            return _NoHeadMask()
+        return orig(model, head_mask, num_hidden_layers, *args, **kwargs)
+
+    model.get_head_mask = get_head_mask
+
+
+def _install(model: nn.Module, parent: nn.Module, name: str, prelude: list, core: list, coda: list,
+             ctrl: LoopControl, mode: str):
+    _patch_head_mask(model, mode == "sequence")
     if mode == "block":
         setattr(parent, name, nn.ModuleList(prelude + [LoopBlock(core, ctrl)] + coda))
     else:
@@ -401,11 +428,11 @@ def _verify(model: nn.Module, parent: nn.Module, name: str, pre: list, region: l
     2. 実際の構成で r = 1..r_max ループ → prelude / coda が 1 回ずつ・コアの各層が r 回ずつ呼ばれ、
        どの層にも元のモデルと同じ引数（注意マスク・位置情報など）が渡っていること
     """
-    _install(parent, name, pre, region, post, LoopControl(1), mode)
+    _install(model, parent, name, pre, region, post, LoopControl(1), mode)
     out, _ = _probe(model, pre + region + post, batch)
     if not _close(out, ref_out):
         raise LoopError("全層を 1 ループで通しても元のモデルと出力が一致しません")
-    _install(parent, name, pre, core, post, ctrl, mode)
+    _install(model, parent, name, pre, core, post, ctrl, mode)
     layers = pre + core + post
     for r in sorted({*range(1, min(r_max, VERIFY_LOOPS) + 1), r_max}):
         _, calls = _probe(model, layers, batch, ctrl, r)
@@ -493,6 +520,7 @@ def apply_looping(model: nn.Module, prelude: int = 2, core: int = 2, coda: int =
             errors.append(f"{cand}: {type(e).__name__}: {str(e)[:160]}")
     if chosen is None:
         setattr(parent, name, nn.ModuleList(all_layers))  # 元に戻す
+        _patch_head_mask(model, False)
         raise LoopError("このモデルはループ化できませんでした（" + " / ".join(errors) + "）")
     info = {"kind": "layers", "mode": chosen, "layout": layout, "n_layers": n, "prelude": p, "core": k, "coda": c,
             "core_src": src, "core_init": core_init if m > k else "kept", "natural_loops": natural,
