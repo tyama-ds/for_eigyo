@@ -63,6 +63,17 @@ def load_hf_skeleton(model_dir: str, trust_remote_code: bool = False):
         raise ModelLoadError(explain_load_error(e, model_dir)) from e
 
 
+def effective_max_len(tokenizer, max_len: int) -> int:
+    """最大トークン長を、トークナイザが宣言するモデルの上限（model_max_length）までに収める。
+
+    上限が無いモデル（相対位置のモデルなど。巨大な値が入っている）はそのまま。
+    """
+    limit = getattr(tokenizer, "model_max_length", None)
+    if isinstance(limit, int) and 0 < limit < 1_000_000:
+        return min(int(max_len), limit)
+    return int(max_len)
+
+
 class HFEncoder(nn.Module):
     def __init__(self, model, pooling: str = "cls", freeze: bool = False):
         super().__init__()

@@ -618,7 +618,8 @@ class TestTorchFamilies(unittest.TestCase):
         req = {"family": "looped_hf", "model": path, "spec": SPEC_CLS,
                "hparams": {"epochs": 2, "batch_size": 32, "lr": 1e-5, "max_len": 4000, "early_stopping": 0,
                            "head_hidden": "16", "layout": "custom", "prelude_layers": 1, "core_layers": 1,
-                           "coda_layers": 1, "core_init": "average", "loops_min": 1, "injection": "gate"}}
+                           "coda_layers": 1, "core_init": "average", "loops_min": 1, "injection": "gate",
+                           "pooling": "mean"}}
         res, job = self._train(self.reviews, req)
         self.assertIn("accuracy", res["metrics"]["val"])
         from tcore.runs import load_meta, run_dir
@@ -628,7 +629,7 @@ class TestTorchFamilies(unittest.TestCase):
         self.assertEqual((arch["natural_loops"], arch["core_init"], arch["injection"]), (2, "average", "gate"))
         self.assertEqual(meta["loops_train"], 2)                            # loops = 0（自動）→ 元と同じ深さの 2 回
         self.assertEqual(meta["hparams"]["loops"], 2)
-        self.assertEqual(meta["hparams"]["max_len"], 126)                   # モデルの位置埋め込み上限（128 − 2）に丸める
+        self.assertEqual(meta["hparams"]["max_len"], 128)                   # トークナイザが宣言するモデルの上限に丸める
         self.assertEqual([c["loops"] for c in meta["loop_curve"]], [1, 2, 3, 4])
         self.assertIn(meta["loops_selected"], (1, 2, 3, 4))
         self.assertTrue(meta["name"].startswith("Looped "))
@@ -655,10 +656,17 @@ class TestTorchFamilies(unittest.TestCase):
         self.assertEqual(p.model.encoder.loop.last_loops, 1)
         self.assertNotEqual([r["probs"] for r in out1["predictions"]], [r["probs"] for r in out3["predictions"]])
         self.assertEqual(arch["core_groups"], [[1, 2]])                     # 平均した層（2・3 層目）を記録
-        # 保存時の最良ループ回数と同じ指標を、復元した予測器でも再現できる（学習時の検証と一致）
+        # 復元した予測器は、学習時に検証データで測った指標をそのまま再現する（重み・プーリング・ループ回数が正しく戻る）
+        from tcore.engine.datasetup import prepare
         from tcore.engine.predictor import Predictor
         p2 = Predictor(res["run_id"])
         self.assertEqual(p2.model.encoder.loops_eval, meta["loops_selected"])
+        b = prepare(self.reviews, req)
+        val_rows = [self.reviews["rows"][b["examples"][k]["i"]] for k in b["split"]["val"]]
+        val_out = p2.predict_table({"name": "val", "columns": self.reviews["columns"], "rows": val_rows,
+                                    "n_rows": len(val_rows)})
+        hit = sum(1 for r, y in zip(val_out["predictions"], val_out["actual"], strict=True) if r["pred"] == y)
+        self.assertAlmostEqual(hit / len(val_rows), meta["metrics"]["val"]["accuracy"], places=6)
         # 保存時と違う差し替え方でも復元でき、同じ予測になる（transformers の版が変わった場合に相当）
         import json
         arch_file = d / "arch.json"
