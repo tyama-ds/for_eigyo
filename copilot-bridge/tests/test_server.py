@@ -19,6 +19,8 @@ TOOLS = [{"type": "function", "function": {
     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
 
 
+from bridge.protocol import NO_COPILOT_FILES  # noqa: E402
+
 class ServerTestCase(unittest.TestCase):
     windows = 2
     max_windows = 0   # 0 = 増やさない（ウインドウの取り上げを確かめるテストのため）。増やすテストだけ指定する
@@ -606,7 +608,7 @@ class OwnFormatTests(ServerTestCase):
             self.record(answer)
             r = self.ask([self.SYSTEM, {"role": "user", "content": f"o{index}"}], f"own/1-{index}")
             # 送るのは呼び出し元の指示と会話だけ
-            self.assertEqual(self.seen, [self.SYSTEM["content"] + f"\n\no{index}"])
+            self.assertEqual(self.seen, [NO_COPILOT_FILES + "\n\n" + self.SYSTEM["content"] + f"\n\no{index}"])
             # 回答はそのまま: 操作として読まない・印を取らない・言い直させない
             message = r["choices"][0]["message"]
             self.assertEqual(message["content"], answer)
@@ -691,7 +693,7 @@ class OwnFormatTests(ServerTestCase):
         from bridge.protocol import WARMUP_HINT
         self.record("了解", '{"kind":"final","text":"x"}')
         r = self.ask([self.SYSTEM, {"role": "user", "content": "o-warm"}], "own/4", warm=True)
-        self.assertEqual(self.seen, [self.SYSTEM["content"] + "\n\n" + WARMUP_HINT, "o-warm"])
+        self.assertEqual(self.seen, [NO_COPILOT_FILES + "\n\n" + self.SYSTEM["content"] + "\n\n" + WARMUP_HINT, "o-warm"])
         self.assertEqual(r["choices"][0]["message"]["content"], '{"kind":"final","text":"x"}')
 
     def test_only_when_asked_without_tools_with_instructions_and_not_turned_off(self):
@@ -864,6 +866,65 @@ class FallbackTests(ServerTestCase):
             self.post({"model": "gpt", "messages": [{"role": "user", "content": "fb3"}]})
         self.assertEqual(cm.exception.code, 503)
         self.bridge._cooldown.clear(); self.bridge._stalls.clear()
+
+
+class CopilotFileTests(ServerTestCase):
+    """Copilot 側で作られたファイルは依頼者の PC に届かない: 作らせない注意を付け、作っていたらやり直させる。"""
+    windows = 1
+
+    def test_reply_with_copilot_side_file_is_redone_in_the_same_chat(self):
+        seen = []
+
+        def responder(text, worker):
+            seen.append(text)
+            if len(seen) == 1:
+                return "レポートを作成しました。[report.docx](sandbox:/mnt/data/report.docx)"
+            return "【最終回答】本文: 見出し 1 …"
+
+        FakeWorker.responder = staticmethod(responder)
+        chats = self.bridge.pool.workers[0].chats
+        r = self.post({"messages": [{"role": "user", "content": "cf1 レポートを作って"}]})
+        self.assertEqual(len(seen), 2)
+        self.assertIn("実行環境についての注意", seen[0])
+        self.assertIn("Copilot 側でファイルを作成している", seen[1])
+        self.assertEqual(r["choices"][0]["message"]["content"], "本文: 見出し 1 …")
+        self.assertEqual(self.bridge.pool.workers[0].chats, chats + 1)   # やり直しのために会話を作り直さない
+
+    def test_own_format_caller_also_gets_the_note_and_the_redo(self):
+        seen = []
+
+        def responder(text, worker):
+            seen.append(text)
+            if len(seen) == 1:
+                return '{"kind":"final","text":"[a.xlsx](sandbox:/mnt/data/a.xlsx)"}'
+            return '{"kind":"requests","requests":[{"tool":"delegate","args":{}}]}'
+
+        FakeWorker.responder = staticmethod(responder)
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps({"messages": [
+            {"role": "system", "content": "呼び出し元の決まり: JSON を 1 つだけ返す"}, {"role": "user", "content": "cf2"}]}).encode(),
+            headers={"Content-Type": "application/json", "X-Bridge-Format": "own", "X-Conversation-Id": "cf/pm"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            r = json.loads(resp.read().decode())
+        self.assertTrue(seen[0].startswith("【実行環境についての注意】"))
+        self.assertNotIn("【書式】", seen[0])                     # この中継の書式は付けない
+        self.assertEqual(r["choices"][0]["message"]["content"], seen and '{"kind":"requests","requests":[{"tool":"delegate","args":{}}]}')
+
+    def test_setting_off_changes_nothing(self):
+        seen = []
+        self.cfg.forbid_copilot_files = False
+        try:
+            FakeWorker.responder = staticmethod(lambda t, w: (seen.append(t), "【最終回答】[x](sandbox:/mnt/data/x.txt)")[1])
+            self.post({"messages": [{"role": "user", "content": "cf3"}]})
+        finally:
+            self.cfg.forbid_copilot_files = True
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("実行環境についての注意", seen[0])
+
+    def test_mentioning_the_folder_is_not_a_file(self):
+        seen = []
+        FakeWorker.responder = staticmethod(lambda t, w: (seen.append(t), "【最終回答】/mnt/data は使いません。worker が summary.docx を作成しました")[1])
+        self.post({"messages": [{"role": "user", "content": "cf4"}]})
+        self.assertEqual(len(seen), 1)
 
 
 class EvictionTests(ServerTestCase):

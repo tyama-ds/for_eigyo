@@ -16,6 +16,8 @@ def user(text):
     return {"role": "user", "content": text}
 
 
+from bridge.protocol import NO_COPILOT_FILES  # noqa: E402
+
 class ConversationContinuityTests(unittest.TestCase):
     def setUp(self):
         # 担当と送信回数を回答に含め、同じ入力を二重送信しても区別できるようにする。
@@ -141,7 +143,7 @@ class ConversationContinuityTests(unittest.TestCase):
                 self.assertEqual(len(set(seen.values())), 2)
         for worker in self.workers:
             self.assertEqual(worker.chats, 1)
-            self.assertEqual(worker.sent_texts, ["動作確認\n\n続き-0"] + [f"続き-{i}" for i in range(1, 12)])
+            self.assertEqual(worker.sent_texts, [NO_COPILOT_FILES + "\n\n動作確認\n\n続き-0"] + [f"続き-{i}" for i in range(1, 12)])
 
     def test_new_id_and_anonymous_calls_do_not_reuse_answer(self):
         self.start_bridge()
