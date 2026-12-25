@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import shutil
 import sys
@@ -379,15 +380,70 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
                     const runs = (await (await fetch('/api/runs')).json()).runs;
                     const meta = await (await fetch('/api/runs/' + runs[0].id)).json();
                     return {tuned: runs[0].tuned, lr: meta.tuning.best.params.lr, saved: meta.hparams.lr, name: meta.name,
-                            n: runs.length, val: meta.metrics.val.f1_macro, best: meta.tuning.best.value};
+                            n: runs.length, val: meta.metrics.val.f1_macro, best: meta.tuning.best.value, id: runs[0].id,
+                            test: meta.tuning.best.test, n_best: meta.tuning.best.n, base: meta.tuning.base,
+                            real_test: meta.metrics.test.f1_macro};
                 }""")
                 check("自動チューニング: 保存したモデルが最良の試行", best["lr"] == best["saved"] and best["val"] == best["best"], str(best))
                 check("自動チューニング: 実行名に目印", "自動調整" in best["name"], best["name"])
+                # 結果カードの数値と文言が、記録のとおりか（ラベルが出ているだけで通さない）
+                tiles = card.locator(".tile .v").all_inner_texts()
+                notes = card.locator(".tile .d").all_inner_texts()
+
+                def num(text):
+                    try:
+                        return float(text.split()[0].replace(",", ""))
+                    except (ValueError, IndexError):
+                        return None
+                near = lambda a, b: a is not None and b is not None and abs(a - b) <= 6e-4   # noqa: E731 — 表示は小数 3 桁
+                check("自動チューニング: 最良と元の設定の検証指標を表示", near(num(tiles[1]), best["best"])
+                      and near(num(tiles[2]), best["base"]["value"]), f"{tiles} / {best}")
+                check("自動チューニング: テスト指標は選んだモデルのテストデータでの値", near(num(tiles[3]), best["test"])
+                      and best["test"] == best["real_test"], f"{tiles} / {best}")
+                want = ("元の設定が最良でした" if best["n_best"] == 1 else "言えません" if best["base"]["within_noise"] else "改善")
+                check("自動チューニング: 元の設定との比較の文言", want in notes[2], f"{notes[2]} / {best['base']}")
+                check("自動チューニング: テスト指標の比較の文言", ("元の設定は" if best["n_best"] != 1 else "探索に使っていない") in notes[3], notes[3])
+                # 注意書き: 記録を書き換えて、出るべき文がすべて出るかを確かめる（あとで元に戻す）
+                meta_path = tmp / "data" / "runs" / best["id"] / "meta.json"
+                original = meta_path.read_text(encoding="utf-8")
+                crafted = json.loads(original)
+                tn = crafted["tuning"]
+                tn["noise"].update(small=True, few_class=True, min_class=4, within=3)
+                tn.update(at_edge=["lr"], edge={"lr": "high"}, at_cap=True)
+                tn["best"].update(n=2, cut="時間の上限", test=0.5)
+                tn["base"].update(test=0.9, value=tn["best"]["value"] - 0.001, within_noise=True, state="done")
+                meta_path.write_text(json.dumps(crafted, ensure_ascii=False), encoding="utf-8")
+                try:
+                    page.locator(".side-link[data-step='runs']").click()
+                    page.wait_for_selector("#panel-runs.active")
+                    page.locator(".step[data-step='eval']").click()
+                    page.wait_for_selector("#e-tune-notes", timeout=15000)
+                    warn = page.locator("#e-tune-notes").inner_text()
+                    for label, text in (("検証データが少ない", "行と少ないため"), ("件数の少ないクラス", "4 行しかないクラス"),
+                                        ("区別できない試行", "ほかに 3 件"), ("途中で切り上げたモデル", "「時間の上限」のため"),
+                                        ("探索範囲の端", "「学習率」（上端）"), ("範囲の広げ方", "範囲より外の値"),
+                                        ("エポック数の上限", "エポック数の上限（4）"), ("テストでは元の設定が良い", "元の設定のほうが良い")):
+                        check(f"自動チューニング: 注意書き（{label}）", text in warn, warn)
+                    base_note = page.locator(".card:has(#e-tune-chart) .tile .d").all_inner_texts()
+                    check("自動チューニング: ばらつきの範囲内の差は改善と言わない", "言えません" in base_note[2], base_note[2])
+                    check("自動チューニング: テストで悪化したら悪化と書く", "悪化" in base_note[3], base_note[3])
+                finally:
+                    meta_path.write_text(original, encoding="utf-8")
+                page.locator(".side-link[data-step='runs']").click()
+                page.wait_for_selector("#panel-runs.active")
+                page.locator(".step[data-step='eval']").click()
+                page.wait_for_selector("#e-tune-chart", timeout=15000)
                 page.locator("#e-tune-apply").click()                # 最良の設定をフォームへ
                 page.locator(".step[data-step='model']").click()
                 page.wait_for_selector("#panel-model.active")
                 check("自動チューニング: 最良の設定をフォームに反映", float(page.locator("[data-hp='lr']").input_value()) == best["lr"],
                       page.locator("[data-hp='lr']").input_value())
+                page.locator("[data-hp='epochs']").fill("6")         # フォームを変えると、説明もすぐ変わる
+                page.locator("[data-hp='epochs']").dispatch_event("input")
+                check("自動チューニング: エポック数の変更が説明に出る", "上限 6 エポック" in page.locator("#tu-note").inner_text(),
+                      page.locator("#tu-note").inner_text())
+                page.locator("[data-hp='epochs']").fill("4")
+                page.locator("[data-hp='epochs']").dispatch_event("input")
                 # 途中で切り上げる: 「中止」は確認を出し（やめると続行）、「ここまでの最良で確定」は最良を残して終わる
                 page.locator("#tu-trials").select_option("50")
                 page.locator("#m-train").click()

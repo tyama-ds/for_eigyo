@@ -20,8 +20,9 @@ import math
 import random
 import statistics
 import time
+import zlib
 
-from .catalog import TUNE, TUNE_DIVISIBLE, TUNE_PATIENCE, TUNE_TRIALS, coerce_hparams, tune_space
+from .catalog import HPARAMS, TUNE, TUNE_DIVISIBLE, TUNE_PATIENCE, TUNE_TRIALS, coerce_hparams, tune_space
 from .catalog import family as family_info
 from .jobs import JobCancelled
 from .metrics import primary_metric
@@ -34,6 +35,8 @@ MIN_STARTUP, MAX_STARTUP = 4, 10    # TPE に切り替える前の試行数（�
 PRUNE_MIN_PEERS = 4         # 途中打ち切りを始めるのに必要な、比べる相手の試行数
 PRUNE_WARMUP = 0.25         # エポック数の上限のうち、打ち切りを判断しない最初の割合（出足の遅い設定を切らない）
 SMALL_VAL = 100             # 検証データがこの行数より少ないと、指標のばらつきが大きいと注意する
+SMALL_CLASS = 10            # 分類: 検証データでの件数がこれより少ないクラスがあると注意する
+EDGE = 0.02                 # 小数の項目: 範囲の端からこの割合以内なら「端にある」とみなす
 MAX_FAILS_IN_A_ROW = 3      # 連続で失敗したら探索をやめる
 TIME_LIMIT_MAX_MIN = 24 * 60
 
@@ -116,18 +119,59 @@ def compatible(hp: dict) -> bool:
     return all(not (_whole(hp.get(a)) and _whole(hp.get(b)) and hp[a] % hp[b]) for a, b in TUNE_DIVISIBLE)
 
 
+def incompatible(hp: dict) -> str:
+    """一緒に使えない組があれば、その説明（無ければ空文字）。"""
+    for a, b in TUNE_DIVISIBLE:
+        if _whole(hp.get(a)) and _whole(hp.get(b)) and hp[a] % hp[b]:
+            return f"{a}({hp[a]}) はヘッド数({hp[b]})で割り切れる必要があります"
+    return ""
+
+
 def base_params(space: list[dict], base: dict) -> dict:
-    """試行 1 に使う、現在の設定を探索空間の中に収めた値。"""
+    """試行 1 に使う値: 現在の設定そのまま。
+
+    resolve_space が範囲と選択肢を現在の設定まで広げているので、ふつうは探索空間の中にある。
+    対数の項目の 0（Weight decay 0 など）だけは範囲に入れられないが、そのまま使う（基準を黙って変えない）。
+    """
     out = {}
     for item in space:
         cur = base.get(item["key"])
         if item["kind"] == "choice":
             out[item["key"]] = cur if cur in item["choices"] else item["choices"][0]
-        elif item["kind"] == "int":
-            out[item["key"]] = int(min(max(int(cur), item["low"]), item["high"]))
+        elif not isinstance(cur, (int, float)) or isinstance(cur, bool):
+            out[item["key"]] = item["low"]
         else:
-            out[item["key"]] = float(min(max(float(cur), item["low"]), item["high"]))
+            out[item["key"]] = int(cur) if item["kind"] == "int" else float(cur)
     return out
+
+
+def edge_side(item: dict, value, field: dict | None = None) -> str:
+    """値が探索範囲の端にあるか → "low" / "high" / ""。
+
+    フォームの上下限と同じ端（それより外を試せない: Dropout 0、層数 1 など）と、範囲の外の値
+    （対数の項目の 0）は含めない。順序の無い選択肢に端は無い。
+    """
+    field = field or {}
+    if item["kind"] == "choice":
+        choices = item["choices"]
+        if not item.get("ordered") or len(choices) < 2 or value not in choices:
+            return ""
+        lo, hi = choices[0], choices[-1]
+        side = "low" if value == lo else "high" if value == hi else ""
+    else:
+        lo, hi = item["low"], item["high"]
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or hi <= lo or not lo <= value <= hi:
+            return ""
+        if item["kind"] == "int":
+            side = "low" if value == lo else "high" if value == hi else ""
+        else:
+            u = to_unit(item, value)
+            side = "low" if u <= EDGE else "high" if u >= 1.0 - EDGE else ""
+    if side == "low" and "min" in field and lo <= field["min"]:
+        return ""
+    if side == "high" and "max" in field and hi >= field["max"]:
+        return ""
+    return side
 
 
 def format_params(space: list[dict], params: dict) -> str:
@@ -254,6 +298,9 @@ class Sampler:
             if self.key(params) not in tried and self.valid(params):    # 同じ設定を 2 度試さない
                 return params
         self.last_how = "ランダム"
+        rest = self.untried(trials)
+        if rest:                                            # 数えられる空間: 残りの組み合わせから選ぶ（重複させない）
+            return self.rng.choice(rest)
         fallback = params
         for _ in range(300):                                # 使える組み合わせが少ない空間: 引き当てるまで
             params = self.random()
@@ -266,8 +313,8 @@ class Sampler:
     def key(self, params: dict) -> tuple:
         return tuple(params.get(item["key"]) for item in self.space)
 
-    def n_combos(self, limit: int = 5000) -> int | None:
-        """選べる組み合わせの数（連続値の項目がある・多すぎて数えないときは None）。"""
+    def combos(self, limit: int = 5000) -> list[dict] | None:
+        """選べる組み合わせの一覧（連続値の項目がある・多すぎて数えないときは None）。"""
         axes = []
         total = 1
         for item in self.space:
@@ -278,13 +325,28 @@ class Sampler:
             total *= len(axes[-1])
             if total > limit:
                 return None
-        return sum(1 for combo in itertools.product(*axes)
-                   if self.valid({self.space[i]["key"]: v for i, v in enumerate(combo)}))
+        out = []
+        for combo in itertools.product(*axes):
+            params = {self.space[i]["key"]: v for i, v in enumerate(combo)}
+            if self.valid(params):
+                out.append(params)
+        return out
+
+    def n_combos(self, limit: int = 5000) -> int | None:
+        combos = self.combos(limit)
+        return None if combos is None else len(combos)
+
+    def untried(self, trials: list[dict]) -> list[dict] | None:
+        """まだ試していない組み合わせ（数えられない空間は None）。"""
+        combos = self.combos()
+        if combos is None:
+            return None
+        tried = {self.key(t["params"]) for t in trials}
+        return [params for params in combos if self.key(params) not in tried]
 
     def exhausted(self, trials: list[dict]) -> bool:
-        """選べる組み合わせをすべて試し終えたか。"""
-        n = self.n_combos()
-        return n is not None and len({self.key(t["params"]) for t in trials}) >= n
+        """選べる組み合わせをすべて試し終えたか（1 つも試していないうちは False）。"""
+        return bool(trials) and self.untried(trials) == []
 
 
 # ---------------------------------------------------------------- 途中打ち切り
@@ -380,6 +442,8 @@ class TrialJob:
         try:
             if kw.get("pct") is not None:
                 self.pct = float(kw["pct"])
+            if kw.get("steps"):
+                self.trial["_steps"] = int(kw["steps"])     # 1 エポックのステップ数（終了後のチャートの横軸）
             self.study.trial_progress(self.trial, {**kw, "pct": self.pct})   # pct の無い更新でバーを戻さない
         except Exception:  # noqa: BLE001
             pass
@@ -395,7 +459,10 @@ class TrialJob:
 
     def stop_requested(self) -> bool:
         """このエポックで学習を切り上げるか（残せるモデルがまだ無いときは、ここまでの最良を保存させる）。"""
-        return bool(self.study.interrupted())
+        reason = self.study.interrupted()
+        if reason:
+            self.trial["_cut"] = reason
+        return bool(reason)
 
     def epoch_done(self, record: dict) -> None:
         bad = [k for k, v in record.items() if isinstance(v, float) and not math.isfinite(v)]
@@ -418,6 +485,7 @@ class TrialJob:
 # ---------------------------------------------------------------- 探索の本体
 
 TRIAL_KEYS = ("epoch", "epochs", "step", "steps", "loss", "lr", "global_step", "total_steps")   # 試行ごとの進捗
+TRIAL_FIELDS = ("n", "state", "params", "value", "epochs", "best_epoch", "sec", "reason", "how", "cut")   # 画面に出す
 
 
 class Study:
@@ -440,6 +508,9 @@ class Study:
                             "（タスク設定で検証の割合を 0 より大きくしてください）")
         self.settings = tune_settings(req)
         self.base_hp = coerce_hparams(self.fid, self.task, req.get("hparams"))
+        why = incompatible(self.base_hp)                     # ふつうの学習と同じ理由で、始める前に断る
+        if why:
+            raise PrepError(why)
         self.space = resolve_space(self.fid, self.task, self.settings["params"], self.base_hp)
         if not self.space:
             raise PrepError("調整する項目が選ばれていません")
@@ -447,10 +518,15 @@ class Study:
         self.patience = int(self.base_hp.get("early_stopping", 0) or 0) or TUNE_PATIENCE
         n = self.settings["n_trials"]
         # 試行が少ないうちは TPE の当てが外れやすいので、全体の 1/3（4〜10 回。項目数 + 1 以上）はランダムに広く見る
-        self.sampler = Sampler(self.space, seed=spec["split"]["seed"],
+        # 乱数の種は分割の seed と現在の設定から作る（同じ設定なら同じ探索になり、設定を変えて
+        # やり直すと別の点を試す。hash() はプロセスごとに変わるので使わない）
+        seed = zlib.crc32(repr((int(spec["split"]["seed"]), self.fid,
+                                sorted(base_params(self.space, self.base_hp).items()))).encode("utf-8"))
+        self.sampler = Sampler(self.space, seed=seed,
                                n_startup=min(MAX_STARTUP, max(MIN_STARTUP, len(self.space) + 1, round(n / 3))),
                                valid=lambda params: compatible({**self.base_hp, **params}))
         self.n_val = max(1, round(table.get("synthetic_from", table.get("n_rows", 0)) * spec["split"]["val"]))
+        self.val_classes: list[int] = []                    # 分類: 検証データでのクラスごとの件数（実行後に分かる）
         self.pruner = None                                  # エポックが 2 以下なら、打ち切っても節約にならない
         if self.settings["prune"] and self.max_epochs > 2:
             self.pruner = MedianPruner(warmup=max(1, math.ceil(PRUNE_WARMUP * self.max_epochs)),
@@ -464,9 +540,21 @@ class Study:
         self.metric_name, _ = primary_metric(self.task, {})
         self.higher_is_better = self.task != "regression"
 
+    def n_eff(self) -> float:
+        """ばらつきの見積もりに使う検証データの行数。
+
+        分類の macro-F1 はクラスごとの F1 の平均なので、件数の少ないクラスの数件で大きく動く。
+        クラスごとの件数 n_k から K² / Σ(1/n_k) を使う（件数がそろっていれば全体の行数と同じ。偏るほど小さい）。
+        """
+        n = max(int(self.n_val), 1)
+        seen = [c for c in self.val_classes if c > 0]
+        if self.task == "regression" or not seen:
+            return float(n)
+        return max(1.0, min(float(n), len(seen) ** 2 / sum(1.0 / c for c in seen)))
+
     def noise(self, value: float) -> float:
         """検証指標のばらつきの目安（標準誤差）。分類は割合の、回帰は RMSE の標準誤差の近似。"""
-        n = max(int(self.n_val), 1)
+        n = self.n_eff()
         if self.task == "regression":
             return abs(value) / math.sqrt(2.0 * n)
         p = min(max(float(value), 0.05), 0.95)
@@ -516,8 +604,7 @@ class Study:
                        for k in ("key", "label", "kind", "low", "high", "log", "choices", "ordered") if k in item}
                       for item in self.space],
             "trials": [{k: (dict(t[k]) if k == "params" else t[k])
-                        for k in ("n", "state", "params", "value", "epochs", "best_epoch", "sec", "reason", "how")
-                        if k in t} for t in self.trials],
+                        for k in TRIAL_FIELDS if k in t} for t in self.trials],
             "time_limit_sec": self.settings["time_limit_sec"], "elapsed_sec": round(time.time() - self.started, 1),
             "max_epochs": self.max_epochs, "patience": self.patience, "startup": self.sampler.n_startup,
             "prune": self.pruner is not None, "warmup": self.pruner.warmup if self.pruner is not None else 0,
@@ -536,16 +623,25 @@ class Study:
                 "test": first.get("_test"),
                 "within_noise": (first["state"] == "done" and first.get("value") is not None
                                  and abs(first["value"] - t["value"]) <= se)}
+            few = min(self.val_classes) if self.val_classes else None
             out["noise"] = {"se": se, "n_val": self.n_val, "small": self.n_val < SMALL_VAL,
+                            "n_eff": round(self.n_eff(), 1), "min_class": few,
+                            "few_class": few is not None and few < SMALL_CLASS,
                             "within": sum(1 for x in done if x is not t and abs(x["value"] - t["value"]) <= se)}
-            out["at_edge"] = [item["key"] for item in self.space
-                              if item["kind"] != "choice" and item["high"] > item["low"]
-                              and not 0.02 < to_unit(item, t["params"][item["key"]]) < 0.98]
-            # 早期終了が働く前にエポック数の上限に達した: 上限を増やせば、まだ良くなるかもしれない
+            # 最良の値が探索範囲の端にある項目（その先にもっと良い値があるかもしれない）と、どちらの端か
+            fields = {f["key"]: f for f in HPARAMS.get(self.fid, [])}
+            out["edge"] = {item["key"]: side for item in self.space
+                           if (side := edge_side(item, t["params"][item["key"]], fields.get(item["key"])))}
+            out["at_edge"] = list(out["edge"])
+            # エポック数の上限まで走り、最良が最後のほうにある: 上限を増やせば、まだ良くなるかもしれない
+            # （早期終了の待ちが上限より長い設定でも、最良が前半なら出さない）
+            window = min(self.patience, max(1, self.max_epochs // 2))
             out["at_cap"] = bool(t.get("best_epoch") and t.get("epochs") == self.max_epochs
-                                 and t["best_epoch"] > self.max_epochs - self.patience)
-            # 「フォームに反映」で使う値: 探索が実際に指定したもの（学習中に書き換わる実効値ではなく）
-            out["hparams"] = {**self.base_hp, **t["params"]}
+                                 and t["best_epoch"] > self.max_epochs - window)
+            out["best"]["cut"] = t.get("cut") or ""        # 確定の要求・時間の上限で、学習を途中で切り上げた
+            # 「フォームに反映」で使う値: 探索が実際に指定したもの（学習中に書き換わる実効値ではなく）。
+            # 早期終了は試行で使った値（フォームが 0 でも、学習し直して同じ所で止まるように）
+            out["hparams"] = {**self.base_hp, **t["params"], "early_stopping": self.patience}
         return out
 
     def publish(self) -> None:
@@ -638,9 +734,15 @@ class Study:
             raise
         if meta.get("n_val"):
             self.n_val = int(meta["n_val"])                 # 実際の検証データの行数
+        per_class = ((meta.get("metrics") or {}).get("val") or {}).get("per_class") or []
+        if per_class:
+            self.val_classes = [int(c.get("support") or 0) for c in per_class if isinstance(c, dict)]
         trial.update(state="done", score=score, value=float(value), best_epoch=meta.get("best_epoch"),
                      epochs=meta.get("epochs_run") or trial["epochs"],
                      _test=abs(test) if test is not None and math.isfinite(test) else None)
+        cut = trial.pop("_cut", "")
+        if cut and trial["epochs"] < self.max_epochs:       # 上限より前に、確定の要求・時間の上限で学習を終えた
+            trial.update(cut=cut, reason=f"{cut}のため {trial['epochs']} エポックで切り上げ")
         if self.best is None or score > self.best["score"]:
             old = self.best
             self.best = {"run_id": run_id, "score": score, "trial": trial, "result": res}
@@ -680,6 +782,7 @@ class Study:
                     raise
                 except Exception as e:  # noqa: BLE001 — 続けられない失敗。残せるモデルがあれば、それで確定する
                     if self.best is None:
+                        self._give_up("失敗")
                         raise
                     self.stop_reason = f"エラーで中断（{type(e).__name__}: {e}）"[:200]
                     job.log(f"探索を中断します: {self.stop_reason}")
@@ -693,16 +796,31 @@ class Study:
                 if reason and self.best is not None:
                     self.stop_reason = reason
                     break
+            job.check_cancel()                              # 最後の試行の保存中に届いた中止も、ここで拾う
+            if self.best is None:
+                self._give_up("失敗")
+                last = next((t.get("reason") for t in reversed(self.trials) if t.get("reason")), "")
+                raise PrepError("完了した試行がありません" + (f"（{last}）" if last else ""))
+            out = self._finalize()
+            job.check_cancel()
+            return out
         except JobCancelled:                                # 中止: 途中の結果は残さない（残すなら「確定」を使う）
             if self.best is not None:
                 self._delete(self.best["run_id"])
                 self.best = None
-            self._sweep()
+            self._give_up("中止しました（結果は残していません）")
             raise
-        if self.best is None:
-            last = next((t.get("reason") for t in reversed(self.trials) if t.get("reason")), "")
-            raise PrepError("完了した試行がありません" + (f"（{last}）" if last else ""))
-        return self._finalize()
+
+    def _give_up(self, phase: str) -> None:
+        """モデルを残さずに終えるときの後始末: 消し残した run を片づけ、画面の一覧を最後の状態にする。"""
+        self._sweep()
+        for t in self.trials:
+            if t["state"] == "running":                     # 途中だった試行を「実行中」のまま残さない
+                t["state"] = "cancelled"
+        try:
+            self.job.update(phase=phase, eta_sec=None, tuning=self.summary())
+        except Exception:  # noqa: BLE001 — 元の例外を隠さない
+            pass
 
     def _finalize(self) -> dict:
         if not self.stop_reason:
@@ -712,6 +830,8 @@ class Study:
         run_id, res = self.best["run_id"], self.best["result"]
         meta = self.store.load_meta(run_id)
         if meta is None:
+            self.best = None                                # 画面の一覧に、もう無いモデルを「最良」と出さない
+            self._give_up("失敗")
             raise PrepError(f"最良のモデル（{run_id}）が見つかりません。探索中に削除された可能性があります")
         meta["tuning"] = summary
         meta["tuned"] = {"trials": summary["n_run"], "done": summary["n_done"], "pruned": summary["n_pruned"]}
@@ -724,7 +844,9 @@ class Study:
                      f"{self.metric_name} = {t['value']:.4g} / {format_params(self.space, t['params'])}")
         if hasattr(self.job, "show_run"):                   # 学習画面のチャートを、選んだ試行のものにする
             self.job.show_run(meta.get("curves"), meta.get("step_losses"))
-        self.job.update(pct=100.0, phase=f"完了（試行 {t['n']} を採用）", eta_sec=None, tuning=summary)
+        # steps: 1 エポックのステップ数（エポックごとの損失を、ステップ損失と同じ横軸に置くのに使う）
+        self.job.update(pct=100.0, phase=f"完了（試行 {t['n']} を採用）", eta_sec=None, tuning=summary,
+                        steps=t.get("_steps"))
         return {"run_id": run_id, "metrics": res.get("metrics"), "primary_metric": res.get("primary_metric"),
                 "tuning": {k: summary[k] for k in ("n_run", "n_done", "n_pruned", "n_failed", "best", "stop_reason")}}
 

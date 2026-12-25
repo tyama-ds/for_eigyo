@@ -175,7 +175,7 @@ class JobManager:
     def finish(self, job_id: str) -> bool:
         """自動チューニングを切り上げて、ここまでの最良を残す。"""
         job = self._jobs.get(job_id)
-        if not job or job.kind != "tune" or job.status not in ("queued", "running"):
+        if not job or job.kind != "tune" or job.status not in ("queued", "running") or job.cancelled:
             return False
         job._finish.set()
         job.log("確定の要求を受け付けました（残せるモデルができしだい終了します）")

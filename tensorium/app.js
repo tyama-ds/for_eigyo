@@ -336,7 +336,8 @@
     return tuneItems().filter((it) => (saved ? saved.includes(it.key) : it.on)).map((it) => it.key);
   }
   const tuneActive = () => !!S.tune.on && tuneItems().length > 0;
-  const tuneValRows = () => (S.validate && S.validate.split_counts ? S.validate.split_counts.val : null);   // 検証データの行数（未確認なら null）
+  const tuneValRows = () => (S.validate && S.validate.split_counts ? S.validate.split_counts.val             // 検証データの行数
+    : S.spec && S.spec.split && Number(S.spec.split.val) === 0 ? 0 : null);                                  // （未確認なら null。割合 0 は 0 行）
   function renderTune() {
     const items = tuneItems();
     $("#tune-card").classList.toggle("hidden", !items.length);
@@ -407,12 +408,12 @@
   }
   function renderEstimate() {
     const { values } = hpValues();
+    if (tuneActive()) renderTune();                         // エポック数・早期終了の変更を自動チューニングの説明に反映
     const n = S.validate ? S.validate.split_counts.train : null;
     if (!n || !values.epochs) { $("#hp-est").textContent = ""; return; }
     const steps = Math.ceil(n / Math.max(1, values.batch_size || 1));
     $("#hp-est").innerHTML = `学習 ${fmtInt(n)} 行 → 1 エポック ${fmtInt(steps)} ステップ × ${values.epochs} エポック = <b>${fmtInt(steps * values.epochs)}</b> ステップ` +
       (S.family === "hf" || S.family === "looped_hf" ? "（BERT base を CPU で回す場合、1 ステップ数秒が目安。GPU 推奨）" : "");
-    if (tuneActive()) renderTune();                         // エポック数・早期終了の変更を自動チューニングの説明に反映
   }
   async function startTraining() {
     const { values } = hpValues();
@@ -467,7 +468,7 @@
     $("#j-time").textContent = `経過 ${fmtDur(j.elapsed)}${eta}`;
     $("#j-prog .fill").style.width = Math.max(0, Math.min(100, pr.pct || 0)) + "%";
     $("#j-prog").classList.toggle("done", j.status !== "running");
-    $("#j-phase").textContent = (pr.phase || "") + (pr.epoch ? `　epoch ${pr.epoch}/${pr.epochs} · step ${pr.step}/${pr.steps}` : "") + (pr.loss !== undefined && pr.loss !== null ? ` · loss ${fmt(pr.loss)}` : "") + (pr.lr ? ` · lr ${pr.lr.toExponential(1)}` : "");
+    $("#j-phase").textContent = (pr.phase || "") + (pr.epoch ? "　" + (/epoch \d/.test(pr.phase || "") ? "" : `epoch ${pr.epoch}/${pr.epochs} · `) + `step ${pr.step}/${pr.steps}` : "") + (pr.loss !== undefined && pr.loss !== null ? ` · loss ${fmt(pr.loss)}` : "") + (pr.lr ? ` · lr ${pr.lr.toExponential(1)}` : "");
     $("#j-pct").textContent = (pr.pct || 0).toFixed(0) + "%";
     $("#j-cancel").classList.toggle("hidden", j.status !== "running" && j.status !== "queued");
     $("#j-finish").classList.toggle("hidden", !(isTune && j.status === "running"));
@@ -521,7 +522,7 @@
       { name: "完了", points: pts("done"), color: th.series[2], noLine: true, dots: true },
       { name: "打ち切り（途中の値）", points: pts("pruned"), color: th.muted, noLine: true, dots: true }].filter((x) => x.points.length);
     const ns = t.trials.map((x) => x.n);
-    Charts.line(canvas, { series, xLabel: "試行", yLabel: tuneMetric(t) + (t.higher_is_better ? "（大きいほど良い）" : "（小さいほど良い）"), empty: "最初の試行が終わると、ここに結果が出ます", xTicks: ns.filter((x, i, a) => a.length <= 12 || i % Math.ceil(a.length / 12) === 0) });
+    Charts.line(canvas, { series, xLabel: "試行", xFmt: (v) => String(Math.round(v)), yLabel: tuneMetric(t) + (t.higher_is_better ? "（大きいほど良い）" : "（小さいほど良い）"), empty: "最初の試行が終わると、ここに結果が出ます", xTicks: ns.filter((x, i, a) => a.length <= 12 || i % Math.ceil(a.length / 12) === 0) });
     if (legendEl) legendEl.innerHTML = series.map((x) => `<span><i style="background:${x.color}"></i>${esc(x.name)}</span>`).join("");
   }
   function tuneTable(t, sorted) {
@@ -529,11 +530,12 @@
     let rows = t.trials.slice();
     if (sorted) {                                           // 評価画面: 成績の良い順（完了 → 打ち切り → 失敗）
       const rank = { done: 0, pruned: 1, running: 2, failed: 3 };
-      rows.sort((a, b) => (rank[a.state] ?? 4) - (rank[b.state] ?? 4) || (a.value === null || b.value === null ? 0 : (t.higher_is_better ? b.value - a.value : a.value - b.value)));
+      const none = (x) => x.value === null || x.value === undefined;
+      rows.sort((a, b) => (rank[a.state] ?? 4) - (rank[b.state] ?? 4) || none(a) - none(b) || (none(a) ? a.n - b.n : (t.higher_is_better ? b.value - a.value : a.value - b.value)) || a.n - b.n);
     } else rows.reverse();                                  // 学習中: 新しい試行を上に
     const bestN = t.best ? t.best.n : null;
     return `<thead><tr><th class="num">試行</th><th>状態</th><th class="num">${esc(tuneMetric(t))}</th>${t.space.map((x) => `<th class="num">${esc(x.label)}</th>`).join("")}<th class="num">エポック</th><th class="num">時間</th><th>選び方</th></tr></thead><tbody>` +
-      rows.map((x) => `<tr${x.n === bestN ? ' style="font-weight:700"' : ""}><td class="num">${x.n === bestN ? "★ " : ""}${x.n}</td><td title="${esc(x.reason || "")}"><span class="tag ${x.state === "done" ? "categorical" : x.state === "pruned" ? "ignore" : x.state === "failed" ? "target" : "numeric"}">${esc(TUNE_STATE[x.state] || x.state)}</span></td><td class="num">${x.value === null || x.value === undefined ? "–" : fmt(x.value)}</td>${keys.map((k) => `<td class="num">${esc(tuneVal(x.params[k]))}</td>`).join("")}<td class="num">${x.epochs || "–"}${x.best_epoch ? ` <span class="dim">(最良 ${x.best_epoch})</span>` : ""}</td><td class="num">${x.sec === null || x.sec === undefined ? "–" : fmtDur(x.sec)}</td><td class="small dim">${esc(x.how || "")}</td></tr>`).join("") + "</tbody>";
+      rows.map((x) => `<tr${x.n === bestN ? ' style="font-weight:700"' : ""}><td class="num">${x.n === bestN ? "★ " : ""}${x.n}</td><td title="${esc(x.reason || "")}"><span class="tag ${x.state === "done" ? "categorical" : x.state === "pruned" || x.state === "cancelled" ? "ignore" : x.state === "failed" ? "target" : "numeric"}">${esc(TUNE_STATE[x.state] || x.state)}</span></td><td class="num">${x.value === null || x.value === undefined ? "–" : fmt(x.value)}</td>${keys.map((k) => `<td class="num">${esc(tuneVal(x.params[k]))}</td>`).join("")}<td class="num"${x.cut ? ` title="${esc(x.reason || "")}"` : ""}>${x.epochs || "–"}${x.best_epoch ? ` <span class="dim">(最良 ${x.best_epoch}${x.cut ? "・切り上げ" : ""})</span>` : ""}</td><td class="num">${x.sec === null || x.sec === undefined ? "–" : fmtDur(x.sec)}</td><td class="small dim">${esc(x.how || "")}</td></tr>`).join("") + "</tbody>";
   }
   function tuneResultCard(meta) {
     const t = meta.tuning, base = t.base, best = t.best, nz = t.noise || {};
@@ -544,19 +546,22 @@
     const baseNote = !base ? "" : !has(base.value) ? esc(TUNE_STATE[base.state] || "")
       : best.n === 1 ? "元の設定が最良でした"
       : base.within_noise ? `差は ${fmt(gain)}。ばらつきの範囲内で、はっきりした改善とは言えません`
-      : `調整で ${fmt(gain)} 改善`;
+      : `調整で ${fmt(gain)} 改善${has(nz.se) ? `（ばらつきの目安 ±${fmt(nz.se)}）` : ""}`;
     const testNote = test === null ? "テストデータなし（タスク設定でテストの割合が 0）"
       : base && has(base.test) && best.n !== 1 ? `元の設定は ${fmt(base.test)}（${better(test, base.test) > 0 ? `${fmt(better(test, base.test))} 改善` : better(test, base.test) < 0 ? `${fmt(-better(test, base.test))} 悪化` : "同じ"}）`
       : "探索に使っていないデータでの値";
     const label = (k) => (t.space.find((x) => x.key === k) || {}).label || k;
     const notes = [];
     if (nz.small) notes.push(`検証データが ${fmtInt(nz.n_val)} 行と少ないため、検証指標のばらつきが大きめです（目安 ±${fmt(nz.se)}）。`);
+    if (nz.few_class) notes.push(`検証データに、${fmtInt(nz.min_class)} 行しかないクラスがあります。${esc(tuneMetric(t))} はそのクラスの数件で大きく動くので、ばらつきの目安を広めに見積もっています（±${fmt(nz.se)}）。`);
+    if (best.cut) notes.push(`最良の試行は、「${esc(best.cut)}」のため ${fmtInt((t.trials.find((x) => x.n === best.n) || {}).epochs || 0)} エポックで学習を切り上げたモデルです（上限 ${t.max_epochs}）。最後まで学習すれば、さらに良くなる可能性があります。同じ設定で学習し直すと、結果は変わります。`);
     if (nz.within) notes.push(`最良との差がばらつきの目安（±${fmt(nz.se)}）に収まる試行が、ほかに ${nz.within} 件あります。これらの設定の優劣は、このデータでは区別できません。`);
-    if ((t.at_edge || []).length) notes.push(`最良の ${t.at_edge.map((k) => `「${esc(label(k))}」`).join("")} が探索範囲の端にあります。範囲の外にもっと良い値があるかもしれません（フォームの値を端の近くにして再実行すると、範囲がその値まで広がります）。`);
-    if (t.at_cap) notes.push(`最良の試行は、早期終了が働く前にエポック数の上限（${t.max_epochs}）に達しました。エポック数を増やすと、さらに良くなる可能性があります。`);
+    const sideJa = (k) => ({ low: "（下端）", high: "（上端）" }[(t.edge || {})[k]] || "");
+    if ((t.at_edge || []).length) notes.push(`最良の ${t.at_edge.map((k) => `「${esc(label(k))}」${sideJa(k)}`).join("")} が探索範囲の端にあります。その先にもっと良い値があるかもしれません（フォームに範囲より外の値を入れて再実行すると、その値まで範囲が広がります）。`);
+    if (t.at_cap) notes.push(`最良の試行は、エポック数の上限（${t.max_epochs}）まで学習し、終盤まで検証指標が良くなっていました。エポック数を増やすと、さらに良くなる可能性があります。`);
     if (test !== null && base && has(base.test) && best.n !== 1 && better(test, base.test) < 0) notes.push("テストデータでは元の設定のほうが良い結果です。検証データに合いすぎた設定を選んだ可能性があります。");
     return `<div class="card"><div class="card-head"><h2>⚙ 自動チューニングの結果 <span class="muted small">${esc(t.stop_reason || "")} · ${fmtDur(t.elapsed_sec)}</span></h2>
-      <button class="btn sm" id="e-tune-apply" title="この実行のハイパーパラメータを、モデル選択のフォームに入れます">この設定をフォームに反映</button></div>
+      <button class="btn sm" id="e-tune-apply" title="この実行のハイパーパラメータを、モデル選択のフォームに入れます（早期終了は、試行で使った ${t.patience} エポック）">この設定をフォームに反映</button></div>
       <div class="tiles">
         <div class="tile"><div class="k">試した設定</div><div class="v">${t.n_run}<small>/ ${t.n_trials} 試行</small></div><div class="d">完了 ${t.n_done} · 打ち切り ${t.n_pruned}${t.n_failed ? ` · 失敗 ${t.n_failed}` : ""}</div></div>
         <div class="tile hero"><div class="k">最良（試行 ${best.n}）の検証 ${esc(tuneMetric(t))}</div><div class="v">${fmt(best.value)}</div><div class="d">${t.space.map((x) => `${esc(x.label)} ${esc(tuneVal(best.params[x.key]))}`).join(" · ")}</div></div>
@@ -579,13 +584,15 @@
   function tuneParamChart(t, key) {
     const item = t.space.find((x) => x.key === key); if (!item) return;
     const th = Charts.theme();
-    const xOf = (v) => item.kind === "choice" ? item.choices.findIndex((c) => c === v) : item.log ? Math.log10(v) : v;
+    const xOf = (v) => item.kind === "choice" ? item.choices.findIndex((c) => c === v) : item.log ? Math.log10(Math.max(v, item.low)) : v;   // 対数の軸: 0 は下端に置く
     const pts = (state) => t.trials.filter((x) => x.state === state && x.value !== null && x.value !== undefined && x.params[key] !== undefined).map((x) => [xOf(x.params[key]), x.value]).sort((a, b) => a[0] - b[0]);
     const series = [{ name: "完了", points: pts("done"), color: th.series[2], noLine: true, dots: true }, { name: "打ち切り（途中の値）", points: pts("pruned"), color: th.muted, noLine: true, dots: true }].filter((x) => x.points.length);
-    const opts = { series, xLabel: item.log ? `log10(${item.label})` : item.label, yLabel: tuneMetric(t), empty: "データなし" };
-    if (item.kind === "choice") opts.xTicks = item.choices.map((_, i) => i);
+    const opts = { series, xLabel: item.label + (item.log ? "（対数の軸）" : ""), yLabel: tuneMetric(t), empty: "データなし" };
+    if (item.kind === "choice") { opts.xTicks = item.choices.map((_, i) => i); opts.xFmt = (v) => tuneVal(item.choices[Math.round(v)]); }
+    else if (item.kind === "int") { opts.xTicks = Array.from({ length: item.high - item.low + 1 }, (_, i) => item.low + i).filter((x, i, a) => a.length <= 12 || i % Math.ceil(a.length / 12) === 0); opts.xFmt = (v) => String(Math.round(v)); }
+    else opts.xFmt = (v) => tuneVal(item.log ? Math.pow(10, v) : v);
     Charts.line($("#e-tune-param"), opts);
-    $("#e-tune-param-note").textContent = item.kind === "choice" ? "横軸: " + item.choices.map((c, i) => `${i} = ${tuneVal(c)}`).join("、") : item.log ? `横軸は対数（例: -3 は 0.001）。範囲 ${tuneRange(item)}` : `範囲 ${tuneRange(item)}`;
+    $("#e-tune-param-note").textContent = `点は試行 1 回ぶん。範囲 ${tuneRange(item)}`;
   }
   function applyTunedHparams(meta) {
     const schema = (S.catalog.hparams[meta.family] || []).map((f) => f.key);
@@ -594,7 +601,8 @@
     S.family = meta.family; store.set("family", S.family);
     if (meta.model && famUsesModel(meta.family)) { S.model = meta.model; store.set("model", S.model); }
     S.hparams[meta.family] = Object.assign({}, S.hparams[meta.family] || {}, picked); store.set("hparams", S.hparams);
-    toast("最良の設定をモデル選択のフォームに反映しました", "ok", 4000);
+    const es = Number(picked.early_stopping);
+    toast("最良の設定をモデル選択のフォームに反映しました" + (es > 0 ? `（早期終了は、試行で使った ${es} エポック）` : ""), "ok", 4000);
   }
   async function onJobFinished(j) {
     // 実行の一覧を読み直す前に選択を切り替える（完了直後に「評価へ」を押しても前回の実行を表示しないように）
@@ -605,7 +613,10 @@
       const tn = j.result.tuning;
       toast(`${tn ? `自動チューニング完了（${tn.n_run} 試行）` : "学習完了"}: ${pm.name || ""} ${pm.value !== undefined && pm.value !== null ? fmt(pm.value) : ""}（検証）`, "ok", 6000);
     } else if (j.status === "failed") toast((j.kind === "tune" ? "自動チューニングに失敗しました: " : "学習に失敗しました: ") + (j.error || ""), "err", 10000);
-    else if (j.status === "cancelled") toast(j.kind === "tune" ? "自動チューニングを中止しました（結果は残していません）" : "学習を中止しました", "", 4000);
+    else if (j.status === "cancelled" && j.kind === "tune" && j.result && j.result.run_id && S.runs.some((m) => m.id === j.result.run_id)) {
+      S.evalRun = j.result.run_id; S.predRun = j.result.run_id;      // 中止が完了の直後に届いた: モデルは保存済み
+      toast("中止の要求が完了に間に合わず、最良のモデルは保存されています（不要なら学習履歴から削除できます）", "", 8000);
+    } else if (j.status === "cancelled") toast(j.kind === "tune" ? "自動チューニングを中止しました（結果は残していません）" : "学習を中止しました", "", 4000);
     updateStepper(); updatePills();
   }
 
@@ -1156,8 +1167,11 @@
     $("#j-finish").onclick = async (e) => {
       if (!S.job) return;
       const btn = e.currentTarget; btn.disabled = true; S.finishing = S.job.id;      // 二度押しさせない
-      try { await POST(`/api/jobs/${S.job.id}/finish`); toast("確定を要求しました。残せるモデルができしだい終了します", "", 4000); }
-      catch (err) { btn.disabled = false; S.finishing = null; toast(err.message, "err"); }
+      try {
+        const r = await POST(`/api/jobs/${S.job.id}/finish`);
+        if (r.finishing) toast("確定を要求しました。残せるモデルができしだい終了します", "", 4000);
+        else toast("確定できませんでした（すでに終了したか、中止を要求済みです）", "err", 5000);
+      } catch (err) { btn.disabled = false; S.finishing = null; toast(err.message, "err"); }
     };
     // 学習
     $("#j-cancel").onclick = async () => {

@@ -99,7 +99,7 @@
       const th = theme(); const { ctx, w, h } = setup(canvas);
       const series = (opts.series || []).filter((s) => s.points && s.points.length);
       const pad = { l: 52, r: 14, t: 14, b: 30 };
-      if (!series.length) { ctx.fillStyle = th.muted; ctx.font = th.font; ctx.textAlign = "center"; ctx.fillText(opts.empty || "データなし", w / 2, h / 2); return; }
+      if (!series.length) { canvas._geo = null; ctx.fillStyle = th.muted; ctx.font = th.font; ctx.textAlign = "center"; ctx.fillText(opts.empty || "データなし", w / 2, h / 2); return; }
       const xs = [].concat(...series.map((s) => s.points.map((p) => p[0])));
       const ys = [].concat(...series.map((s) => s.points.map((p) => p[1]))).filter((v) => isFinite(v));
       let xr = extent(xs); if (xr[0] === xr[1]) xr = [xr[0] - 1, xr[1] + 1];
@@ -123,8 +123,8 @@
     // ホバー時は再描画してからクロスヘアを重ねる
     bind(canvas, draw, (e) => { draw(); onMoveWrapped(e); });
     function onMoveWrapped(e) {
-      const g = canvas._geo; if (!g) return;
-      const r = canvas.getBoundingClientRect(); const mx = e.clientX - r.left;
+      const g = canvas._geo; if (!g) { hideTip(); return; }
+      const r = canvas.getBoundingClientRect(); const mx = e.clientX - r.left, my = e.clientY - r.top;
       let best = null;
       g.series.forEach((s) => { if (s.noHover) return; s.points.forEach((p) => { const d = Math.abs(g.X(p[0]) - mx); if (!best || d < best.d) best = { d, x: p[0] }; }); });
       if (!best || best.d > 40) { hideTip(); return; }
@@ -132,11 +132,12 @@
       ctx.strokeStyle = g.th.axis; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(x, g.pad.t); ctx.lineTo(x, g.h - g.pad.b); ctx.stroke(); ctx.setLineDash([]);
       const rows = g.series.map((s, i) => {
         if (s.noHover) return "";
-        let p = null; for (const q of s.points) { if (q[0] === best.x) { p = q; break; } }
+        let p = null, pd = Infinity;
+        for (const q of s.points) { if (q[0] !== best.x || !isFinite(q[1])) continue; const d = Math.abs(g.Y(q[1]) - my); if (d < pd) { p = q; pd = d; } }
         if (!p) return "";
         return `<div><i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${s.color || g.th.series[i % 8]};margin-right:6px"></i>${s.name}: <b>${fmt(p[1])}</b></div>`;
       }).join("");
-      showTip(e.clientX, e.clientY, `<div class="dim">${opts.xLabel || "x"} = ${fmt(best.x)}</div>${rows}`);
+      showTip(e.clientX, e.clientY, `<div class="dim">${opts.xLabel || "x"} = ${opts.xFmt ? opts.xFmt(best.x) : fmt(best.x)}</div>${rows}`);
     }
   }
 

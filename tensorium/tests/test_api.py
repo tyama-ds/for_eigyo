@@ -260,10 +260,6 @@ class TestTuneApi(ApiTestCase):
         self.assertEqual(st, 200, r)
         self.assertEqual((r["job"]["kind"], r["job"]["params"]["tune"]["n_trials"]), ("tune", 4))
         self.assertEqual(r["job"]["params"]["tune"]["params"], ["lr", "dropout"])
-        st, busy = self.call("POST", "/api/tune", body)                 # 実行中は次を受け付けない
-        self.assertIn(st, (200, 409))
-        if st == 200:
-            self.wait_job(busy["job_id"])
         job = self.wait_job(r["job_id"])
         self.assertEqual(job["status"], "done", job.get("error"))
         t = job["progress"]["tuning"]
@@ -284,6 +280,35 @@ class TestTuneApi(ApiTestCase):
         self.assertEqual(st, 200, pred)
         self.assertIsInstance(pred["predictions"][0]["pred"], float)
 
+
+    def test_only_one_job_runs_at_a_time(self):
+        """実行中は、次の自動チューニングも学習も受け付けない（run を消し合わないように）。"""
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("PyTorch が無い（開始の前に 400 で断る）")
+        self.call("POST", "/api/dataset/sample", {"name": "used_cars_ja.csv"})
+        spec = {"target": "価格_万円", "task": "regression", "roles": {"車両説明": "ignore", "年式": "numeric"},
+                "split": {"val": 0.2, "test": 0.1, "seed": 7}}
+        go, ready = threading.Event(), threading.Event()
+
+        def held(job):
+            ready.set()
+            go.wait(20)
+            return {}
+        job = srv.JOBS.start("tune", {}, held)
+        try:
+            self.assertTrue(ready.wait(20))
+            body = {"family": "tabular", "spec": spec, "hparams": {"epochs": 2}, "tune": {"n_trials": 2}}
+            for path in ("/api/tune", "/api/train"):
+                st, r = self.call("POST", path, body)
+                self.assertEqual(st, 409, (path, r))
+                self.assertIn("実行中", r["error"])
+            self.assertTrue(self.call("POST", f"/api/jobs/{job.id}/cancel")[1]["cancelled"])
+            self.assertFalse(self.call("POST", f"/api/jobs/{job.id}/finish")[1]["finishing"])   # 中止のあとは確定できない
+        finally:
+            go.set()
+        self.wait_job(job.id)
 
     def test_best_run_cannot_be_deleted_while_tuning(self):
         """探索の途中で最良の run を消すと結果を残せなくなるので、削除を断る。"""

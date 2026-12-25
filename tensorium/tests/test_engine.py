@@ -929,8 +929,9 @@ class TestTorchFamilies(unittest.TestCase):
         # 埋め込みを使い回した試行も、同じ設定で普通に学習し直したときと同じ結果になる
         from tcore.runs import load_meta
         t = load_meta(res["run_id"])["tuning"]
-        again = pl.train_run(self.cars, {"family": "sbert", "model": path, "spec": SPEC_REG,
-                                         "hparams": {**t["hparams"], "early_stopping": t["patience"]}}, Job("train", req))
+        self.assertEqual((t["hparams"]["early_stopping"], t["patience"]), (3, 3))        # フォームは 0。試行で使った値を返す
+        again = pl.train_run(self.cars, {"family": "sbert", "model": path, "spec": SPEC_REG,   # 「フォームに反映」と同じ値で
+                                         "hparams": t["hparams"]}, Job("train", req))
         self.assertAlmostEqual(again["metrics"]["val"]["rmse"], t["best"]["value"], delta=1e-3 * t["best"]["value"])
 
     def test_max_len_follows_model_limit(self):
