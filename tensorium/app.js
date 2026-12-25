@@ -13,10 +13,11 @@
     get(k, d) { try { const v = localStorage.getItem("tensorium." + k); return v === null ? d : JSON.parse(v); } catch (_) { return d; } },
     set(k, v) { try { localStorage.setItem("tensorium." + k, JSON.stringify(v)); } catch (_) { /* ignore */ } },
   };
-  const FAM_COLOR = { hf: "var(--violet)", sbert: "var(--cyan)", scratch: "var(--amber)", looped: "var(--pink)", tabular: "var(--green)", baseline: "var(--gray)" };
-  const FAM_SERIES = { hf: 6, sbert: 0, scratch: 3, looped: 4, tabular: 2, baseline: null };   // dataviz パレットの slot（0 起点）
-  const FAM_ICON = { hf: "🧬", sbert: "🧭", scratch: "⚡", looped: "🔁", tabular: "▦", baseline: "▁" };
-  const isLoopedRun = (m) => !!(m && (m.family === "looped" || (m.family === "tabular" && m.hparams && +m.hparams.loops > 1)));
+  const FAM_COLOR = { hf: "var(--violet)", sbert: "var(--cyan)", scratch: "var(--amber)", looped: "var(--pink)", looped_hf: "var(--orange)", tabular: "var(--green)", baseline: "var(--gray)" };
+  const FAM_SERIES = { hf: 6, sbert: 0, scratch: 3, looped: 4, looped_hf: 1, tabular: 2, baseline: null };   // dataviz パレットの slot（0 起点）
+  const FAM_ICON = { hf: "🧬", sbert: "🧭", scratch: "⚡", looped: "🔁", looped_hf: "🔂", tabular: "▦", baseline: "▁" };
+  const isLoopedRun = (m) => !!(m && (m.family === "looped" || m.family === "looped_hf" || (m.family === "tabular" && m.hparams && +m.hparams.loops > 1)));
+  const famUsesModel = (id) => !!(S.catalog && (S.catalog.families.find((f) => f.id === id) || {}).uses_model);   // 事前学習モデルを選ぶファミリーか
   const ROLE_LABEL = { target: "目的変数", text: "テキスト", numeric: "数値", categorical: "カテゴリ", ignore: "使わない" };
   const TYPE_LABEL = { numeric: "数値", categorical: "カテゴリ", text: "テキスト", datetime: "日時", id: "ID", empty: "空" };
   const LANG_LABEL = { ja: "日本語", multi: "多言語", en: "英語" };
@@ -101,7 +102,7 @@
     $("#ss-data").textContent = S.dataset ? `${S.dataset.name} · ${fmtInt(S.dataset.n_rows)} 行` : "CSV / XLSX を読み込む";
     $("#ss-task").textContent = S.spec && S.spec.target ? `${S.spec.target} · ${S.spec.task === "regression" ? "回帰" : "分類"}` : "目的変数・分割";
     const fam = S.catalog && S.catalog.families.find((f) => f.id === S.family);
-    $("#ss-model").textContent = fam ? fam.name + (S.model && (S.family === "hf" || S.family === "sbert") ? " · " + shortModel(S.model) : "") : "ファミリーとパラメータ";
+    $("#ss-model").textContent = fam ? fam.name + (S.model && fam.uses_model ? " · " + shortModel(S.model) : "") : "ファミリーとパラメータ";
     $("#ss-train").textContent = S.job ? ({ running: "学習中…", done: "完了", failed: "失敗", cancelled: "中止", queued: "待機中" }[S.job.status] || S.job.status) : "進捗と損失曲線";
     $("#ss-eval").textContent = S.runs.length ? `${S.runs.length} 件の実行` : "指標・誤差・混同行列";
   }
@@ -290,7 +291,7 @@
     $("#fams").innerHTML = cat.families.map((f) => {
       const av = famAvailable(f);
       return `<button class="fam ${f.id === S.family ? "on" : ""} ${av.ok ? "" : "off"}" data-fam="${f.id}" style="--fam-c:${FAM_COLOR[f.id]}">
-        <span class="badge ${av.ok ? "ok" : f.id === "hf" || f.id === "sbert" ? "warn" : "ng"}">${av.ok ? (f.downloads ? "要ダウンロード" : "オフライン可") : av.why}</span>
+        <span class="badge ${av.ok ? "ok" : f.uses_model ? "warn" : "ng"}">${av.ok ? (f.downloads ? "要ダウンロード" : "オフライン可") : av.why}</span>
         <div class="fam-ico">${FAM_ICON[f.id]}</div><div class="n">${esc(f.name)}</div><div class="s">${esc(f.short)}</div>
         <div class="meta"><span class="chip">速度: ${esc(f.speed)}</span><span class="chip">精度: ${esc(f.accuracy)}</span></div></button>`;
     }).join("");
@@ -298,7 +299,7 @@
     const f = cat.families.find((x) => x.id === S.family) || cat.families[0];
     $("#fam-desc").style.setProperty("--fam-c", FAM_COLOR[f.id]);
     $("#fam-desc").innerHTML = `<b>${esc(f.name)}</b> — ${esc(f.desc)}` + (f.requires.length ? `<div class="dim small" style="margin-top:4px">必要: ${f.requires.join(", ")}${f.optional ? `（任意: ${f.optional.join(", ")}）` : ""}</div>` : "");
-    const usesPreset = f.id === "hf" || f.id === "sbert";
+    const usesPreset = !!f.uses_model;
     $("#preset-card").classList.toggle("hidden", !usesPreset);
     if (usesPreset) renderPresets();
     renderHparams();
@@ -365,13 +366,13 @@
     if (!n || !values.epochs) { $("#hp-est").textContent = ""; return; }
     const steps = Math.ceil(n / Math.max(1, values.batch_size || 1));
     $("#hp-est").innerHTML = `学習 ${fmtInt(n)} 行 → 1 エポック ${fmtInt(steps)} ステップ × ${values.epochs} エポック = <b>${fmtInt(steps * values.epochs)}</b> ステップ` +
-      (S.family === "hf" ? "（BERT base を CPU で回す場合、1 ステップ数秒が目安。GPU 推奨）" : "");
+      (S.family === "hf" || S.family === "looped_hf" ? "（BERT base を CPU で回す場合、1 ステップ数秒が目安。GPU 推奨）" : "");
   }
   async function startTraining() {
     const { values } = hpValues();
     const as = S.augStatus;
     const useSyn = !!(as && as.enabled && augMatches(as));
-    const body = { spec: S.spec, family: S.family, model: (S.family === "hf" || S.family === "sbert") ? S.model : null, hparams: values, name: $("#m-name").value, use_synthetic: useSyn };
+    const body = { spec: S.spec, family: S.family, model: famUsesModel(S.family) ? S.model : null, hparams: values, name: $("#m-name").value, use_synthetic: useSyn };
     const btn = $("#m-train"); btn.disabled = true;
     try {
       const r = await POST("/api/train", body);
@@ -477,6 +478,16 @@
     try { const meta = await GET(`/api/runs/${S.evalRun}`); renderEval(meta); } catch (e) { toast(e.message, "err"); }
     updateStepper();
   }
+  // Looped × 事前学習: 層の組み替えを 1 行で（例: prelude 2 → コア 2 × 4 → coda 2）
+  function loopArchLabel(a) {
+    if (a.kind === "albert") return `ALBERT 共有層 × ${a.loops} ループ`;
+    return `prelude ${a.prelude} → コア ${a.core} × ${a.loops} → coda ${a.coda}`;
+  }
+  function loopArchTitle(a) {
+    if (a.kind === "albert") return `元の深さ ${a.natural_loops} ループ。${a.note || ""}`;
+    const init = { stepwise: "等間隔に選択", average: "重みを平均", contiguous: "連続する層" }[a.core_init] || a.core_init;
+    return `元 ${a.n_layers} 層のうち固有の層は ${a.unique_layers} 層。コアは元の第 ${a.core_src.map((i) => i + 1).join(", ")} 層から（${init}）。元と同じ深さになるのは ${a.natural_loops} ループ`;
+  }
   function metricTile(k, v, t, best) { return `<div class="metric ${best ? "best" : ""}"><div class="k">${k}</div><div class="v">${v}</div><div class="t">${t}</div></div>`; }
   function renderEval(meta) {
     const isReg = meta.task === "regression";
@@ -491,6 +502,7 @@
       `<span class="chip">${fmtDur(meta.duration_sec)} · ${esc(meta.device || "")}</span>`,
       meta.n_params ? `<span class="chip">${fmtInt(meta.n_params)} params</span>` : "",
       meta.best_epoch ? `<span class="chip">best epoch ${meta.best_epoch}/${meta.epochs_run}</span>` : "",
+      meta.loop_arch ? `<span class="chip" style="border-color:var(--orange)" title="${esc(loopArchTitle(meta.loop_arch))}">${esc(loopArchLabel(meta.loop_arch))}</span>` : "",
       meta.loops_selected ? `<span class="chip" style="border-color:var(--pink)">🔁 ${fmtInt(meta.loops_selected)} ループで推論</span>` : "",
       `<span class="chip">${esc(meta.dataset && meta.dataset.name)}</span>`,
     ].join("");
@@ -528,7 +540,7 @@
       const nm = (lc[0].name || "").toUpperCase();
       html += `<div class="card"><div class="card-head"><h2>🔁 ループ回数と検証指標 <span class="muted small">Looped Transformer · test-time compute</span></h2>
         <span class="chips"><span class="chip">学習時 ${fmtInt(meta.loops_train)} ループ</span><span class="chip" style="border-color:var(--pink)">推論時 ${fmtInt(meta.loops_selected)} ループ${meta.hparams && meta.hparams.loops_eval_requested ? "（指定）" : "（検証で自動選択）"}</span></span></div>
-        <p class="lead">再帰コアを何回適用するかで精度がどう変わるか。学習時より多く回しても改善するなら深さが効く問題です。予測画面でループ回数を変えて試せます。</p>
+        <p class="lead">再帰コアを何回適用するかで精度がどう変わるか。学習時より多く回しても改善するなら深さが効く問題です。予測画面でループ回数を変えて試せます。${meta.loop_arch ? `<br><span class="dim small">${esc(loopArchLabel(meta.loop_arch))} · ${esc(loopArchTitle(meta.loop_arch))}</span>` : ""}</p>
         <div class="chart short"><canvas id="e-loops"></canvas></div>
         <div class="hint">指標: ${esc(nm)}${isReg ? "（小さいほど良い）" : "（大きいほど良い）"}。学習時の最大ループ回数より右は外挿（学習で見ていない深さ）。</div></div>`;
     }

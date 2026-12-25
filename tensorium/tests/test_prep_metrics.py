@@ -157,9 +157,16 @@ class TestCatalog(unittest.TestCase):
     def test_presets_consistent(self):
         ids = [p["id"] for p in PRESETS]
         self.assertEqual(len(ids), len(set(ids)))
+        from tcore.catalog import FAMILIES
+        uses_model = {f["id"] for f in FAMILIES if f.get("uses_model")}
+        self.assertEqual(uses_model, {"hf", "sbert", "looped_hf"})
         for p in PRESETS:
-            self.assertTrue(set(p["families"]) <= {"hf", "sbert"}, p["id"])
+            self.assertTrue(set(p["families"]) <= uses_model, p["id"])
             self.assertIn(p["lang"], ("ja", "multi", "en"))
+            if "looped_hf" in p["families"]:                       # ループ化できるのは全体を微調整できるモデルだけ
+                self.assertIn("hf", p["families"], p["id"])
+        for fam in uses_model:                                         # どのファミリーにも選べるモデルがある
+            self.assertTrue(any(fam in p["families"] for p in PRESETS), fam)
         for fam, fields in HPARAMS.items():
             keys = [f["key"] for f in fields]
             self.assertEqual(len(keys), len(set(keys)), fam)

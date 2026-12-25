@@ -53,6 +53,16 @@ def load_hf_model(model_path: str, trust_remote_code: bool = False):
         raise ModelLoadError(explain_load_error(e, model_path)) from e
 
 
+def load_hf_skeleton(model_dir: str, trust_remote_code: bool = False):
+    """保存済みの config.json だけからモデルの骨組みを作る（重みは乱数。後で state_dict を読み込む）。"""
+    try:
+        from transformers import AutoConfig, AutoModel
+        cfg = AutoConfig.from_pretrained(model_dir, trust_remote_code=trust_remote_code)
+        return AutoModel.from_config(cfg, trust_remote_code=trust_remote_code)
+    except Exception as e:  # noqa: BLE001
+        raise ModelLoadError(explain_load_error(e, model_dir)) from e
+
+
 class HFEncoder(nn.Module):
     def __init__(self, model, pooling: str = "cls", freeze: bool = False):
         super().__init__()

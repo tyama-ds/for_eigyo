@@ -13,6 +13,8 @@
  6. 評価 → 指標タイルと混同行列 / 散布図
  7. 予測 → 手入力 1 件、ファイル一括（実測との比較）
  8. 履歴 → 一覧に実行が出る / 環境 → タイル表示
+ 9. Looped × 事前学習モデル（transformers があれば）→ ローカルの極小 BERT をループ化して学習し、
+    層の構成チップ・ループ回数の曲線・予測時のループ回数指定が出る
 """
 from __future__ import annotations
 
@@ -86,6 +88,13 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
     try:
         import torch  # noqa: F401
         have_torch = True
+    except ImportError:
+        pass
+    have_tf = False
+    try:
+        import tokenizers  # noqa: F401
+        import transformers  # noqa: F401
+        have_tf = True
     except ImportError:
         pass
     errors: list[str] = []
@@ -183,7 +192,7 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
             page.locator("#aug-result [data-go='model']").click()
             page.wait_for_selector("#panel-model.active")
             page.wait_for_selector("#fams .fam")
-            check("ファミリーカード 6 枚", page.locator("#fams .fam").count() == 6)
+            check("ファミリーカード 7 枚", page.locator("#fams .fam").count() == 7)
             fam = "scratch" if have_torch else "baseline"
             page.locator(f"#fams .fam[data-fam='{fam}']").click()
             page.wait_for_function(f"document.querySelector('#fams .fam.on').dataset.fam === '{fam}'")
@@ -238,6 +247,54 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
             check("一括予測の結果表", page.locator("#p-tbl tbody tr").count() == 200)
             check("実測との比較", "正解率" in page.locator("#p-res-metric").inner_text())
             shot(page, "07-predict")
+
+            # 9. Looped × 事前学習モデル: ローカルに作った極小 BERT（4 層）の重みをループ構造に載せて学習する
+            if have_torch and have_tf:
+                sys.path.insert(0, str(ROOT / "tests"))
+                from tiny_models import make_tiny_bert
+
+                from tcore import dataio
+                rows = dataio.read_table_bytes((ROOT / "sample_data" / "reviews_ja.csv").read_bytes(), "reviews_ja.csv")["rows"]
+                tiny = make_tiny_bert(tmp / "tiny-bert", [r[0] for r in rows], layers=4)
+                page.locator(".step[data-step='model']").click()
+                page.wait_for_selector("#panel-model.active")
+                page.locator("#fams .fam[data-fam='looped_hf']").click()
+                page.wait_for_function("document.querySelector('#fams .fam.on').dataset.fam === 'looped_hf'")
+                check("Looped×事前学習: プリセット一覧が出る", not page.locator("#preset-card").evaluate("e => e.classList.contains('hidden')")
+                      and page.locator("#presets .preset").count() >= 10)
+                check("Looped×事前学習: 東北大 BERT を選べる", page.locator("#presets .preset[data-id='tohoku-nlp/bert-base-japanese-v3']").count() == 1)
+                check("Looped×事前学習: 層の構成を選べる", page.locator("[data-hp='layout'] option").count() == 3)
+                page.locator("#m-model").fill(tiny)
+                page.locator("#m-model").dispatch_event("input")
+                for key, val in (("epochs", "1"), ("max_len", "48"), ("lr", "0.001")):
+                    page.locator(f"[data-hp='{key}']").fill(val)
+                    page.locator(f"[data-hp='{key}']").dispatch_event("input")
+                page.locator("#m-name").fill("E2E Looped 事前学習")
+                check("Looped×事前学習: 学習ボタンが有効", not page.locator("#m-train").is_disabled())
+                shot(page, "04b-model-looped-hf")
+                page.locator("#m-train").click()
+                page.wait_for_selector("#panel-train.active")
+                page.wait_for_function("document.querySelector('#j-title').textContent.includes('E2E Looped')", timeout=15000)
+                page.wait_for_function("['完了','失敗','中止'].some(s => document.querySelector('#j-status').textContent.includes(s))", timeout=240000)
+                status = page.locator("#j-status").inner_text()
+                check("Looped×事前学習: 学習が完了", "完了" in status, status + " / " + page.locator("#j-log").inner_text()[-300:])
+                check("Looped×事前学習: ログに層の組み替え", "Looped 化" in page.locator("#j-log").inner_text())
+                page.locator("#j-eval").click()
+                page.wait_for_selector("#panel-eval.active")
+                page.wait_for_selector("#e-body .metric")
+                head = page.locator("#e-head").inner_text()
+                check("Looped×事前学習: 層の構成チップ", "prelude 1 → コア 2 × 2 → coda 1" in head, head)
+                check("Looped×事前学習: ループ回数の曲線", page.locator("#e-loops").count() == 1)
+                shot(page, "06b-eval-looped-hf")
+                page.locator("[data-go='predict']").first.click()
+                page.wait_for_selector("#panel-predict.active")
+                page.wait_for_selector("#p-form [data-col]")
+                check("Looped×事前学習: 予測でループ回数を指定できる", not page.locator("#p-loops-wrap").evaluate("e => e.classList.contains('hidden')"))
+                page.locator("#p-loops").fill("3")
+                page.locator("#p-form textarea[data-col='レビュー本文']").fill("掃除機を購入。期待以上でした。買ってよかった。")
+                page.locator("#p-one").click()
+                page.wait_for_selector("#p-one-res .result-hero", timeout=60000)
+                check("Looped×事前学習: 3 ループで予測", "3 ループで推論" in page.locator("#p-one-res").inner_text())
 
             # 8. 履歴 / 環境
             page.locator(".side-link[data-step='runs']").click()

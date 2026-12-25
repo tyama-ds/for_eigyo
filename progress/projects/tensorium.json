@@ -2,10 +2,10 @@
   "slug": "tensorium",
   "name": "Tensorium",
   "path": "tensorium/",
-  "summary": "CSV / XLSX を読み込み、Transformer 系モデルで回帰・分類を行う GUI スタジオ。LLM 知識蒸留によるデータ拡張つき。",
+  "summary": "CSV / XLSX を読み込み、Transformer 系モデルで回帰・分類を行う GUI スタジオ。LLM 知識蒸留によるデータ拡張、Looped Transformer（事前学習済みの重みも利用可）つき。",
   "status": "active",
-  "phase": "データ拡張タブを追加",
-  "progress": 75,
+  "phase": "Looped × 事前学習モデルを追加",
+  "progress": 80,
   "started": "2026-09-14",
   "ports": [
     8740
@@ -40,19 +40,40 @@
       "date": "2026-09-24"
     },
     {
+      "title": "Looped Transformer（重み共有の再帰コア・ループ回数の曲線）",
+      "state": "done",
+      "date": "2026-09-28"
+    },
+    {
+      "title": "Looped × 事前学習モデル（東北大 BERT などの重みをループ構造に載せる）",
+      "state": "done",
+      "date": "2026-12-25"
+    },
+    {
       "title": "実データでの精度検証",
       "state": "todo"
     }
   ],
   "next": [
+    "実データ・GPU で Looped × 事前学習と通常のファインチューニングを比較",
     "実データで拡張前後の精度を比較",
     "GPU 環境での学習時間の確認"
   ],
   "risks": [
     "合成データの品質が LLM に依存する",
-    "学習には PyTorch などの別途インストールが必要"
+    "学習には PyTorch などの別途インストールが必要",
+    "ループ化した事前学習モデルは実験的で、少量データの微調整では元のモデルの精度に届かない場合がある"
   ],
   "log": [
+    {
+      "date": "2026-12-25",
+      "summary": "Looped × 事前学習モデルを追加（東北大 BERT などの層を prelude / 再帰コア / coda に組み替え。差し替え時に自己検証）"
+    },
+    {
+      "date": "2026-09-28",
+      "summary": "Looped Transformer ファミリー（ゼロから学習・FT-Transformer のループ化）を追加",
+      "ref": "#51"
+    },
     {
       "date": "2026-09-24",
       "summary": "LLM 知識蒸留のデータ拡張タブを追加、レビュー指摘を修正",
@@ -64,7 +85,7 @@
       "ref": "#47"
     }
   ],
-  "updated": "2026-09-24",
+  "updated": "2026-12-25",
   "images": [
     {
       "file": "images/tensorium/2026-11-09-augment.jpg",

@@ -30,6 +30,9 @@ try:
 except ImportError:
     HAVE_TF = False
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tiny_models import make_tiny_bert  # noqa: E402
+
 from tcore import dataio  # noqa: E402
 from tcore.jobs import Job, JobCancelled  # noqa: E402
 
@@ -45,25 +48,6 @@ SPEC_REG = {"target": "価格_万円", "task": "regression",
 
 def load(name):
     return dataio.read_table_bytes((SAMPLES / name).read_bytes(), name)
-
-
-def make_tiny_bert(out: Path, texts: list[str]) -> str:
-    """ランダム初期化の極小 BERT + 文字単位 WordPiece トークナイザをローカルに保存。"""
-    from tokenizers import BertWordPieceTokenizer
-    from transformers import BertConfig, BertModel, PreTrainedTokenizerFast
-
-    out.mkdir(parents=True, exist_ok=True)
-    chars = sorted({ch for t in texts for ch in t if not ch.isspace()})
-    vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"] + chars + [f"##{c}" for c in chars]
-    (out / "vocab.txt").write_text("\n".join(vocab) + "\n", encoding="utf-8")
-    bwp = BertWordPieceTokenizer(vocab=str(out / "vocab.txt"), lowercase=False)
-    tok = PreTrainedTokenizerFast(tokenizer_object=bwp._tokenizer, unk_token="[UNK]", pad_token="[PAD]",
-                                  cls_token="[CLS]", sep_token="[SEP]", mask_token="[MASK]", model_max_length=128)
-    tok.save_pretrained(str(out))
-    cfg = BertConfig(vocab_size=len(vocab), hidden_size=32, num_hidden_layers=1, num_attention_heads=2,
-                     intermediate_size=64, max_position_embeddings=128)
-    BertModel(cfg).save_pretrained(str(out))
-    return str(out)
 
 
 @unittest.skipUnless(HAVE_TORCH, "torch が無いため skip")
@@ -227,6 +211,356 @@ class TestTorchFamilies(unittest.TestCase):
         self.assertGreater(res["metrics"]["val"]["r2"], 0.2)      # 表形式特徴の融合だけでも学習できる
         p, out = self._roundtrip(res["run_id"], self.cars)
         self.assertEqual(len(out["predictions"]), 5)
+
+    # ---- Looped × 事前学習モデル（looped_hf）
+
+    @staticmethod
+    def _tiny_cfg(kind: str = "bert", layers: int = 6):
+        from transformers import AlbertConfig, BertConfig, ModernBertConfig
+        kw = {"vocab_size": 60, "hidden_size": 32, "num_hidden_layers": layers, "num_attention_heads": 2,
+              "intermediate_size": 64, "max_position_embeddings": 64}
+        if kind == "albert":
+            return AlbertConfig(embedding_size=16, **kw)
+        if kind == "modernbert":
+            return ModernBertConfig(global_attn_every_n_layers=3, local_attention=8, pad_token_id=0, bos_token_id=1,
+                                    eos_token_id=2, cls_token_id=1, sep_token_id=2, **kw)
+        return BertConfig(**kw)
+
+    @staticmethod
+    def _tiny_batch():
+        import torch
+        g = torch.Generator().manual_seed(0)
+        ids = torch.randint(3, 60, (3, 10), generator=g)
+        mask = torch.ones(3, 10, dtype=torch.long)
+        mask[1, 7:] = 0
+        mask[2, 4:] = 0
+        return {"input_ids": ids * mask, "attention_mask": mask}
+
+    def test_looped_hf_partition_and_indices(self):
+        from tcore.engine.looped_hf import layout_partition, plan_partition, stepwise_indices
+        # 構成プリセット: 深くする = 全層を 3 等分、軽くする = 両端 N/6 層 + 2 層以上のコア
+        deepen = {12: (4, 4, 4), 6: (2, 2, 2), 24: (8, 8, 8), 22: (7, 8, 7), 5: (1, 3, 1), 4: (1, 2, 1), 3: (1, 1, 1),
+                  2: (0, 2, 0), 1: (0, 1, 0)}
+        compress = {12: (2, 2, 2), 6: (1, 2, 1), 24: (4, 4, 4), 22: (3, 3, 3), 4: (0, 2, 0), 2: (0, 2, 0), 1: (0, 1, 0)}
+        for n, want in deepen.items():
+            self.assertEqual(layout_partition(n, "deepen"), want, n)
+            self.assertEqual(sum(want), n)                                 # 全層を残す
+        for n, want in compress.items():
+            self.assertEqual(layout_partition(n, "compress"), want, n)
+        self.assertEqual(layout_partition(12, "custom", 3, 2, 1), (3, 2, 1))
+        self.assertEqual(plan_partition(12, 2, 2, 2), (2, 2, 2))
+        self.assertEqual(plan_partition(6, 2, 2, 2), (2, 2, 2))
+        self.assertEqual(plan_partition(4, 2, 2, 2), (1, 2, 1))            # 入り切らない分は coda → prelude の順に減らす
+        self.assertEqual(plan_partition(2, 2, 2, 2), (0, 2, 0))
+        self.assertEqual(plan_partition(1, 2, 2, 2), (0, 1, 0))            # 1 層のモデルでもコアは 1 層
+        self.assertEqual(plan_partition(12, 0, 99, 0), (0, 12, 0))
+        self.assertEqual(stepwise_indices(8, 2), [3, 7])
+        self.assertEqual(stepwise_indices(8, 4), [1, 3, 5, 7])
+        self.assertEqual(stepwise_indices(8, 3), [2, 4, 7])
+        self.assertEqual(stepwise_indices(5, 5), [0, 1, 2, 3, 4])
+        for m in range(1, 25):                                             # 常に範囲内・狭義単調増加・末尾の層を含む
+            for k in range(1, m + 1):
+                idx = stepwise_indices(m, k)
+                self.assertEqual(idx[-1], m - 1)
+                self.assertTrue(all(0 <= a < b for a, b in zip(idx, idx[1:], strict=False)) and idx[0] >= 0, (m, k, idx))
+
+    @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
+    def test_looped_hf_identity_and_loops(self):
+        """全層を使って 1 ループなら元のモデルと同じ出力。ループ回数で出力が変わり、復元しても一致する。"""
+        import copy
+
+        import torch
+        from transformers import AutoModel
+
+        from tcore.engine.looped_hf import LoopedHFEncoder, apply_looping, restore_kwargs
+        batch = self._tiny_batch()
+        for kind, modes in (("bert", ("block", "sequence")), ("modernbert", (None,))):
+            torch.manual_seed(0)
+            cfg = self._tiny_cfg(kind)
+            base = AutoModel.from_config(cfg).eval()
+            with torch.no_grad():
+                ref = base(**batch).last_hidden_state[:, 0]
+            for mode in modes:
+                m = copy.deepcopy(base)
+                ctrl, info = apply_looping(m, 2, 2, 2, loops=1, core_init="contiguous", mode=mode)
+                self.assertEqual((info["prelude"], info["core"], info["coda"], info["unique_layers"]), (2, 2, 2, 6))
+                self.assertEqual(info["core_src"], [2, 3])
+                if kind == "modernbert":
+                    self.assertEqual(info["mode"], "sequence")          # 層ごとの属性を見るモデルは sequence に自動で切り替わる
+                else:
+                    self.assertEqual(info["mode"], mode)
+                enc = LoopedHFEncoder(m, ctrl, info).eval()
+                with torch.no_grad():
+                    self.assertTrue(torch.allclose(enc(batch), ref, atol=1e-5), f"{kind}/{mode}: 1 ループで元と一致しない")
+                    out3 = enc({**batch, "loops": 3})
+                self.assertEqual(ctrl.last_loops, 3)
+                self.assertFalse(torch.allclose(out3, ref, atol=1e-4))
+                self.assertIsNone(ctrl.override)                         # 上書きは 1 回の呼び出しだけ
+                enc.set_loops(2)
+                with torch.no_grad():
+                    out2 = enc(batch)
+                # 設定ファイルだけから骨組みを作り直し、state_dict を読み込めば同じ出力
+                m2 = AutoModel.from_config(cfg)
+                c2, i2 = apply_looping(m2, **restore_kwargs(info, {"loops_eval": 2}))
+                enc2 = LoopedHFEncoder(m2, c2, i2).eval()
+                enc2.load_state_dict(enc.state_dict())
+                with torch.no_grad():
+                    self.assertTrue(torch.allclose(enc2(batch), out2, atol=1e-6), f"{kind}/{mode}: 復元後に出力が変わる")
+                self.assertEqual(i2["mode"], info["mode"])
+        # sequence モードの重みキーは元のモデルと同じ形式（層番号が詰まるだけ）
+        m = AutoModel.from_config(self._tiny_cfg("bert"))
+        ctrl, info = apply_looping(m, 1, 2, 1, mode="sequence")
+        idx = {int(k.split(".")[2]) for k in m.state_dict() if k.startswith("encoder.layer.")}
+        self.assertEqual(idx, {0, 1, 2, 3})
+
+    @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
+    def test_looped_hf_core_init_and_training_controls(self):
+        import torch
+        from transformers import AutoModel
+
+        from tcore.engine.looped_hf import LoopedHFEncoder, LoopError, apply_looping, find_layer_list
+        batch = self._tiny_batch()
+        w = torch.linspace(-1, 1, 32)
+        cfg = self._tiny_cfg("bert")
+        # 自動のループ回数 = 元と同じ深さ（中間 4 層 / コア 2 層 = 2 回）。stepwise は各区間の最後の層
+        torch.manual_seed(1)
+        m = AutoModel.from_config(cfg)
+        ctrl, info = apply_looping(m, 1, 2, 1, core_init="stepwise")
+        self.assertEqual((info["natural_loops"], ctrl.loops, info["core_src"]), (2, 2, [2, 4]))
+        self.assertEqual(LoopedHFEncoder(m, ctrl, info).depth(), 6)
+        ctrl, info = apply_looping(AutoModel.from_config(cfg), 1, 2, 1, core_init="late")
+        self.assertEqual(info["core_src"], [3, 4])                         # coda の直前の 2 層
+        # 構成プリセット: 深くする = 全層を残す（自動のループ回数は 2）、軽くする = 中間 4 層を 2 層 × 2 ループに
+        ctrl, info = apply_looping(AutoModel.from_config(cfg), layout="deepen")
+        self.assertEqual((info["prelude"], info["core"], info["coda"], info["unique_layers"]), (2, 2, 2, 6))
+        self.assertEqual((info["natural_loops"], ctrl.loops, info["core_init"]), (1, 2, "kept"))
+        ctrl, info = apply_looping(AutoModel.from_config(cfg), layout="compress")
+        self.assertEqual((info["prelude"], info["core"], info["coda"], info["unique_layers"]), (1, 2, 1, 4))
+        self.assertEqual((info["natural_loops"], ctrl.loops, info["core_src"]), (2, 2, [2, 4]))
+        ctrl, info = apply_looping(AutoModel.from_config(cfg), 1, 1, 1)
+        self.assertIn("2 層以上のコアを推奨", info["note"])                # 1 層コアは注意を出す
+        # average: 束ねる層（2 層目と 4 層目、3 層目と 5 層目）の重みの平均
+        torch.manual_seed(1)
+        m = AutoModel.from_config(cfg)
+        orig = [layer.state_dict() for layer in m.encoder.layer]
+        ctrl, info = apply_looping(m, 1, 2, 1, core_init="average", mode="sequence")
+        key = "attention.self.query.weight"
+        got = list(m.encoder.layer._modules.values())
+        self.assertTrue(torch.allclose(got[1].state_dict()[key], (orig[1][key] + orig[3][key]) / 2, atol=1e-7))
+        self.assertTrue(torch.allclose(got[2].state_dict()[key], (orig[2][key] + orig[4][key]) / 2, atol=1e-7))
+        self.assertTrue(torch.equal(got[0].state_dict()[key], orig[0][key]))            # prelude / coda は元のまま
+        self.assertTrue(torch.equal(got[3].state_dict()[key], orig[5][key]))
+        for mode in ("block", "sequence"):
+            # 学習時のループ回数は loops_min..loops の一様ランダム
+            m = AutoModel.from_config(cfg)
+            ctrl, info = apply_looping(m, 1, 1, 1, loops=4, loops_min=2, mode=mode)
+            enc = LoopedHFEncoder(m, ctrl, info).train()
+            seen = set()
+            for _ in range(40):
+                enc(batch)
+                seen.add(ctrl.last_loops)
+            self.assertEqual(seen, {2, 3, 4}, mode)
+            # truncated backprop（末尾 1 ループだけ勾配）: 注入なしなら prelude に勾配は届かない
+            m = AutoModel.from_config(cfg)
+            ctrl, info = apply_looping(m, 1, 1, 1, loops=3, backprop_loops=1, mode=mode)
+            enc = LoopedHFEncoder(m, ctrl, info).train()
+            (enc(batch) * w).pow(2).sum().backward()
+            layers = list(find_layer_list(m)[2]._modules.values())
+            self.assertFalse(any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in layers[0].parameters()), mode)
+            self.assertTrue(any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in layers[1].parameters()), mode)
+            # ゲート付き入力注入: ゲートは 0 で始まり（= 注入なしと同じ出力）、勾配が流れて prelude にも届く
+            torch.manual_seed(2)
+            m = AutoModel.from_config(cfg)
+            plain = AutoModel.from_config(cfg)
+            plain.load_state_dict(m.state_dict())
+            ctrl, info = apply_looping(m, 1, 1, 1, loops=3, backprop_loops=1, injection="gate", mode=mode)
+            c0, i0 = apply_looping(plain, 1, 1, 1, loops=3, mode=mode)
+            enc, enc0 = LoopedHFEncoder(m, ctrl, info), LoopedHFEncoder(plain, c0, i0)
+            self.assertIn("loop.inj_gate", dict(enc.named_parameters()))
+            with torch.no_grad():
+                self.assertTrue(torch.allclose(enc.eval()(batch), enc0.eval()(batch), atol=1e-6), mode)
+                ctrl.inj_gate.fill_(0.5)
+                self.assertFalse(torch.allclose(enc(batch), enc0(batch), atol=1e-4), mode)
+            enc.train()
+            (enc(batch) * w).pow(2).sum().backward()
+            self.assertGreater(float(ctrl.inj_gate.grad.abs()), 0.0, mode)
+            layers = list(find_layer_list(m)[2]._modules.values())
+            self.assertTrue(any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in layers[0].parameters()), mode)
+        # 凍結
+        m = AutoModel.from_config(cfg)
+        ctrl, info = apply_looping(m, 2, 1, 1)
+        enc = LoopedHFEncoder(m, ctrl, info, freeze="prelude")
+        layers = list(find_layer_list(m)[2]._modules.values())
+        self.assertFalse(any(p.requires_grad for p in m.embeddings.parameters()))
+        self.assertFalse(any(p.requires_grad for layer in layers[:2] for p in layer.parameters()))
+        self.assertTrue(all(p.requires_grad for layer in layers[2:] for p in layer.parameters()))
+        # エンコーダ・デコーダ型は断る
+        from transformers import T5Config
+        t5 = AutoModel.from_config(T5Config(vocab_size=60, d_model=32, d_kv=16, d_ff=64, num_layers=2, num_heads=2))
+        with self.assertRaises(LoopError):
+            apply_looping(t5, 1, 1, 1)
+
+    @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
+    def test_looped_hf_self_check_picks_safe_mode_or_refuses(self):
+        """差し替え時の自己検証: 出力が黙ってずれる組み込み方は選ばれず、直せなければ断って元に戻す。"""
+        import copy
+        from types import SimpleNamespace
+
+        import torch
+        from torch import nn
+        from transformers import AutoModel, DebertaV2Config
+
+        from tcore.engine.looped_hf import LoopedHFEncoder, LoopError, apply_looping
+        batch = self._tiny_batch()
+        # DeBERTa-v2（畳み込みあり）は「リストの先頭の層の直後」に畳み込みを掛ける。prelude なしで block にすると
+        # 畳み込みの位置がずれるため、検証で block が落ちて sequence が選ばれ、1 ループで元と同じ出力になる
+        torch.manual_seed(0)
+        cfg = DebertaV2Config(vocab_size=60, hidden_size=32, num_hidden_layers=4, num_attention_heads=2,
+                              intermediate_size=64, max_position_embeddings=64, relative_attention=True,
+                              position_buckets=16, pos_att_type=["p2c", "c2p"], norm_rel_ebd="layer_norm",
+                              share_att_key=True, conv_kernel_size=3, conv_act="gelu")
+        base = AutoModel.from_config(cfg).eval()
+        with torch.no_grad():
+            ref = base(**batch).last_hidden_state[:, 0]
+        m = copy.deepcopy(base)
+        ctrl, info = apply_looping(m, 0, 2, 2, loops=1)
+        self.assertEqual(info["mode"], "sequence")
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(LoopedHFEncoder(m, ctrl, info).eval()(batch), ref, atol=1e-5))
+        with self.assertRaises(LoopError):                                  # block を強制すると断る
+            apply_looping(copy.deepcopy(base), 0, 2, 2, loops=1, mode="block")
+
+        # 層の「位置」で引数が変わるエンコーダ: ループで位置がずれると、層が学習時と違う引数を受け取ってしまう
+        class ToyLayer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = nn.Linear(8, 8)
+
+            def forward(self, hidden_states, scale=1.0):
+                return hidden_states + scale * torch.tanh(self.lin(hidden_states))
+
+        class Toy(nn.Module):
+            def __init__(self, by_position: bool):
+                super().__init__()
+                self.config = SimpleNamespace(vocab_size=60, num_hidden_layers=4, pad_token_id=0, hidden_size=8)
+                self.emb = nn.Embedding(60, 8)
+                self.layers = nn.ModuleList([ToyLayer() for _ in range(4)])
+                self.by_position = by_position
+
+            def forward(self, input_ids, attention_mask=None):
+                h = self.emb(input_ids)
+                for i, layer in enumerate(self.layers):
+                    h = layer(h, scale=0.5 + i if self.by_position else 1.0)
+                return SimpleNamespace(last_hidden_state=h)
+
+        ok = Toy(by_position=False)
+        ctrl, info = apply_looping(ok, layout="compress")                   # 位置に依らないモデルはそのまま通る
+        self.assertEqual((info["prelude"], info["core"], info["coda"]), (0, 2, 0))
+        bad = Toy(by_position=True)
+        before = list(bad.layers)
+        with self.assertRaises(LoopError) as cm:
+            apply_looping(bad, layout="deepen")                             # 1 / 2 / 1 を 2 ループ → coda の位置がずれる
+        self.assertIn("引数", str(cm.exception))
+        self.assertIs(type(bad.layers), nn.ModuleList)                      # 失敗したら元の層リストに戻す
+        self.assertEqual([id(x) for x in bad.layers], [id(x) for x in before])
+
+    @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
+    def test_looped_hf_albert_keeps_pretrained_sharing(self):
+        """ALBERT は元から重み共有: 元の層数ぶんループすれば元と同じ出力で、回数だけを変えられる。"""
+        import copy
+
+        import torch
+        from transformers import AutoModel
+
+        from tcore.engine.looped_hf import LoopedHFEncoder, apply_looping, restore_kwargs
+        torch.manual_seed(0)
+        cfg = self._tiny_cfg("albert", layers=5)
+        base = AutoModel.from_config(cfg).eval()
+        batch = self._tiny_batch()
+        with torch.no_grad():
+            ref = base(**batch).last_hidden_state[:, 0]
+        m = copy.deepcopy(base)
+        ctrl, info = apply_looping(m, 2, 2, 2)                              # 分割の指定は無視される
+        self.assertEqual((info["kind"], info["natural_loops"], ctrl.loops), ("albert", 5, 5))
+        self.assertEqual(m.config.num_hidden_layers, 5)                     # モデルの設定は書き換えない
+        enc = LoopedHFEncoder(m, ctrl, info).eval()
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(enc(batch), ref, atol=1e-5))
+            self.assertFalse(torch.allclose(enc({**batch, "loops": 2}), ref, atol=1e-4))
+        m2 = AutoModel.from_config(cfg)
+        c2, i2 = apply_looping(m2, **restore_kwargs(info, {"loops_eval": 5}))
+        enc2 = LoopedHFEncoder(m2, c2, i2).eval()
+        enc2.load_state_dict(enc.state_dict())
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(enc2(batch), ref, atol=1e-5))
+
+    @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
+    def test_looped_hf_train_save_predict(self):
+        path = make_tiny_bert(self.tmp / "tiny4", [r[0] for r in self.reviews["rows"]], layers=4)
+        req = {"family": "looped_hf", "model": path, "spec": SPEC_CLS,
+               "hparams": {"epochs": 2, "batch_size": 32, "lr": 1e-5, "max_len": 4000, "early_stopping": 0,
+                           "head_hidden": "16", "layout": "custom", "prelude_layers": 1, "core_layers": 1,
+                           "coda_layers": 1, "core_init": "average", "loops_min": 1, "injection": "gate"}}
+        res, job = self._train(self.reviews, req)
+        self.assertIn("accuracy", res["metrics"]["val"])
+        from tcore.runs import load_meta, run_dir
+        meta = load_meta(res["run_id"])
+        arch = meta["loop_arch"]
+        self.assertEqual((arch["n_layers"], arch["prelude"], arch["core"], arch["coda"], arch["unique_layers"]), (4, 1, 1, 1, 3))
+        self.assertEqual((arch["natural_loops"], arch["core_init"], arch["injection"]), (2, "average", "gate"))
+        self.assertEqual(meta["loops_train"], 2)                            # loops = 0（自動）→ 元と同じ深さの 2 回
+        self.assertEqual(meta["hparams"]["loops"], 2)
+        self.assertEqual(meta["hparams"]["max_len"], 126)                   # モデルの位置埋め込み上限（128 − 2）に丸める
+        self.assertEqual([c["loops"] for c in meta["loop_curve"]], [1, 2, 3, 4])
+        self.assertIn(meta["loops_selected"], (1, 2, 3, 4))
+        self.assertTrue(meta["name"].startswith("Looped "))
+        self.assertTrue(any("Looped 化" in line for line in job.log_lines))
+        d = run_dir(res["run_id"])
+        self.assertTrue((d / "encoder" / "config.json").exists())
+        self.assertTrue((d / "model.pt").exists())
+        self.assertFalse(list((d / "encoder").glob("*.safetensors")) + list((d / "encoder").glob("*.bin")))
+        p, out = self._roundtrip(res["run_id"], self.reviews)
+        self.assertTrue(p.looped)
+        self.assertEqual(out["loops"], meta["loops_selected"])
+        self.assertAlmostEqual(sum(out["predictions"][0]["probs"]), 1.0, places=4)
+        small = {"name": "x", "columns": self.reviews["columns"], "rows": self.reviews["rows"][:5], "n_rows": 5}
+        again = p.predict_table(small)
+        self.assertEqual([r["probs"] for r in again["predictions"]], [r["probs"] for r in out["predictions"]])
+        out3 = p.predict_table(small, loops=3)
+        self.assertEqual(out3["loops"], 3)
+        # 保存時の最良ループ回数と同じ指標を、復元した予測器でも再現できる（学習時の検証と一致）
+        from tcore.engine.predictor import Predictor
+        p2 = Predictor(res["run_id"])
+        self.assertEqual(p2.model.encoder.loops_eval, meta["loops_selected"])
+        # 注入ゲートは 0 から動く。事前学習済みの重みとは別の、学習率の高いグループで学習される
+        import torch
+
+        from tcore.engine.pipeline import FAST_LR, param_groups
+        gate = float(torch.load(d / "model.pt", map_location="cpu")["encoder.loop.inj_gate"])
+        self.assertNotEqual(gate, 0.0)
+        groups = param_groups(p2.model, 1e-5)
+        self.assertEqual(len(groups), 2)
+        self.assertEqual((len(groups[1]["params"]), groups[1]["lr"], groups[1]["weight_decay"]), (1, FAST_LR, 0.0))
+        self.assertIs(groups[1]["params"][0], p2.model.encoder.loop.inj_gate)
+        self.assertFalse(any(q is p2.model.encoder.loop.inj_gate for q in groups[0]["params"]))
+        # 既定の設定（構成 = 深くする）: 4 層を 1 / 2 / 1 に分け、全層を残して 1〜2 ループ
+        req2 = {"family": "looped_hf", "model": path, "spec": SPEC_CLS,
+                "hparams": {"epochs": 1, "batch_size": 32, "lr": 1e-3, "max_len": 48, "early_stopping": 0}}
+        res2, _ = self._train(self.reviews, req2)
+        meta2 = load_meta(res2["run_id"])
+        a2 = meta2["loop_arch"]
+        self.assertEqual((a2["layout"], a2["prelude"], a2["core"], a2["coda"], a2["unique_layers"]), ("deepen", 1, 2, 1, 4))
+        self.assertEqual((meta2["loops_train"], meta2["hparams"]["loops"], meta2["hparams"]["loops_min"]), (2, 2, 1))
+        self.assertEqual(len(meta2["loop_curve"]), 4)
+        self._roundtrip(res2["run_id"], self.reviews)
+
+    @unittest.skipUnless(HAVE_TF, "transformers が無いため skip")
+    def test_looped_hf_requires_model(self):
+        from tcore.engine.pipeline import train_run
+        from tcore.prep import PrepError
+        req = {"family": "looped_hf", "spec": SPEC_CLS, "hparams": {"epochs": 1}}
+        with self.assertRaises(PrepError):
+            train_run(self.reviews, req, Job("t", req))
 
     def test_model_load_error_is_explained(self):
         from tcore.engine.pipeline import train_run
