@@ -13,7 +13,7 @@ import hashlib
 import itertools
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .protocol import normalize_message, same_message
 
@@ -52,6 +52,11 @@ def continues_at(sent: list[dict], norm: list[dict], own_records: bool = False) 
 class PendingTurn:
     digest: bytes
     recoverable: bool
+    since: float = field(default_factory=time.monotonic)   # 確認待ちになった時刻
+
+    def expired(self, hold_sec: float) -> bool:
+        """確認待ちのまま hold_sec を過ぎたか（0 以下なら、過ぎない）。"""
+        return hold_sec > 0 and time.monotonic() - self.since >= hold_sec
 
 
 class Session:

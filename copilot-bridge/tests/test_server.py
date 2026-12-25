@@ -769,7 +769,7 @@ class FallbackTests(ServerTestCase):
         cls.cfg.model_fallbacks = ["opus", "gpt"]
         cls.cfg.model_cooldown_sec = 600
 
-    def test_usage_limit_is_429_without_changing_models_or_retrying(self):
+    def test_usage_limit_without_another_model_is_429_without_retrying(self):
         from bridge.pool import BridgeError
 
         seen = []
@@ -779,8 +779,12 @@ class FallbackTests(ServerTestCase):
             raise BridgeError("1 日の上限に達しました。午前9:00 にもう一度ご確認ください。", code="usage_limit")
 
         FakeWorker.responder = staticmethod(limited)
-        with self.assertRaises(urllib.error.HTTPError) as caught:
-            self.post({"model": "opus", "messages": [{"role": "user", "content": "quota check"}]})
+        fallbacks, self.cfg.model_fallbacks = self.cfg.model_fallbacks, []
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.post({"model": "opus", "messages": [{"role": "user", "content": "quota check"}]})
+        finally:
+            self.cfg.model_fallbacks = fallbacks
         self.assertEqual(caught.exception.code, 429)
         error = json.loads(caught.exception.read())["error"]
         self.assertEqual(error["type"], "rate_limit_error")
@@ -788,6 +792,54 @@ class FallbackTests(ServerTestCase):
         self.assertIn("午前9:00", error["message"])
         self.assertEqual(seen, ["Claude Opus"])
         self.assertNotIn("Claude Opus", self.get("/status")["cooldown"])
+
+    def test_usage_limit_switches_to_the_next_model_for_the_rest_of_the_day(self):
+        from bridge.pool import BridgeError
+
+        seen = []
+
+        def limited_on_opus(text, worker):
+            seen.append(worker.models_selected[-1])
+            if worker.models_selected[-1] == "Claude Opus":
+                raise BridgeError("1 日の上限に達しました。", code="usage_limit")
+            return "【最終回答】gpt です"
+
+        FakeWorker.responder = staticmethod(limited_on_opus)
+        try:
+            r = self.post({"model": "opus", "messages": [{"role": "user", "content": "quota switch 1"}]})
+            self.assertEqual(r["choices"][0]["message"]["content"], "gpt です")
+            self.assertEqual(seen, ["Claude Opus", "GPT-5"])
+            self.assertGreater(self.get("/status")["cooldown"]["Claude Opus"], 600)   # 冷却 600 秒ではなく、日付が変わるまで
+            # 次の要求は、最初から切り替え先で送る（上限のモデルを試し直さない）
+            self.post({"model": "opus", "messages": [{"role": "user", "content": "quota switch 2"}]})
+            self.assertEqual(seen, ["Claude Opus", "GPT-5", "GPT-5"])
+        finally:
+            self.bridge._cooldown.clear()
+            self.bridge._stalls.clear()
+
+    def test_no_reply_after_sending_is_retried_once_in_a_new_chat_with_the_next_model(self):
+        from bridge.pool import BridgeError
+
+        seen = []
+
+        def stalled_on_opus(text, worker):
+            seen.append((worker.models_selected[-1], worker.chats))
+            if worker.models_selected[-1] == "Claude Opus":
+                e = BridgeError("90 秒たっても生成が始まりません", code="submission_uncertain")
+                e.submitted = True
+                raise e
+            return "【最終回答】続けます"
+
+        FakeWorker.responder = staticmethod(stalled_on_opus)
+        try:
+            r = self.post({"model": "opus", "messages": [{"role": "user", "content": "stall switch"}]})
+            self.assertEqual(r["choices"][0]["message"]["content"], "続けます")
+            self.assertEqual([m for m, _ in seen], ["Claude Opus", "GPT-5"])
+            self.assertEqual(seen[1][1], seen[0][1] + 1)   # 同じ会話には送り直さない（新しい会話）
+            self.assertFalse(any(w["reserved"] for w in self.get("/status")["windows"]))
+        finally:
+            self.bridge._cooldown.clear()
+            self.bridge._stalls.clear()
 
     def test_security_check_is_403_without_changing_models_or_retrying(self):
         from bridge.pool import BridgeError

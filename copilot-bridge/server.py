@@ -78,7 +78,8 @@ class Bridge:
                              + integrity.summary(integrity.check())
                              + "\n元に戻す方法は README の「動かなくなったとき」を見てください") from e
         self.pool = WorkerPool([W(i, cfg) for i in range(max(1, int(cfg.windows)))],
-                               factory=lambda index: W(index, cfg), max_workers=int(cfg.max_windows or 0))
+                               factory=lambda index: W(index, cfg), max_workers=int(cfg.max_windows or 0),
+                               pending_hold_sec=float(cfg.pending_hold_sec or 0))
         self.started = time.time()
         self._log_lock = threading.Lock()
         self._cooldown: dict[str, float] = {}   # 画面の表示名 → この時刻まで使わない
@@ -129,6 +130,14 @@ class Bridge:
             if session.closed:
                 raise BridgeError("処理を待つ間に会話が閉じられました", code="conversation_unavailable")
             pending = session.pending
+            hold = float(self.cfg.pending_hold_sec or 0)
+            # 確認待ちのまま時間が過ぎた: 待つのをやめ、新しい Copilot 会話に履歴を送り直して続ける
+            # （回答は呼び出し元に返していないので、操作が二重に実行されることはない）
+            abandoned = False
+            if pending and pending.expired(hold) and (not pending.recoverable or pending.digest != request_digest(
+                    body, session.key, (request_id or "").strip(), warmup, own_format)):
+                session.pending = pending = None
+                abandoned = True
             if pending:
                 if not pending.recoverable or pending.digest != request_digest(
                         body, session.key, (request_id or "").strip(), warmup, own_format):
@@ -177,19 +186,28 @@ class Bridge:
                     return False
 
                 if pending and (not worker.resumed or session.worker_id != worker.id):
-                    detach = True
-                    raise BridgeError("回答待ちのタブを確認できません", code="conversation_unavailable")
+                    if hold <= 0:
+                        detach = True
+                        raise BridgeError("回答待ちのタブを確認できません", code="conversation_unavailable")
+                    # 回答待ちのタブは、もう無い（ほかの会話が使った・Edge が起動し直された）。待っても回収できない
+                    session.pending = pending = None
+                    abandoned = True
+                if abandoned:
+                    print(f"[{session.id}] 前の送信の結果を確認できないままです → 新しい会話に履歴を送り直して続けます", flush=True)
+                    worker.discard_pending_reply()
+                    fresh = True
                 if not fresh and not worker.resumed:
                     restored = restore()
                     fresh = not restored
                 # なぜ会話を作り直すのか・続きに何を足したのかを、コンソールと記録に残す（実機で「毎回新しい会話に
                 # なる」とき、理由が分からなかった）
-                reason = ("" if not fresh else "最初の要求" if not session.turns else
+                reason = ("" if not fresh else "前の送信の結果を確認できなかった" if abandoned else
+                          "最初の要求" if not session.turns else
                           "モデル・書式・ツール定義が変わった" if changed else
                           "届いた履歴が、前回送った分の続きになっていない" if not delta else
                           "このウインドウが別の会話に使われた（ウインドウ数より会話が多い）")
                 updated = bool(delta) and not fresh and delta[0]["role"] in ("system", "developer")
-                if fresh and session.turns:
+                if fresh and session.turns and not abandoned:
                     print(f"[{session.id}] 会話を作り直します: {reason}", flush=True)
                 elif updated:
                     delta, note = self._instruction_changes(session, delta)
@@ -223,13 +241,24 @@ class Bridge:
                     if pending:
                         # 本人確認やタイムアウトの後。ホームへの移動・再入力・再クリックはしない。
                         reply = worker.recover_reply()
-                        if not reply:
+                        if reply:
+                            print(f"[{session.id}] 元のタブで保留中の回答を取得しました", flush=True)
+                            session.pending = None
+                            text = ""
+                        elif pending.expired(hold):
+                            # 待っても回答が来なかった。同じタブで待ち続けず、新しい会話でやり直す
+                            print(f"[{session.id}] 確認待ちが {hold:.0f} 秒を過ぎても回答がありません → "
+                                  "新しい会話に履歴を送り直します", flush=True)
+                            session.pending = pending = None
+                            abandoned = fresh = True
+                            reason = "前の送信の結果を確認できなかった"
+                            worker.discard_pending_reply()
+                            reply = None
+                        else:
                             raise BridgeError("元のタブに新しい回答を確認できません。再送はしません",
                                               code="submission_uncertain")
-                        print(f"[{session.id}] 元のタブで保留中の回答を取得しました", flush=True)
-                        session.pending = None
-                        text = ""
                     remaining = list(candidates[1:]) if candidates else []
+                    stall_retries = max(0, int(self.cfg.stall_retries or 0))
                     while reply is None:
                         try:
                             if text is None:
@@ -259,6 +288,25 @@ class Bridge:
                             print(f"{e} → モデルを「{model_label or '既定'}」から「{nxt}」に切り替えてやり直します", flush=True)
                             model_label = nxt
                             fresh, text = True, None
+                        except BridgeError as e:
+                            # 送信したのに回答が来ない／利用上限: 同じ会話には送り直さず、新しい会話に履歴を送ってやり直す
+                            # （回答は呼び出し元に返していないので、操作が二重に実行されることはない）
+                            # 分割送信・暖機の途中で切れたときは対象外（どこまで届いたか分からない）
+                            stalled = e.code == "submission_uncertain" and e.submitted and not e.partial
+                            limited = e.code == "usage_limit"
+                            if not (stalled or limited) or stall_retries <= 0 or (limited and not remaining):
+                                raise
+                            stall_retries -= 1
+                            self._mark_cooldown(model_label, exhausted=limited)
+                            nxt = remaining.pop(0) if remaining else model_label
+                            print(f"{e}\n[{session.id}] → 新しい会話に履歴を送り直します"
+                                  + (f"（モデルを「{model_label or '既定'}」から「{nxt}」に切り替え）" if nxt != model_label else ""),
+                                  flush=True)
+                            worker.discard_pending_reply()
+                            model_label = nxt
+                            abandoned = fresh = True
+                            reason = "回答が来なかった／利用上限のため、新しい会話でやり直した"
+                            warmed, text = False, None
                 except BridgeError as e:
                     print(f"{e}", flush=True)
                     detach = True
@@ -342,7 +390,7 @@ class Bridge:
                 self._log({"session": session.id, "worker": worker.id, "fresh": fresh, "fresh_reason": reason, "restored": restored,
                            "instructions_updated": updated, "warmup": warmed, "own_format": own, "nudges": nudges,
                            "model": model_label,
-                           "sent": text, "reply": reply, "recovered": bool(pending),
+                           "sent": text, "reply": reply, "recovered": bool(pending), "abandoned_pending": abandoned,
                            "latency_sec": round(time.time() - t0, 1), **metadata},
                           session=session)
             except BridgeError as e:
@@ -352,7 +400,8 @@ class Bridge:
                     session.pending = PendingTurn(digest, recoverable=not e.partial and text is not None)
                     session.worker_id = worker.id
                 if session.pending:
-                    e.recheck = session.pending.recoverable
+                    # 期限がある設定では、同じ要求の再試行を必ずここまで通す（期限後に作り直せるように）
+                    e.recheck = session.pending.recoverable or hold > 0
                 raise
             finally:
                 worker.reply_diagnostics = None
@@ -493,18 +542,21 @@ class Bridge:
             print(f"モデル {cool} は冷却中のため後回しにします", flush=True)
         return warm + cool
 
-    def _mark_cooldown(self, label) -> None:
-        """詰まったモデルを冷却する。規定回数続いたら「今日の枠切れ」として日付が変わるまで外す。"""
+    def _mark_cooldown(self, label, exhausted: bool = False) -> None:
+        """詰まったモデルを冷却する。規定回数続いたら「今日の枠切れ」として日付が変わるまで外す。
+
+        exhausted: 画面に利用上限の表示が出た。回数を待たず、日付が変わるまで外す。
+        """
         if not label:
             return
         with self._cool_lock:
             n = self._stalls.get(label, 0) + 1
             self._stalls[label] = n
             limit = int(self.cfg.model_exhaust_after or 0)
-            if limit and n >= limit:
+            if exhausted or (limit and n >= limit):
                 until = _next_midnight()
                 self._cooldown[label] = until
-                print(f"モデル「{label}」は {n} 回続けて詰まったため、今日の枠切れとみなし日付が変わるまで"
+                print(f"モデル「{label}」は{'利用上限の表示が出た' if exhausted else f' {n} 回続けて詰まった'}ため、今日の枠切れとみなし日付が変わるまで"
                       f"（{time.strftime('%m/%d %H:%M', time.localtime(until))}）使いません", flush=True)
                 return
             if self.cfg.model_cooldown_sec:
