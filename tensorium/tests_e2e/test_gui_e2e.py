@@ -404,6 +404,7 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
                 check("自動チューニング: 元の設定との比較の文言", want in notes[2], f"{notes[2]} / {best['base']}")
                 check("自動チューニング: テスト指標の比較の文言", ("元の設定は" if best["n_best"] != 1 else "探索に使っていない") in notes[3], notes[3])
                 # 注意書き: 記録を書き換えて、出るべき文がすべて出るかを確かめる（あとで元に戻す）
+                shows_cut = "(document.querySelector('#e-tune-notes') || {textContent: ''}).textContent.includes('時間の上限')"
                 meta_path = tmp / "data" / "runs" / best["id"] / "meta.json"
                 original = meta_path.read_text(encoding="utf-8")
                 crafted = json.loads(original)
@@ -417,7 +418,8 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
                     page.locator(".side-link[data-step='runs']").click()
                     page.wait_for_selector("#panel-runs.active")
                     page.locator(".step[data-step='eval']").click()
-                    page.wait_for_selector("#e-tune-notes", timeout=15000)
+                    # 注意書きの枠は書き換え前から出ている。書き換えた記録で描き直されるまで待つ
+                    page.wait_for_function(shows_cut + " === true", timeout=15000)
                     warn = page.locator("#e-tune-notes").inner_text()
                     for label, text in (("検証データが少ない", "行と少ないため"), ("件数の少ないクラス", "4 行しかないクラス"),
                                         ("区別できない試行", "ほかに 3 件"), ("途中で切り上げたモデル", "「時間の上限」のため"),
@@ -432,7 +434,8 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
                 page.locator(".side-link[data-step='runs']").click()
                 page.wait_for_selector("#panel-runs.active")
                 page.locator(".step[data-step='eval']").click()
-                page.wait_for_selector("#e-tune-chart", timeout=15000)
+                # 元の記録で描き直されるまで待つ（書き換えた記録のカードのまま先へ進まない）
+                page.wait_for_function("document.querySelector('#e-tune-chart') && " + shows_cut + " === false", timeout=15000)
                 page.locator("#e-tune-apply").click()                # 最良の設定をフォームへ
                 page.locator(".step[data-step='model']").click()
                 page.wait_for_selector("#panel-model.active")
