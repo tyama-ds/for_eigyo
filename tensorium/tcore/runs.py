@@ -16,11 +16,14 @@ _ID_RE = re.compile(r"^[A-Za-z0-9_\-]{4,64}$")
 LIST_FIELDS = ("id", "name", "created", "family", "family_name", "model", "model_name", "task", "target",
                "dataset", "metrics", "duration_sec", "device", "n_params", "status", "primary_metric",
                "n_train", "n_val", "n_test", "n_synthetic", "classes", "spec", "hparams", "loops_selected",
-               "loops_train")
+               "loops_train", "tuned")
 
 
 def new_run_id() -> str:
-    return time.strftime("r%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+    while True:                                              # 同じ秒に続けて作っても重ならないように
+        run_id = time.strftime("r%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+        if not (RUNS_DIR / run_id).exists():
+            return run_id
 
 
 def run_dir(run_id: str, create: bool = False) -> Path:

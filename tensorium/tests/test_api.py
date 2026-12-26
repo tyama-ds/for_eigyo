@@ -212,6 +212,166 @@ class TestTrainPredictBaseline(ApiTestCase):
         self.assertFalse(self.call("POST", "/api/jobs/x/cancel")[1]["cancelled"])
 
 
+class TestTuneApi(ApiTestCase):
+    def test_catalog_lists_what_can_be_tuned(self):
+        st, cat = self.call("GET", "/api/catalog")
+        self.assertEqual(set(cat["tune"]), {"hf", "sbert", "scratch", "looped", "looped_hf", "tabular"})
+        for fid, items in cat["tune"].items():
+            fields = {f["key"]: f["label"] for f in cat["hparams"][fid]}
+            for item in items:
+                self.assertEqual(item["label"], fields[item["key"]], (fid, item["key"]))
+                self.assertIn(item["kind"], ("float", "int", "choice"))
+                self.assertIsInstance(item["on"], bool)
+        self.assertEqual(cat["tune_trials"]["default"], 15)
+
+    def test_tune_requests(self):
+        self.call("POST", "/api/dataset/sample", {"name": "used_cars_ja.csv"})
+        spec = {"target": "価格_万円", "task": "regression",
+                "roles": {"車両説明": "ignore", "メーカー": "categorical", "年式": "numeric", "走行距離_万km": "numeric"},
+                "split": {"val": 0.2, "test": 0.1, "seed": 7}}
+        st, r = self.call("POST", "/api/tune", {"family": "baseline", "spec": spec})
+        self.assertEqual(st, 400)
+        self.assertIn("自動チューニングに対応していません", r["error"])
+        st, r = self.call("POST", "/api/tune", {"family": "nope", "spec": spec})
+        self.assertEqual(st, 400)
+        self.assertFalse(self.call("POST", "/api/jobs/x/finish")[1]["finishing"])
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            pass
+        else:                                                           # 設定の誤りは、ジョブを始める前に返す
+            no_val = dict(spec, split={"val": 0.0, "test": 0.2, "seed": 7})
+            st, r = self.call("POST", "/api/tune", {"family": "tabular", "spec": no_val})
+            self.assertEqual(st, 400)
+            self.assertIn("検証データが必要", r["error"])
+            st, r = self.call("POST", "/api/tune", {"family": "tabular", "spec": spec, "tune": {"params": ["nope"]}})
+            self.assertEqual(st, 400)
+            self.assertIn("調整する項目", r["error"])
+            self.assertIsNone(srv.JOBS.current())
+        body = {"family": "tabular", "spec": spec, "hparams": {"epochs": 5, "early_stopping": 2},
+                "tune": {"n_trials": 4, "params": ["lr", "dropout"]}}
+        st, r = self.call("POST", "/api/tune", body)
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.assertEqual(st, 400)                                   # torch が無ければ理由を返す
+            self.assertIn("PyTorch", r["error"])
+            return
+        self.assertEqual(st, 200, r)
+        self.assertEqual((r["job"]["kind"], r["job"]["params"]["tune"]["n_trials"]), ("tune", 4))
+        self.assertEqual(r["job"]["params"]["tune"]["params"], ["lr", "dropout"])
+        job = self.wait_job(r["job_id"])
+        self.assertEqual(job["status"], "done", job.get("error"))
+        t = job["progress"]["tuning"]
+        self.assertEqual((t["n_run"], [s["key"] for s in t["space"]]), (4, ["lr", "dropout"]))
+        self.assertEqual(job["result"]["tuning"]["best"]["n"], t["best"]["n"])
+        self.assertFalse(self.call("POST", f"/api/jobs/{r['job_id']}/finish")[1]["finishing"])   # 終わったジョブ
+        run_id = job["result"]["run_id"]
+        st, meta = self.call("GET", f"/api/runs/{run_id}")
+        self.assertEqual(meta["tuning"]["best"]["value"], meta["metrics"]["val"]["rmse"])
+        for key in ("lr", "dropout"):                                   # 保存された設定は最良の試行のもの
+            self.assertEqual(meta["hparams"][key], t["best"]["params"][key])
+        st, runs = self.call("GET", "/api/runs")
+        mine = [m for m in runs["runs"] if m["id"] == run_id]
+        self.assertEqual(mine[0]["tuned"]["trials"], 4)
+        st, pred = self.call("POST", "/api/predict", {"run_id": run_id, "rows": [{"メーカー": "トヨタ", "年式": "2018",
+                                                                                 "走行距離_万km": "3.2"}],
+                                                      "columns": ["メーカー", "年式", "走行距離_万km"]})
+        self.assertEqual(st, 200, pred)
+        self.assertIsInstance(pred["predictions"][0]["pred"], float)
+
+
+    def test_only_one_job_runs_at_a_time(self):
+        """実行中は、次の自動チューニングも学習も受け付けない（run を消し合わないように）。"""
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("PyTorch が無い（開始の前に 400 で断る）")
+        self.call("POST", "/api/dataset/sample", {"name": "used_cars_ja.csv"})
+        spec = {"target": "価格_万円", "task": "regression", "roles": {"車両説明": "ignore", "年式": "numeric"},
+                "split": {"val": 0.2, "test": 0.1, "seed": 7}}
+        go, ready = threading.Event(), threading.Event()
+
+        def held(job):
+            ready.set()
+            go.wait(20)
+            return {}
+        job = srv.JOBS.start("tune", {}, held)
+        try:
+            self.assertTrue(ready.wait(20))
+            body = {"family": "tabular", "spec": spec, "hparams": {"epochs": 2}, "tune": {"n_trials": 2}}
+            for path in ("/api/tune", "/api/train"):
+                st, r = self.call("POST", path, body)
+                self.assertEqual(st, 409, (path, r))
+                self.assertIn("実行中", r["error"])
+            self.assertTrue(self.call("POST", f"/api/jobs/{job.id}/cancel")[1]["cancelled"])
+            self.assertFalse(self.call("POST", f"/api/jobs/{job.id}/finish")[1]["finishing"])   # 中止のあとは確定できない
+        finally:
+            go.set()
+        self.wait_job(job.id)
+
+    def test_best_run_cannot_be_deleted_while_tuning(self):
+        """探索の途中で最良の run を消すと結果を残せなくなるので、削除を断る。"""
+        from tcore import runs as runstore
+        run_id = runstore.new_run_id()
+        runstore.save_meta(run_id, {"id": run_id, "name": "暫定", "status": "done"})
+        go, ready = threading.Event(), threading.Event()
+
+        def fake_study(job):
+            job.update(tuning={"best": {"n": 1, "run_id": run_id}})
+            ready.set()
+            go.wait(20)
+            return {"run_id": run_id}
+        job = srv.JOBS.start("tune", {}, fake_study)
+        try:
+            self.assertTrue(ready.wait(20))
+            st, r = self.call("POST", f"/api/runs/{run_id}/delete")
+            self.assertEqual(st, 409, r)
+            self.assertIn("自動チューニング", r["error"])
+            self.assertIsNotNone(runstore.load_meta(run_id))
+        finally:
+            go.set()
+        self.wait_job(job.id)
+        st, r = self.call("POST", f"/api/runs/{run_id}/delete")           # 終われば消せる
+        self.assertEqual((st, r["deleted"]), (200, True))
+
+    def test_non_finite_numbers_are_sent_as_null(self):
+        """NaN / Infinity をそのまま返すとブラウザが JSON を読めず、画面が止まる。"""
+        from tcore import runs as runstore
+        run_id = runstore.new_run_id()
+        runstore.save_meta(run_id, {"id": run_id, "name": "発散", "status": "done", "created": "2026-01-01 00:00:00",
+                                    "metrics": {"val": {"rmse": float("nan"), "mae": 1.5}},
+                                    "curves": [{"epoch": 1, "val_loss": float("inf")}]})
+        try:
+            with urllib.request.urlopen(self.base + f"/api/runs/{run_id}") as r:
+                text = r.read().decode("utf-8")
+            self.assertNotIn("NaN", text)
+            self.assertNotIn("Infinity", text)
+            meta = json.loads(text, parse_constant=lambda c: self.fail(f"JSON に {c} が含まれる"))
+            self.assertEqual(meta["metrics"]["val"], {"rmse": None, "mae": 1.5})
+            self.assertIsNone(meta["curves"][0]["val_loss"])
+            st, runs = self.call("GET", "/api/runs")                      # 一覧も読める
+            self.assertIn(run_id, [m["id"] for m in runs["runs"]])
+        finally:
+            runstore.delete_run(run_id)
+        self.assertEqual(srv._finite({"a": [1.0, float("-inf"), (2, float("nan"))], "b": "x"}),
+                         {"a": [1.0, None, [2, None]], "b": "x"})
+
+    def test_run_ids_do_not_collide(self):
+        from unittest import mock
+
+        from tcore import runs as runstore
+        taken = runstore.new_run_id()
+        runstore.run_dir(taken, create=True)
+        try:
+            ids = iter([mock.Mock(hex=taken[-4:] + "0000"), mock.Mock(hex="ffff0000")])
+            with mock.patch.object(runstore.time, "strftime", return_value=taken[:-4]), \
+                    mock.patch.object(runstore.uuid, "uuid4", side_effect=lambda: next(ids)):
+                self.assertEqual(runstore.new_run_id(), taken[:-4] + "ffff")   # 既にあるフォルダの ID は使わない
+        finally:
+            runstore.delete_run(taken)
+
+
 class TestAugmentFlow(ApiTestCase):
     def test_profile_plan_generate_train(self):
         self.call("POST", "/api/dataset/sample", {"name": "reviews_ja.csv"})
