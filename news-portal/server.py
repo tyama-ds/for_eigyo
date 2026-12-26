@@ -2653,6 +2653,7 @@ def load_settings() -> dict:
 
 
 def save_settings(data: dict) -> None:
+    _ctx_forget()   # 接続先・モデル・文脈長を変えたかもしれない: 覚えた文脈長・トークン数の補正を測り直す
     with _settings_lock:
         tmp = SETTINGS_FILE.parent / (SETTINGS_FILE.name + ".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
@@ -4053,6 +4054,201 @@ def _extras_key(cfg: dict) -> tuple:
     return ((cfg.get("base_url") or "").rstrip("/"), cfg.get("model") or "")
 
 
+# ---- 接続先の実際の文脈長と、トークン数の実測（ローカルLLM）
+# 設定の文脈長（ctx_tokens）は利用者が入れた値で、接続先が実際にモデルを読み込んだ文脈長と違うことがある（LM Studio の既定は 4096、
+# Ollama は OLLAMA_CONTEXT_LENGTH を変えなければ多くの版で 4096）。また、量の見積もり（_est_tokens: 日本語1文字=1トークン）より
+# 実際のトークン数が多いモデルもある。どちらも「入力＋回答が文脈長からはみ出す → 回答が途中で切れる・見出しが出力されない」の原因になる。
+# そこで、(1) 接続先から読めた文脈長（_probe_ctx）と、文脈長超過のエラーに書かれた値を覚え、設定より小さければそちらを使う
+# (2) 応答の usage（実際の入力・出力トークン数）を見積もりと比べ、多ければその倍率で予算を縮める。どちらも安全側にだけ動かす。
+_CTX_SEEN: dict[tuple, dict] = {}     # (base_url, model) → {"ctx": 文脈長, "src": 読み取り元, "probe": 接続先から読めた値か}
+_CTX_PROBED: dict[tuple, float] = {}  # (base_url, model) → 最後に接続先へ問い合わせた時刻
+_TOK_SCALE: dict[tuple, float] = {}   # (base_url, model) → 実測トークン数 ÷ 見積もり（1.0 より大きいときだけ覚える）
+_USAGE_REJECTED: set = set()          # stream_options（usage を返す指定）を受け付けなかった接続先
+_ctx_lock = threading.Lock()
+CTX_PROBE_TTL = 120                   # 接続先の文脈長を問い合わせ直すまでの秒数
+CTX_MIN = 1024                        # これより小さい文脈長は使わない（読み違いの保険）
+TOK_SCALE_MAX = 2.5                   # 見積もりの補正の上限
+TOK_SCALE_MIN_EST = 300               # これより短い入力・出力では補正を学ばない（チャットテンプレートの固定分の影響が大きい）
+_CTX_ERR_RE = re.compile(r"context|n_ctx|num_ctx|コンテキスト|文脈長|too many tokens|prompt is too long|token limit", re.I)
+_CTX_ERR_NUM_RES = [re.compile(p, re.I) for p in (
+    r"n_ctx\D{0,8}(\d{3,7})",                                             # llama.cpp: "n_ctx": 4096
+    r"context (?:length|size|window)[^\d]{0,40}?(\d{3,7})",              # 「context length of only 4096 tokens」
+    r"maximum context length is (\d{3,7})",                              # OpenAI 互換
+    r"available context size[^\d]{0,12}(\d{3,7})",                       # llama.cpp: the request exceeds the available context size (4096 tokens)
+    r"only (\d{3,7}) tokens")]
+
+
+def _ctx_refresh(cfg: dict, force: bool = False) -> None:
+    """接続先が実際に使っている文脈長を読み、設定のモデルの値と確かめられたら覚える（_eff_ctx が使う）。
+    問い合わせは CTX_PROBE_TTL 秒に1回（force=True なら今すぐ。モデルは最初の依頼で読み込まれるので、1回目の依頼の後に読み直す）。
+    読めなかったときは、前に読めた値・エラーから学んだ値を残す。接続先が答えなくても例外にしない。"""
+    if cfg.get("provider") != "local":
+        return
+    key, now = _extras_key(cfg), time.time()
+    with _ctx_lock:
+        if not force and now - _CTX_PROBED.get(key, 0.0) < CTX_PROBE_TTL:
+            return
+        _CTX_PROBED[key] = now
+    base = cfg.get("base_url") or LOCAL_DEFAULT_BASE
+    try:
+        ctx, src, _mx, exact = _probe_ctx(base, cfg.get("model") or "llama3.1", _host_is_internal(base))
+    except Exception:
+        return
+    if ctx and exact and ctx >= 256:
+        with _ctx_lock:
+            _CTX_SEEN[key] = {"ctx": int(ctx), "src": src, "probe": True}
+
+
+_CTX_ERR_PROMPT_RES = [re.compile(p, re.I) for p in (
+    r"n_prompt_tokens\D{0,8}(\d{2,7})",                                    # llama.cpp: "n_prompt_tokens": 5120
+    r"(\d{2,7}) tokens? in the (?:messages|prompt)",                        # OpenAI 互換: you requested N tokens (M in the messages, …)
+    r"prompt (?:has|is|contains|of) (\d{2,7}) tokens")]
+
+
+def _ctx_learn_from_error(cfg: dict, err: str, est_in: int = 0) -> int:
+    """文脈長超過のエラーから、接続先の文脈長と実際のトークン数を覚える。
+    戻り値: 0=文脈長のエラーではない ／ 1=文脈長のエラー（新しく分かったことは無い）／ 2=覚えた。
+    - 文脈長が書いてあれば、その値（いまの値より小さいときだけ）。同じ値がもう一度書いてあっても縮めない
+      （分かる前に作った依頼が遅れて断られただけ。以前はそのたびに 3/4 にして、4096 の接続先を 2304 まで縮めていた）
+    - 入力のトークン数が書いてあれば（llama.cpp の n_prompt_tokens）、見積もり est_in と比べて倍率を覚える
+    - どちらも書いていなければ、いまの値の 3/4（接続先から読めた値 probe があるときは変えない）"""
+    if cfg.get("provider") != "local" or not _CTX_ERR_RE.search(err or ""):
+        return 0
+    if not re.search(r"exceed|too long|too many|greater than|larger than|overflow|超|limit|maximum|requested|only \d", err, re.I):
+        return 0
+    key = _extras_key(cfg)
+    setting = int(cfg.get("ctx_tokens") or LOCAL_CTX_TOKENS_DEFAULT)
+    learned = False
+    for rx in _CTX_ERR_PROMPT_RES:   # 実際の入力のトークン数（見積もりより多ければ倍率を覚える）
+        m = rx.search(err)
+        if m and est_in >= TOK_SCALE_MIN_EST:
+            r = min(TOK_SCALE_MAX, int(m.group(1)) / est_in * 1.03)
+            with _ctx_lock:
+                if r > _TOK_SCALE.get(key, 1.0) + 0.02:
+                    _TOK_SCALE[key] = round(r, 3)
+                    learned = True
+            break
+    with _ctx_lock:
+        cur = _CTX_SEEN.get(key) or {}
+        now_ctx = min(setting, int(cur.get("ctx") or setting))
+        named = 0
+        for rx in _CTX_ERR_NUM_RES:
+            m = rx.search(err)
+            if m and int(m.group(1)) >= 256:
+                named = int(m.group(1))
+                break
+        if named:
+            if named < now_ctx:
+                _CTX_SEEN[key] = {"ctx": named, "src": "接続先のエラー（文脈長の超過）", "probe": False}
+                learned = True
+            elif not learned and est_in >= TOK_SCALE_MIN_EST:
+                # 文脈長は分かっていて、見積もりでは収まるはずの入力が断られた: 実際のトークン数は書かれた文脈長より多い
+                r = min(TOK_SCALE_MAX, named / est_in * 1.03)
+                if r > _TOK_SCALE.get(key, 1.0) + 0.02:
+                    _TOK_SCALE[key] = round(r, 3)
+                    learned = True
+        elif not learned and not cur.get("probe"):
+            n = max(CTX_MIN, int(now_ctx * 0.75))
+            if n < now_ctx:
+                _CTX_SEEN[key] = {"ctx": n, "src": "接続先のエラー（文脈長の超過。値は推定）", "probe": False}
+                learned = True
+    return 2 if learned else 1
+
+
+def _ctx_learn_from_length(cfg: dict, st: dict) -> bool:
+    """接続先が「長さ切れ」で止めた応答の usage から、実際の文脈長を推し量る。戻り値: 覚えたか。
+    入力＋出力のトークン数が 1024 の倍数（2048・4096・8192 …）にほぼ等しく、いまの文脈長より小さければ、そこが接続先の文脈長
+    （文脈長いっぱいで止まった）。出力だけが切りのよい数のときは、接続先の出力の上限（max_tokens の既定）なので覚えない。
+    接続先から読めた値（probe）があるときは変えない。"""
+    if cfg.get("provider") != "local" or not st.get("server_length"):
+        return False
+    pt, ct = _int_or(st.get("prompt_toks"), 0), _int_or(st.get("completion_toks"), 0)
+    if not pt or not ct:
+        return False
+    total = pt + ct
+    near = int(round(total / 1024.0)) * 1024
+    if near < 1024 or abs(total - near) > max(16, near // 100):
+        return False
+    if ct % 256 == 0 and total != near:
+        return False   # 出力の上限（切りのよい数）で止まっただけ
+    key = _extras_key(cfg)
+    setting = int(cfg.get("ctx_tokens") or LOCAL_CTX_TOKENS_DEFAULT)
+    with _ctx_lock:
+        cur = _CTX_SEEN.get(key) or {}
+        if cur.get("probe") or near >= min(setting, int(cur.get("ctx") or setting)):
+            return False
+        _CTX_SEEN[key] = {"ctx": near, "src": "応答が文脈長いっぱいで止まった（usage から）", "probe": False}
+    return True
+
+
+_CTX_SOFT_DONE: set = set()   # usage の無い接続先で、長さ切れから文脈長を見積もった（1回だけ。繰り返すと縮み続ける）
+
+
+def _ctx_learn_soft(cfg: dict, st: dict, est_total: int) -> bool:
+    """usage を返さない接続先が「長さ切れ」で止めたとき、入力＋出力の見積もりを文脈長とみなす（1つの接続先につき1回だけ）。
+    いまの文脈長の 9 割より小さいときだけ（接続先の出力の上限で止まっただけのこともあるので、繰り返しては縮めない）。"""
+    if cfg.get("provider") != "local" or not st.get("server_length") or st.get("prompt_toks"):
+        return False
+    key = _extras_key(cfg)
+    setting = int(cfg.get("ctx_tokens") or LOCAL_CTX_TOKENS_DEFAULT)
+    with _ctx_lock:
+        cur = _CTX_SEEN.get(key) or {}
+        now_ctx = min(setting, int(cur.get("ctx") or setting))
+        if key in _CTX_SOFT_DONE or cur.get("probe") or not (CTX_MIN <= est_total < now_ctx * 0.9):
+            return False
+        _CTX_SOFT_DONE.add(key)
+        _CTX_SEEN[key] = {"ctx": int(est_total), "src": "応答が長さ切れで止まった（入力＋出力の見積もり）", "probe": False}
+    return True
+
+
+def _tok_observe(cfg: dict, est_in: int, st: dict, raw_out: str = "") -> None:
+    """応答の usage（実際のトークン数）を見積もりと比べ、多ければ倍率を覚える（少ないときは変えない＝安全側）。"""
+    if cfg.get("provider") != "local":
+        return
+    ratios = []
+    pt, ct = _int_or(st.get("prompt_toks"), 0), _int_or(st.get("completion_toks"), 0)
+    if pt and est_in >= TOK_SCALE_MIN_EST:
+        ratios.append(pt / est_in)
+    est_out = _est_tokens(raw_out) if raw_out else 0
+    if ct and est_out >= TOK_SCALE_MIN_EST and not st.get("capped"):   # 途中で止めた回は、受け取った分と usage が合わない
+        ratios.append(ct / est_out)
+    if not ratios:
+        return
+    r = min(TOK_SCALE_MAX, max(ratios) * 1.03)   # 3% の余裕
+    key = _extras_key(cfg)
+    with _ctx_lock:
+        if r > _TOK_SCALE.get(key, 1.0) + 0.02:
+            _TOK_SCALE[key] = round(r, 3)
+
+
+def _eff_ctx(cfg: dict) -> tuple[int, dict]:
+    """予算に使う文脈長（見積もりの物差しでの値）と、その内訳。
+    = min(設定, 接続先から分かった文脈長) ÷ 実測の倍率。内訳: setting・server（分かったとき）・source・scale。"""
+    setting = int(cfg.get("ctx_tokens") or LOCAL_CTX_TOKENS_DEFAULT)
+    key = _extras_key(cfg)
+    with _ctx_lock:
+        seen = dict(_CTX_SEEN.get(key) or {})
+        scale = float(_TOK_SCALE.get(key, 1.0))
+    server = int(seen.get("ctx") or 0)
+    ctx = min(setting, server) if server else setting
+    eff = max(CTX_MIN if ctx >= CTX_MIN else ctx, int(ctx / scale))
+    return eff, {"setting": setting, "server": server, "source": str(seen.get("src") or ""), "scale": scale, "raw": ctx}
+
+
+def _ctx_forget(cfg: dict | None = None) -> None:
+    """覚えた文脈長・倍率を忘れる（設定を保存したとき: 接続先・モデル・文脈長を変えたら測り直す）。"""
+    with _ctx_lock:
+        if cfg is None:
+            _CTX_SEEN.clear()
+            _CTX_PROBED.clear()
+            _TOK_SCALE.clear()
+            _CTX_SOFT_DONE.clear()
+        else:
+            for d in (_CTX_SEEN, _CTX_PROBED, _TOK_SCALE):
+                d.pop(_extras_key(cfg), None)
+            _CTX_SOFT_DONE.discard(_extras_key(cfg))
+
+
 def _no_think_body(cfg: dict, msgs: list[dict]) -> tuple[list[dict], dict]:
     """推論モデルの思考を抑える指定（できる範囲で）: Qwen3 系は「/no_think」、vLLM・llama.cpp 等は
     chat_template_kwargs.enable_thinking=false、Ollama は think=false。対応しない接続先は無視する。"""
@@ -4106,20 +4302,34 @@ def _local_stream(url: str, body: dict, headers: dict, no_proxy: bool, cfg: dict
     first = float(cfg.get("timeout_s") or AI_TIMEOUT_LOCAL)
     idle = min(first, AI_IDLE_TIMEOUT)
     wall = float(opts.get("wall_s") or 0) or first
-    data = json.dumps({**body, "stream": True}).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method="POST",
-                                 headers={**headers, "Content-Type": "application/json", "Accept": "text/event-stream"})
     meas = opts.get("_stats") if isinstance(opts.get("_stats"), dict) else {}
     model = cfg.get("model") or ""
     close_only = model in _CLOSE_ONLY_MODELS
     t0 = time.monotonic()
-    try:
-        r = _opener(force_direct=no_proxy).open(req, timeout=first)
-    except urllib.error.HTTPError as e:
-        detail = e.read(1500).decode("utf-8", "replace")
-        raise RuntimeError(f"HTTP {e.code}: {detail[:500]}")
-    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
-        raise RuntimeError(f"接続エラー: {e}")
+    # 実際のトークン数（usage）を最後に返してもらう指定を付ける（見積もりの補正に使う）。受け付けない接続先（400/422）には
+    # 外して送り直し、外して通ったら以後は付けない
+    ukey = _extras_key(cfg)
+    want_usage = ukey not in _USAGE_REJECTED
+    r = None
+    for with_usage in ((True, False) if want_usage else (False,)):
+        b2 = {**body, "stream": True, **({"stream_options": {"include_usage": True}} if with_usage else {})}
+        req = urllib.request.Request(url, data=json.dumps(b2).encode("utf-8"), method="POST",
+                                     headers={**headers, "Content-Type": "application/json", "Accept": "text/event-stream"})
+        try:
+            r = _opener(force_direct=no_proxy).open(req, timeout=first)
+            if want_usage and not with_usage:
+                _USAGE_REJECTED.add(ukey)
+            break
+        except urllib.error.HTTPError as e:
+            detail = e.read(1500).decode("utf-8", "replace")
+            if with_usage and e.code in (400, 422) and not _CTX_ERR_RE.search(detail):
+                first_err = RuntimeError(f"HTTP {e.code}: {detail[:500]}")
+                continue   # stream_options を外してもう一度
+            if want_usage and not with_usage:
+                raise first_err   # 外しても通らない: 最初のエラーを返す（別の原因。思考を抑える指定の外し直しは呼び出し側）
+            raise RuntimeError(f"HTTP {e.code}: {detail[:500]}")
+        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
+            raise RuntimeError(f"接続エラー: {e}")
     content: list[str] = []
     reasoning: list[str] = []
     rs_chars = rs_cjk = n_ct = 0
@@ -4150,6 +4360,12 @@ def _local_stream(url: str, body: dict, headers: dict, no_proxy: bool, cfg: dict
             msg = ch0.get("message") or {}
             if ch0.get("finish_reason") == "length":
                 meas["capped"] = True
+                meas["server_length"] = True
+            u = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+            if _int_or(u.get("prompt_tokens"), 0) > 0:
+                meas["prompt_toks"] = int(u["prompt_tokens"])
+            if _int_or(u.get("completion_tokens"), 0) > 0:
+                meas["completion_toks"] = int(u["completion_tokens"])
             c = (msg.get("content") or "").strip()
             rc = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
             meas.update({"finished": True, "gen_s": time.monotonic() - t0, "ans_chars": len(_split_reasoning(c)[0]) if c else 0,
@@ -4184,12 +4400,19 @@ def _local_stream(url: str, body: dict, headers: dict, no_proxy: bool, cfg: dict
             e = _stream_error(obj) or (str(obj)[:200] if err_event else "")
             if e:
                 raise RuntimeError(f"接続先のエラー: {e}")
+            u = obj.get("usage")
+            if isinstance(u, dict):   # 実際のトークン数（最後の1件に付く。choices は空のことが多い）
+                if _int_or(u.get("prompt_tokens"), 0) > 0:
+                    meas["prompt_toks"] = int(u["prompt_tokens"])
+                if _int_or(u.get("completion_tokens"), 0) > 0:
+                    meas["completion_toks"] = int(u["completion_tokens"])
             ch = (obj.get("choices") or [{}])[0] or {}
             fr = ch.get("finish_reason")
             if fr:   # 終了理由は本文の無い最後の1件で届くことが多い
                 finished = True
                 if fr == "length":
                     meas["capped"] = True   # サーバー側の上限（文脈長・max_tokens）で切れた
+                    meas["server_length"] = True
             d = ch.get("delta") or ch.get("message") or {}
             rc = d.get("reasoning_content") or d.get("reasoning") or ""
             c = d.get("content") or ""
@@ -4358,6 +4581,12 @@ def call_ai(cfg: dict, system: str, user_content: str, history: list[dict],
     content = (msg.get("content") or "").strip()
     if choices[0].get("finish_reason") == "length":
         meas["capped"] = True
+        meas["server_length"] = True
+    u = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    if _int_or(u.get("prompt_tokens"), 0) > 0:
+        meas["prompt_toks"] = int(u["prompt_tokens"])
+    if _int_or(u.get("completion_tokens"), 0) > 0:
+        meas["completion_toks"] = int(u["completion_tokens"])
     # 推論を別フィールドで返す実装（DeepSeek API / Ollama 等）は <think> 形式に
     # 畳んでおき、呼び出し側の _split_reasoning で本文と一元的に分離する
     rc = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
@@ -4971,11 +5200,76 @@ def _section_body(text: str, sec: str, sections: list[str] | None = None) -> str
     return "\n".join(out).strip()
 
 
-def _continue_prompt(prompt: str, written: str) -> str:
-    """回答の上限で止まったときに、続きだけを書かせる指示（元の指示＋ここまでの本文）。"""
-    return (prompt + "\n\n【ここまでに書いた本文】\n" + written.strip()
-            + "\n\n【指示】上の本文の続きだけを書いて完結させてください。すでに書いた内容は繰り返さない。"
-            "見出し行は書かない。出典番号 [n] の付け方は同じ")
+CONT_MAX = 4          # 1つの本文で続きを書かせる回数の上限
+CONT_TAIL = 500       # 続きを書かせるときに渡す、ここまでの本文の末尾（字）
+CONT_RESERVE = 700    # 続きを書かせる指示（末尾＋書いた項目の一覧）のために、メモの予算から空けておく量（トークン）
+_CONT_ITEM_RE = re.compile(r"^\s*(?:#{2,4}\s|[-*・]\s*|\d+[.)]\s)")
+
+
+def _continue_prompt(prompt: str, written: str, tail: int = CONT_TAIL, items: int = 40) -> str:
+    """回答の上限で止まったときに、続きだけを書かせる指示。元の指示に、ここまでに書いた項目の先頭（繰り返しを防ぐ）と
+    本文の末尾（つなぎ目）だけを添える。以前はここまでの本文を丸ごと添えていたため、メモで文脈長がほぼ埋まっているときは
+    収まらず、続きを書かせられずに「以降は省略」になっていた。"""
+    w = written.strip()
+    heads = [_one_line(ln, 40) for ln in w.split("\n") if _CONT_ITEM_RE.match(ln)]
+    outline = "\n".join(heads[-items:]) if items > 0 else ""
+    return (prompt
+            + ("\n\n【ここまでに書いた項目（先頭だけ。" + str(len(heads)) + " 個）】\n" + outline if outline else "")
+            + "\n\n【ここまでに書いた本文の末尾】\n" + ("…" if len(w) > tail else "") + w[-tail:]
+            + "\n\n【指示】上の本文の続きだけを書いて完結させてください。すでに書いた項目・内容は繰り返さない。"
+            "見出し行は書かない。出典番号 [n] の付け方は同じ。書くことが残っていなければ「（以上）」とだけ書く")
+
+
+def _write_long(cfg: dict, B: dict, system: str, prompt: str, out: int, upd=None, label: str = "", *, live=None,
+                cache: bool = False, reuse: bool = False, stats: dict | None = None, seen=None) -> tuple[str, str, dict]:
+    """1回の回答の上限で止まったら、続きだけを書かせて本文をつなぐ（CONT_MAX 回まで）。戻り値 (本文, エラー, 情報)。
+    情報: continued=続きを書かせた回数、cut=書き切れずに最後を切ったか。seen(opts) は1回ごとの実測の受け取り。
+    - 続きの指示は、元の指示＋書いた項目の先頭＋本文の末尾（_continue_prompt）。文脈長に収まらなければ、添える量を減らす
+    - つなぐ前に、途中で切れた最後の行・文は捨てる（続きは次の文・次の項目から書かせる）。同じ行の繰り返しは捨てる
+    - 続きが空・「（以上）」・進まない（接続先がすぐ止める）なら終わり。CONT_MAX 回でも終わらなければ省略を注記する"""
+    local = cfg.get("provider") == "local"
+
+    def call(p: str, allow_empty: bool = False) -> tuple[str, str, bool]:
+        o = _step_opts(B, system, p, out, live)
+        o["_stats"] = {}
+        txt, err = _llm_retry(cfg, system, p, REPORT_MAX_TOKENS, upd, label, opts=o, cache=cache, stats=stats, reuse=reuse,
+                              allow_empty=allow_empty)
+        if seen:
+            seen(o)
+        return txt, err, bool(txt) and bool(o["_stats"].get("capped"))
+
+    def fits(p: str) -> bool:
+        return not local or _est_tokens(system) + _est_tokens(p) + out + int(B.get("think") or 0) <= B["ctx"]
+
+    info = {"continued": 0, "cut": False}
+    txt, err, cut = call(prompt)
+    k = 0
+    while cut and k < CONT_MAX:
+        base = _trim_to_line(txt)
+        cprompt = next((c for c in (_continue_prompt(prompt, base), _continue_prompt(prompt, base, 200, 15),
+                                    _continue_prompt(prompt, base, 120, 0)) if fits(c)), None)
+        if cprompt is None:
+            break   # 元の指示だけで文脈長がほぼ埋まっている（呼び出し側がメモを減らしてやり直す）
+        if upd:
+            upd(sub=f"{label.rstrip('を')}の続きを書いています（{k + 1}回目）", gen="")
+        more, _e, cut2 = call(cprompt, allow_empty=True)
+        more = re.sub(r"^\s*（以上）\s*$", "", more or "", flags=re.M).strip()
+        have = {ln.strip() for ln in base.split("\n") if ln.strip()}
+        fresh = [ln for ln in more.split("\n") if not ln.strip() or ln.strip() not in have]
+        more = "\n".join(fresh).strip()
+        if not more:
+            txt, cut = base, False   # 書くことが残っていない
+            break
+        txt = base.rstrip() + "\n" + more
+        k += 1
+        info["continued"] = k
+        if cut2 and len(more) < 40:
+            break   # 接続先がすぐ止める（文脈長が残っていない）: これ以上は進まない
+        cut = cut2
+    if cut:
+        info["cut"] = True
+        txt = _trim_to_line(txt) + "\n（文字数の上限のため、以降は省略しました）"
+    return txt, err, info
 
 
 def _trim_to_line(text: str) -> str:
@@ -5111,7 +5405,8 @@ def _budgets(cfg: dict, think_override: int | None = None) -> dict:
     parallel=並列数、no_think=思考を抑えるか、ctx=文脈長（トークン）、think=思考に空ける量、
     wall=1回の呼び出しにかけてよい合計の秒数（ストリーミングなら生成が進む限りタイムアウトの数倍まで待つ）。"""
     if cfg.get("provider") == "local":
-        ctx = int(cfg.get("ctx_tokens") or LOCAL_CTX_TOKENS_DEFAULT)
+        # 設定の文脈長ではなく、接続先から分かった文脈長と実測のトークン数に合わせた値を使う（_eff_ctx）
+        ctx, ctx_info = _eff_ctx(cfg)
         tmo = float(cfg.get("timeout_s") or AI_TIMEOUT_LOCAL)
         wall = max(tmo * AI_WALL_FACTOR, 600.0) if cfg.get("stream", True) is not False else tmo
         no_think = cfg.get("no_think", True) is not False
@@ -5129,7 +5424,7 @@ def _budgets(cfg: dict, think_override: int | None = None) -> dict:
                 "page": max(1000, min(MAX_PAGE_TEXT, int(ctx * 0.6))),
                 "facts": max(500, min(FACTS_CHUNK_LOCAL, room(1200))),
                 "parallel": max(1, min(8, int(cfg.get("parallel") or 1))),
-                "no_think": no_think, "ctx": ctx, "think": think, "wall": wall}
+                "no_think": no_think, "ctx": ctx, "think": think, "wall": wall, "ctx_info": ctx_info}
     return {"chunk": REPORT_CHUNK_CHARS_CLOUD, "merge": REPORT_CHUNK_CHARS_CLOUD * 2, "reduce_cap": REPORT_CHUNK_CHARS_CLOUD * 2,
             "sectioned": False, "per_article": FULLTEXT_PER_ARTICLE_CLOUD, "page": MAX_PAGE_TEXT, "facts": FACTS_CHUNK_CLOUD,
             "parallel": REPORT_PARALLEL_CLOUD, "no_think": False, "ctx": 0, "think": 0, "wall": float(AI_TIMEOUT)}
@@ -5253,6 +5548,9 @@ def _llm_retry(cfg: dict, system: str, prompt: str, max_tokens: int | None, upd=
         st.clear()   # 前の試行の実測（上限で止めた等）を持ち越さない
         try:
             raw = call_ai(cfg, system, prompt, [], max_tokens=max_tokens, opts=o)
+            _tok_observe(cfg, _est_tokens(system) + _est_tokens(prompt), st, raw)   # 実際のトークン数が見積もりより多ければ覚える
+            if _ctx_learn_from_length(cfg, st) or _ctx_learn_soft(cfg, st, _est_tokens(system) + _est_tokens(prompt) + _est_tokens(raw)):
+                st["ctx_overflow"] = True   # 文脈長いっぱいで止まった（呼び出し側は、分かった文脈長で量を決め直す）
             ans, _ = _split_reasoning(raw)
             if not ans.strip() or ans == _TRUNCATED_NOTE or ans == "（空の応答が返りました）":
                 if allow_empty and st.get("finished", True) and not st.get("capped") and \
@@ -5264,6 +5562,9 @@ def _llm_retry(cfg: dict, system: str, prompt: str, max_tokens: int | None, upd=
             return ans, ""
         except Exception as e:
             err = f"{type(e).__name__}: {str(e)[:160]}"
+            if _ctx_learn_from_error(cfg, str(e)[:600], _est_tokens(system) + _est_tokens(prompt)):
+                st["ctx_overflow"] = True
+                break   # 入力が接続先の文脈長を超えた: 同じ依頼を繰り返さず、呼び出し側で量を減らす（文脈長は覚えた）
             if attempt + 1 < max(1, tries):
                 if "思考が長すぎる" in err:
                     break   # 思考が文脈長に収まらない: 同じ依頼を繰り返さず、呼び出し側で量を減らす
@@ -5311,7 +5612,9 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
     if not arts and not (docs and doc_k) and not pinned:
         raise RuntimeError("対象記事が過去ログに見つかりません")
     local = cfg["provider"] == "local"
+    _ctx_refresh(cfg)   # 接続先が実際に使っている文脈長（設定より小さければ、そちらに合わせて量を決める）
     B = _budgets(cfg)
+    ctx_start = B.get("ctx") or 0
     # extra_note（変化ブリーフの集計など）は各段の指示文に毎回入るので、ローカルLLMはその分を記事・メモの予算から引く
     # （群の定義などの短い注記は TOK_OVERHEAD に含まれる。extra_note が無ければ予算は従来どおり）
     xn = _est_tokens(str(extra_note)) if (local and extra_note) else 0
@@ -5378,32 +5681,15 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
     def capped(o: dict) -> bool:
         return bool((o.get("_stats") or {}).get("capped"))
 
-    def write_long(prompt: str, out: int, label: str) -> tuple[str, str]:
-        """1回の回答の上限で止まったら、ここまでの本文を渡して「続きだけ」を書かせる（最大2回・文脈長に収まる範囲）。
-        それでも書き切れなければ（続きが失敗した場合も）、最後の行・文で切って省略を注記する。"""
-        o = opts_for(prompt, out)
-        txt, err = _llm_retry(cfg, system, prompt, REPORT_MAX_TOKENS, upd, label, opts=o, cache=True, stats=cst, reuse=reuse)
-        seen(o)
-        cut = bool(txt) and capped(o)   # 書いた本文が途中で止まっているか（続きが成功したときだけ更新する）
-        k = 0
-        while cut and k < 2:
-            cprompt = _continue_prompt(prompt, txt)
-            if local and _est_tokens(system) + _est_tokens(cprompt) + out + int(B.get("think") or 0) > B["ctx"]:
-                break   # 続きを書かせる余裕が文脈長に無い
-            upd(sub=f"{label.rstrip('を')}の続きを書いています（{k + 1}回目）", gen="")
-            o2 = opts_for(cprompt, out)
-            more, _ = _llm_retry(cfg, system, cprompt, REPORT_MAX_TOKENS, upd, label, opts=o2, cache=True, stats=cst,
-                                 reuse=reuse)
-            seen(o2)
-            if not more:
-                break
-            txt = txt.rstrip() + "\n" + more.strip()
-            cut = capped(o2)
-            k += 1
-            with lock:
-                continued[0] += 1
-        if cut:
-            txt = _trim_to_line(txt) + "\n（文字数の上限のため、以降は省略しました）"
+    sections_cut: list[str] = []
+
+    def write_long(prompt: str, out: int, label: str, head: str = "") -> tuple[str, str]:
+        """1回の回答の上限で止まったら「続きだけ」を書かせてつなぐ（_write_long）。書き切れなかった見出しは sections_cut に控える。"""
+        txt, err, info = _write_long(cfg, B, system, prompt, out, upd, label, live=live, cache=True, reuse=reuse, stats=cst, seen=seen)
+        with lock:
+            continued[0] += info["continued"]
+            if info["cut"] and head:
+                sections_cut.append(head)
         return txt, err
 
     def map_one(ch: list[str], depth: int = 0) -> str:
@@ -5412,6 +5698,13 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
         txt, err = _llm_retry(cfg, system, prompt, REPORT_MAX_TOKENS, upd, "部分要約を", opts=o, cache=True, stats=cst,
                               allow_empty=True, reuse=reuse)
         seen(o)
+        if txt and (o.get("_stats") or {}).get("server_length") and depth < 1 and len(ch) > 1:
+            # 接続先が長さ切れで止めた（文脈長いっぱい・接続先の出力の上限）: 抽出が途中までなので、半分に分けてやり直す
+            with lock:
+                retries[0] += 1
+            upd(sub="抽出が長さ切れで止まったため、チャンクを分割してやり直しています")
+            mid = len(ch) // 2
+            return "\n".join(x for x in (map_one(ch[:mid], depth + 1), map_one(ch[mid:], depth + 1)) if x)
         if txt and capped(o):
             txt = _trim_to_line(txt)   # 上限で止めた: 途中で切れた最後の行は使わない
         if txt or not err:
@@ -5435,24 +5728,48 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
 
     notes: list[str] = []
     think_adapted = False
-    if local and len(chunks) > 2:
-        # 最初のチャンクだけ先に処理して思考の量を測る。空けておいた量より多く考えるモデル（思考を抑えても考える
-        # DeepSeek-R1 系など）なら、その分を空けた予算で残りを分け直す（毎回はみ出して打ち切り→分割、を繰り返さない）。
-        # 空ける量は 128 単位に丸める（再実行で最初のチャンクを測り直しても、多少の揺れなら同じ分け方になり、
-        # 途中結果を再利用できる。保存済みの段は実測も戻すので同じ値になる）
-        first = do_map(chunks[0])
-        if first:
-            notes.append(first)
+    think_ov: int | None = None
+
+    def rebudget() -> bool:
+        """接続先の文脈長・実測のトークン数・思考の量で予算を作り直す。戻り値: 1回に渡せる量が減ったか。"""
+        nonlocal B, budget
+        nb = _budgets(cfg, think_override=think_ov)
+        smaller = nb["chunk"] < B["chunk"] or nb["ctx"] < B["ctx"]
+        B = nb
+        budget = max(500, B["chunk"] - xn) if xn else B["chunk"]
+        return smaller
+
+    def learn_think() -> None:
+        """空けておいた量より多く考えていたら、その分を空ける（文章にする段だけ長く考えるモデルもある）。"""
+        nonlocal think_ov, think_adapted
         if think_obs["max"] > max(200, int(B.get("think") or 0)):
-            B = _budgets(cfg, think_override=max(128, round(think_obs["max"] * 1.3 / 128) * 128))
-            budget = max(500, B["chunk"] - xn) if xn else B["chunk"]
-            rest_lines = lines[len(chunks[0]):] if first else lines
-            chunks = ([chunks[0]] if first else []) + _chunk_lines(rest_lines, budget, msr)
+            think_ov = max(128, round(think_obs["max"] * 1.3 / 128) * 128)
             think_adapted = True
-            upd(total=len(chunks), sub=f"思考するモデルのため、1回の量を減らして続けます（思考 約{think_obs['max']}トークン）")
-            todo = chunks[1:] if first else chunks
+
+    if local:
+        # 最初のチャンクだけ先に処理して実測する:
+        #  - 思考の量: 空けておいた量より多く考えるモデル（思考を抑えても考える DeepSeek-R1 系など）なら、その分を空ける
+        #    （128 単位に丸める。再実行で測り直しても、多少の揺れなら同じ分け方になり、途中結果を再利用できる）
+        #  - 文脈長: モデルは最初の依頼で読み込まれるので、ここで接続先の実際の文脈長を読み直す（設定より小さいことがある）
+        #  - トークン数: 応答の usage が見積もりより多ければ、その倍率で予算を縮める（_tok_observe）
+        # 予算が減ったら残りを分け直し、最初のチャンクが新しい予算に収まらない（はみ出していた）ならそれもやり直す
+        first = do_map(chunks[0])
+        _ctx_refresh(cfg, force=True)
+        learn_think()
+        if rebudget() or think_adapted:
+            redo_first = (not first) or msr("\n".join(chunks[0])) > budget
+            if redo_first:
+                first = ""
+            rest_lines = lines if redo_first else lines[len(chunks[0]):]
+            chunks = ([] if redo_first else [chunks[0]]) + _chunk_lines(rest_lines, budget, msr)
+            why = (f"接続先の文脈長・トークン数の実測に合わせて（文脈長 {B['ctx_info'].get('raw')}・補正 ×{B['ctx_info'].get('scale', 1.0):.2f}）"
+                   if B["ctx"] < ctx_start else f"思考するモデルのため（思考 約{think_obs['max']}トークン）")
+            upd(total=len(chunks), sub=f"{why}、1回の量を減らして続けます")
+            todo = chunks if redo_first else chunks[1:]
         else:
             todo = chunks[1:]
+        if first:
+            notes.append(first)
     else:
         todo = chunks
     with ThreadPoolExecutor(max_workers=max(1, min(par, len(todo) or 1))) as ex:
@@ -5463,14 +5780,23 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
         raise RuntimeError("部分要約がすべて失敗しました（" + (failed[0]["error"] if failed else "不明") +
                            "）。設定の「文脈長」「タイムアウト」「並列数」を見直すか、「接続先を診断」で確認してください")
     upd(state="reducing", sub="", mtotal=0, mdone=0, gen="")
+    if local:   # 部分要約の間に分かった文脈長・トークン数（usage・文脈長超過のエラー）を、統合と最終段の量に反映する
+        _ctx_refresh(cfg)
+        rebudget()
     notes_text = "\n\n".join(notes)
     merge_rounds = 0
-    reduce_cap = max(500, B["reduce_cap"] - xn) if xn else B["reduce_cap"]
+
+    def cap_reduce() -> int:
+        return max(500, B["reduce_cap"] - xn) if xn else B["reduce_cap"]
+
+    reduce_cap = cap_reduce()
+    merge_redo = 0
     while msr(notes_text) > reduce_cap and merge_rounds < 6:   # 最終段の文脈長に収まるまで多段統合
         merge_rounds += 1
         gs = _chunk_lines(notes_text.split("\n"), B["merge"], msr)
         upd(sub=f"部分メモを統合中（第{merge_rounds}段）", mtotal=len(gs), mdone=0)
         mdone = [0]
+        over = [False]   # この段で、入力が接続先の文脈長を超えた／文脈長いっぱいで止まった依頼があったか
 
         def merge_one(g: list[str]) -> str:
             prompt = _merge_prompt(question, "\n".join(g))
@@ -5482,11 +5808,22 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
                 txt = _trim_to_line(txt)
             with lock:
                 mdone[0] += 1
+                if (o.get("_stats") or {}).get("ctx_overflow"):
+                    over[0] = True
                 upd(mdone=mdone[0], gen="")
             return txt if txt else "\n".join(g)[:B["merge"] // 2]   # 失敗時は元メモを切り詰めて残す
 
         with ThreadPoolExecutor(max_workers=max(1, min(par, len(gs)))) as ex:
             mids = list(ex.map(merge_one, gs))
+        if local and over[0] and merge_redo < 2:
+            # 接続先の文脈長が設定より小さいと分かった: 断られたメモを切り詰めて進めず、分かった文脈長で分け直してこの段をやり直す
+            _ctx_refresh(cfg)
+            if rebudget():
+                merge_redo += 1
+                merge_rounds -= 1
+                reduce_cap = cap_reduce()
+                upd(sub=f"接続先の文脈長（{B['ctx_info'].get('raw')}）に合わせて、統合をやり直します")
+                continue
         new_text = "\n\n".join(m for m in mids if m)
         if msr(new_text) >= msr(notes_text):   # 縮まらないなら打ち切り
             notes_text = new_text
@@ -5506,6 +5843,8 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
     style = _clean_style(style)
     style_note = _style_note(style)
     sn = _est_tokens(style_note) if (local and style_note) else 0   # 最終段の指示に足す分をメモの予算から引く
+    if local and rebudget():   # 統合の間に分かった文脈長・トークン数を、最終段に渡す量に反映する
+        reduce_cap = cap_reduce()
     notes_text = fit(notes_text, max(500, int(reduce_cap) - sn))
     if custom:
         tname, sections = str(custom["name"]), list(custom["sections"])
@@ -5513,6 +5852,7 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
         tname, sections = REPORT_TEMPLATES.get(template) or REPORT_TEMPLATES["overview"]
     note_final = note + style_note   # 最終段だけに添える（読み手・長さ・追加の指示）
     sections_failed: list[str] = []
+    sections_retried: list[str] = []
     fallback = False
     continued = [0]
     err = ""
@@ -5542,14 +5882,35 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
         elif capped(o):
             mode, reason, body = "sectioned", "1回で書き切れなかったため", ""
     if mode == "sectioned":   # 見出しごとに書く（1回の回答を短くして、はみ出し・タイムアウトを防ぐ）
+        def sec_cap() -> int:   # 見出し1つ分の指示に渡せるメモの量（回答・思考・続きを書かせる指示の分を空ける）
+            return max(500, B["ctx"] - TOK_OVERHEAD - OUT_SECTION - int(B.get("think") or 0) - xn - sn - CONT_RESERVE)
+
         if local:   # 1回で書く予定だった量のメモは、見出しごとの入力には大きすぎることがある
-            notes_text = fit(notes_text, max(500, B["ctx"] - TOK_OVERHEAD - OUT_SECTION - int(B.get("think") or 0) - xn - sn))
+            learn_think()   # 1回で書こうとしたときの思考が空けた量より多かったら、見出しごとの入力はその分も空ける
+            rebudget()
+            notes_text = fit(notes_text, sec_cap())
         parts = []
         for si, sec in enumerate(sections, 1):
             head = _sec_title(sec)   # 本文の見出しは見出し部分だけ（書き方の補足は指示にだけ使う）
             upd(sub=f"統合レポートを作成中（見出し {si}/{len(sections)}: {head[:20]}）", mtotal=len(sections), mdone=si - 1, gen="")
             prompt = _section_prompt(question, tname, sections, si - 1, notes_text, len(arts), filters, note_final, len(passages))
-            txt, err = write_long(prompt, OUT_SECTION, "統合レポートを")
+            txt, err = write_long(prompt, OUT_SECTION, "統合レポートを", head)
+            if not txt and local:
+                # 書けなかった（入力が接続先の文脈長を超えた・思考が収まらない・時間切れ）: 分かった文脈長で量を決め直し、
+                # メモを半分にしてもう一度だけ書かせる（見出しを落とすより、材料を減らしてでも書く）
+                _ctx_refresh(cfg, force=True)
+                learn_think()
+                rebudget()
+                small = fit(notes_text, max(400, min(sec_cap(), msr(notes_text) // 2)))
+                upd(sub=f"見出し「{head[:20]}」をメモを減らしてやり直しています（{err[:50]}）", gen="")
+                txt, err2 = write_long(_section_prompt(question, tname, sections, si - 1, small, len(arts), filters, note_final,
+                                                       len(passages)), OUT_SECTION, "統合レポートを", head)
+                if txt:
+                    sections_retried.append(head)
+                    if msr(notes_text) > sec_cap():   # 文脈長が小さいと分かった: 以降の見出しも収まる量で渡す
+                        notes_text = fit(notes_text, sec_cap())
+                else:
+                    err = err2 or err
             if txt:
                 txt = _section_body(txt, sec, sections)
                 parts.append(f"## {head}\n{txt}" if txt else f"## {head}\n（この見出しは内容がありませんでした）")
@@ -5580,7 +5941,10 @@ def _build_report(cfg: dict, question: str, template: str, ids: list, filters: d
              "docs": len(passages), "failed_chunks": len(failed), "retries": retries[0],
              "merge_rounds": merge_rounds, "truncated": truncated, "cached_steps": cst["cached"],
              "sectioned": mode == "sectioned", "final_mode": mode, "final_reason": reason, "continued": continued[0],
-             "sections_failed": sections_failed, "fallback": fallback,
+             "sections_failed": sections_failed, "sections_retried": sections_retried, "sections_cut": sections_cut,
+             "fallback": fallback, "ctx_adapted": bool(local and B["ctx"] < ctx_start),
+             **({"ctx_used": B["ctx"], "ctx_setting": B["ctx_info"]["setting"], "ctx_server": B["ctx_info"]["server"],
+                 "ctx_source": B["ctx_info"]["source"], "tok_scale": round(B["ctx_info"]["scale"], 2)} if local else {}),
              "think_adapted": think_adapted, "think_seen": think_obs["max"],
              "elapsed_s": round(time.time() - t0, 1), "chunk_chars": budget, "parallel": par,
              "errors": [f["error"] for f in failed[:3]]}
@@ -6282,6 +6646,7 @@ def _revise_section(cfg: dict, rep: dict, idx: int, mode: str, instructions: str
     sec = secs[idx]
     head, current = sec["head"], sec["body"]
     local = cfg["provider"] == "local"
+    _ctx_refresh(cfg)
     B = _budgets(cfg)
     system = _report_system(local)
     n0 = len(rep["sources"])
@@ -6316,7 +6681,7 @@ def _revise_section(cfg: dict, rep: dict, idx: int, mode: str, instructions: str
                               new_ns if lines_text else [], others)
 
     if local:
-        avail = B["ctx"] - _est_tokens(system) - _est_tokens(mk("")) - OUT_SECTION - int(B.get("think") or 0) - FIT_MARGIN
+        avail = B["ctx"] - _est_tokens(system) - _est_tokens(mk("")) - OUT_SECTION - int(B.get("think") or 0) - FIT_MARGIN - CONT_RESERVE
         if avail < 0:
             raise RuntimeError(f"この見出しは長く、設定の文脈長（{B['ctx']}）では書き直せません。設定の文脈長を大きくするか、手で編集してください")
     else:
@@ -6360,24 +6725,9 @@ def _revise_section(cfg: dict, rep: dict, idx: int, mode: str, instructions: str
             gen_t[0] = time.time()
             upd(gen=f"生成中 {ans}字" + (f"（思考 {think}字）" if think else ""))
 
-    def call(p: str) -> tuple[str, str, bool]:
-        o = _step_opts(B, system, p, OUT_SECTION, live)
-        o["_stats"] = {}
-        txt, err = _llm_retry(cfg, system, p, REPORT_MAX_TOKENS, upd, "書き直しを", opts=o)
-        return txt, err, bool(txt) and bool(o["_stats"].get("capped"))
-
-    txt, err, cut = call(prompt)
+    txt, err, _info = _write_long(cfg, B, system, prompt, OUT_SECTION, upd, "書き直しを", live=live)
     if not txt:
         raise RuntimeError(f"書き直しに失敗しました（{err[:120] or '回答が空でした'}）。元の本文のままです")
-    if cut:   # 回答の上限で止まった: 続きを1回だけ書かせる（文脈長に収まるとき）。それでも切れていれば最後の行で切る
-        cprompt = _continue_prompt(prompt, txt)
-        if not local or _est_tokens(system) + _est_tokens(cprompt) + OUT_SECTION + int(B.get("think") or 0) <= B["ctx"]:
-            upd(sub="続きを書いています", gen="")
-            more, _, cut2 = call(cprompt)
-            if more:
-                txt, cut = txt.rstrip() + "\n" + more.strip(), cut2
-        if cut:
-            txt = _trim_to_line(txt) + "\n（文字数の上限のため、以降は省略しました）"
     body = _section_body(txt, head, [s["head"] for s in secs])
     body, bad = _keep_cites(body, shown | cur_cites)
     body = body.strip()
@@ -7160,6 +7510,7 @@ def _run_ask(job_id: str, question: str, items: list, filters: dict, history: li
     try:
         upd(state="retrieving", sub="関連する記事を選んでいます")
         cfg = ai_config()
+        _ctx_refresh(cfg)   # 接続先の実際の文脈長に合わせて、渡す量を決める
         C = _chat_context(cfg, "research", question, items, filters, history, fulltext, use_docs)
         local = cfg["provider"] == "local"
         ready = local or bool(cfg.get("api_key"))
