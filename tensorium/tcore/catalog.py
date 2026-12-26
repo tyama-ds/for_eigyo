@@ -371,6 +371,96 @@ HPARAMS = {
 }
 
 
+# 自動チューニングの探索空間。ファミリーごとに「動かしてよい項目」と範囲を持つ。
+#   kind: "float"（low〜high。log=True なら対数で探す）/ "int"（low〜high の整数）/ "choice"（choices から選ぶ）
+#   ordered: choice の並びに大小の意味がある（32 < 64 < 128）。隣の値の結果を参考にして探す
+#   on:   既定で調整するか（効きやすい項目だけ ON。試行回数が少なくても探索が散らばらないように）
+# エポック数と早期終了は探索しない: エポック数は上限として使い、早期終了で各試行が自分で止まる。
+_T_WD = {"key": "weight_decay", "kind": "float", "low": 1e-5, "high": 0.1, "log": True}
+_T_WARM = {"key": "warmup_ratio", "kind": "float", "low": 0.0, "high": 0.2}
+_T_CW = {"key": "class_weight", "kind": "choice", "choices": [False, True], "task": "classification"}
+_T_LOSS = {"key": "loss", "kind": "choice", "choices": ["mse", "huber"], "task": "regression"}
+_T_POOL = {"key": "pooling", "kind": "choice", "choices": ["cls", "mean"]}
+_T_SMALL = [                                             # ゼロから学習する小さな Transformer に共通
+    {"key": "lr", "kind": "float", "low": 1e-4, "high": 3e-3, "log": True, "on": True},
+    {"key": "dropout", "kind": "float", "low": 0.0, "high": 0.4, "on": True},
+    {"key": "d_model", "kind": "choice", "choices": [32, 64, 128, 256], "ordered": True, "on": True},
+]
+_T_NHEAD = {"key": "nhead", "kind": "choice", "choices": [2, 4, 8], "ordered": True}
+TUNE = {
+    "hf": [
+        {"key": "lr", "kind": "float", "low": 1e-5, "high": 1e-4, "log": True, "on": True},
+        {"key": "dropout", "kind": "float", "low": 0.0, "high": 0.3, "on": True},
+        {**_T_POOL, "on": True},
+        {"key": "batch_size", "kind": "choice", "choices": [8, 16, 32], "ordered": True},
+        {"key": "head_hidden", "kind": "choice", "choices": ["", "128", "256", "256,64"]},
+        _T_WARM, _T_WD, _T_CW, _T_LOSS,
+    ],
+    "sbert": [
+        {"key": "lr", "kind": "float", "low": 1e-4, "high": 1e-2, "log": True, "on": True},
+        {"key": "dropout", "kind": "float", "low": 0.0, "high": 0.5, "on": True},
+        {"key": "head_hidden", "kind": "choice", "choices": ["", "128", "256", "256,64", "512,128"], "on": True},
+        {**_T_WD, "low": 1e-6, "high": 1e-2, "on": True},
+        {"key": "batch_size", "kind": "choice", "choices": [16, 32, 64, 128], "ordered": True},
+        _T_WARM, _T_CW, _T_LOSS,
+    ],
+    "scratch": _T_SMALL + [
+        {"key": "layers", "kind": "int", "low": 1, "high": 4, "on": True},
+        _T_NHEAD,
+        {"key": "ff_dim", "kind": "choice", "choices": [128, 256, 512], "ordered": True},
+        {"key": "batch_size", "kind": "choice", "choices": [16, 32, 64], "ordered": True},
+        _T_POOL, _T_WD, _T_WARM, _T_CW, _T_LOSS,
+    ],
+    "looped": _T_SMALL + [
+        {"key": "loops", "kind": "int", "low": 2, "high": 8, "on": True},
+        {"key": "core_layers", "kind": "int", "low": 1, "high": 2},
+        {"key": "injection", "kind": "choice", "choices": ["concat", "add"]},
+        _T_NHEAD,
+        {"key": "batch_size", "kind": "choice", "choices": [16, 32, 64], "ordered": True},
+        _T_POOL, _T_WD, _T_WARM, _T_CW, _T_LOSS,
+    ],
+    "looped_hf": [
+        {"key": "lr", "kind": "float", "low": 1e-5, "high": 1e-4, "log": True, "on": True},
+        {"key": "dropout", "kind": "float", "low": 0.0, "high": 0.3, "on": True},
+        {"key": "loops_min", "kind": "choice", "choices": [0, 1], "on": True},
+        {"key": "layout", "kind": "choice", "choices": ["deepen", "compress"]},
+        {"key": "batch_size", "kind": "choice", "choices": [8, 16, 32], "ordered": True},
+        _T_POOL, _T_WARM, _T_WD, _T_CW, _T_LOSS,
+    ],
+    "tabular": [
+        {"key": "lr", "kind": "float", "low": 1e-4, "high": 3e-3, "log": True, "on": True},
+        {"key": "dropout", "kind": "float", "low": 0.0, "high": 0.4, "on": True},
+        {"key": "d_token", "kind": "choice", "choices": [32, 64, 128], "ordered": True, "on": True},
+        {"key": "layers", "kind": "int", "low": 1, "high": 4, "on": True},
+        {**_T_WD, "low": 1e-6, "high": 1e-2, "on": True},
+        _T_NHEAD,
+        {"key": "batch_size", "kind": "choice", "choices": [32, 64, 128], "ordered": True},
+        _T_WARM, _T_CW, _T_LOSS,
+    ],
+}
+TUNE_TRIALS = {"default": 15, "min": 2, "max": 200}      # 試行回数の既定と範囲
+# 一緒に動かすと失敗する組み合わせ: (a, b) は「a が b で割り切れること」（アテンションヘッド数の制約）
+TUNE_DIVISIBLE = [("d_model", "nhead"), ("d_token", "nhead")]
+TUNE_PATIENCE = 3                                         # 早期終了が無効（0）のときに自動チューニングで使う我慢エポック数
+
+
+def tune_space(fid: str, task: str, keys: list[str] | None = None) -> list[dict]:
+    """ファミリーの探索空間（ラベルつき）。keys を渡すとその項目だけ、渡さなければ既定で ON の項目。"""
+    labels = {f["key"]: f["label"] for f in HPARAMS.get(fid, [])}
+    out = []
+    for item in TUNE.get(fid, []):
+        if item.get("task") and item["task"] != task:
+            continue
+        if item["key"] not in labels:
+            continue
+        if keys is not None and item["key"] not in keys:
+            continue
+        if keys is None and not item.get("on"):
+            continue
+        out.append({**item, "label": labels[item["key"]], "on": bool(item.get("on"))})
+    return out
+
+
 def family(fid: str) -> dict | None:
     for f in FAMILIES:
         if f["id"] == fid:
@@ -416,7 +506,7 @@ def coerce_hparams(fid: str, task: str, given: dict | None) -> dict:
                     v = f["default"]
             else:
                 v = str(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             v = f["default"]
         if f["type"] in ("int", "float"):
             if "min" in f:
@@ -428,4 +518,8 @@ def coerce_hparams(fid: str, task: str, given: dict | None) -> dict:
 
 
 def catalog_payload() -> dict:
-    return {"families": FAMILIES, "presets": PRESETS, "hparams": HPARAMS}
+    labels = {fid: {f["key"]: f["label"] for f in fields} for fid, fields in HPARAMS.items()}
+    tune = {fid: [{**item, "label": labels[fid].get(item["key"], item["key"]), "on": bool(item.get("on"))}
+                  for item in items if item["key"] in labels[fid]] for fid, items in TUNE.items()}
+    return {"families": FAMILIES, "presets": PRESETS, "hparams": HPARAMS, "tune": tune, "tune_trials": TUNE_TRIALS,
+            "tune_patience": TUNE_PATIENCE}

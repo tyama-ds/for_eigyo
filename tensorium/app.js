@@ -44,6 +44,7 @@
     catalog: null, env: null, settings: null, samples: [], dataset: null, spec: null, validate: null,
     family: store.get("family", "sbert"), model: store.get("model", ""), hparams: store.get("hparams", {}), lang: store.get("lang", "all"),
     job: null, jobTimer: null, logNext: 0, runs: [], evalRun: null, evalSplit: "val", predRun: null, predResult: null, step: "data",
+    tune: Object.assign({ on: false, n_trials: 15, time: 0, params: {} }, store.get("tune", {})),   // 自動チューニングの設定（params: ファミリーごとの調整する項目）
     augStatus: null,
     aug: { profile: null, plan: null, n: 200, mode: "balance", cap: true, custom: {}, current: null, job: null, jobTimer: null, logNext: 0, planTimer: null },
   };
@@ -316,7 +317,52 @@
     if (usesPreset && S.env && S.settings && S.settings.hf_offline) check += `<div class="warn-box" style="margin-top:8px">ℹ オフライン設定中: キャッシュ済み / ローカルフォルダのモデルのみ使えます</div>`;
     $("#m-check").innerHTML = check;
     renderSynthToggle();
-    $("#m-train").disabled = !av.ok || (usesPreset && !S.model);
+    renderTune();
+  }
+  // ---- 自動チューニングの設定
+  const tuneVal = (v) => {                                 // 調整する値の表示（小さな数は指数表記: 6.56e-6）
+    if (v === true) return "ON"; if (v === false) return "OFF"; if (v === "") return "なし";
+    if (typeof v !== "number" || Number.isInteger(v)) return String(v);
+    const r = Number(v.toPrecision(3));
+    return r !== 0 && Math.abs(r) < 1e-3 ? r.toExponential() : String(r);
+  };
+  const tuneRange = (it) => it.kind === "choice" ? it.choices.map(tuneVal).join(" / ") : `${tuneVal(it.low)}〜${tuneVal(it.high)}${it.log ? "（対数）" : ""}`;
+  function tuneItems() {                                   // いまのファミリーとタスクで調整できる項目
+    const task = S.spec && S.spec.task;
+    return (((S.catalog || {}).tune || {})[S.family] || []).filter((it) => !it.task || it.task === task);
+  }
+  function tuneKeys() {                                    // 調整する項目（選び直していなければ既定）
+    const saved = (S.tune.params || {})[S.family];
+    return tuneItems().filter((it) => (saved ? saved.includes(it.key) : it.on)).map((it) => it.key);
+  }
+  const tuneActive = () => !!S.tune.on && tuneItems().length > 0;
+  const tuneValRows = () => (S.validate && S.validate.split_counts ? S.validate.split_counts.val             // 検証データの行数
+    : S.spec && S.spec.split && Number(S.spec.split.val) === 0 ? 0 : null);                                  // （未確認なら null。割合 0 は 0 行）
+  function renderTune() {
+    const items = tuneItems();
+    $("#tune-card").classList.toggle("hidden", !items.length);
+    if (items.length) {
+      $("#tu-on").checked = !!S.tune.on; $("#tu-body").classList.toggle("hidden", !S.tune.on);
+      $("#tu-trials").value = String(S.tune.n_trials); $("#tu-time").value = String(S.tune.time);
+      const keys = tuneKeys();
+      $("#tu-params").innerHTML = items.map((it) => `<label class="chip click ${keys.includes(it.key) ? "on" : ""}"><input type="checkbox" data-tu="${esc(it.key)}" ${keys.includes(it.key) ? "checked" : ""} hidden>${esc(it.label)} <span class="dim">${esc(tuneRange(it))}</span></label>`).join("");
+      $$("#tu-params [data-tu]").forEach((el) => el.onchange = () => {
+        S.tune.params = Object.assign({}, S.tune.params, { [S.family]: $$("#tu-params [data-tu]").filter((x) => x.checked).map((x) => x.dataset.tu) });
+        store.set("tune", S.tune); renderTune();
+      });
+      const { values } = hpValues();
+      const patience = values.early_stopping > 0 ? values.early_stopping : S.catalog.tune_patience;
+      const nVal = tuneValRows();
+      const warn = (t) => `<span style="color:var(--st-serious)">${t}</span>`;
+      $("#tu-note").innerHTML = !keys.length ? warn("調整する項目を 1 つ以上選んでください")
+        : nVal === 0 ? warn("自動チューニングには検証データが必要です（タスク設定で検証の割合を 0 より大きくしてください）")
+        : `最大 <b>${S.tune.n_trials}</b> 試行 × 上限 <b>${values.epochs > 0 ? esc(values.epochs) : "–"}</b> エポック（検証指標が ${patience} エポック改善しなければ、その試行は終了）。途中で打ち切る試行があるので、実際の時間はこれより短くなります。テストデータは探索に使いません。` +
+          (nVal !== null && nVal < 100 ? `<br>${warn(`検証データが ${fmtInt(nVal)} 行と少なめです。試行ごとの差が偶然で決まりやすいので、結果はテストデータの指標で確かめてください。`)}` : "");
+    }
+    const f = S.catalog.families.find((x) => x.id === S.family) || {};
+    const blocked = !famAvailable(f).ok || (!!f.uses_model && !S.model) || (tuneActive() && (!tuneKeys().length || tuneValRows() === 0));
+    $("#m-train").disabled = blocked;
+    $("#m-train").textContent = tuneActive() ? `⚙ 自動チューニングを開始（${S.tune.n_trials} 試行）` : "▶ 学習を開始";
   }
   function renderPresets() {
     const langs = ["all", "ja", "multi", "en"];
@@ -362,6 +408,7 @@
   }
   function renderEstimate() {
     const { values } = hpValues();
+    if (tuneActive()) renderTune();                         // エポック数・早期終了の変更を自動チューニングの説明に反映
     const n = S.validate ? S.validate.split_counts.train : null;
     if (!n || !values.epochs) { $("#hp-est").textContent = ""; return; }
     const steps = Math.ceil(n / Math.max(1, values.batch_size || 1));
@@ -373,9 +420,11 @@
     const as = S.augStatus;
     const useSyn = !!(as && as.enabled && augMatches(as));
     const body = { spec: S.spec, family: S.family, model: famUsesModel(S.family) ? S.model : null, hparams: values, name: $("#m-name").value, use_synthetic: useSyn };
+    const tuning = tuneActive();
+    if (tuning) body.tune = { n_trials: S.tune.n_trials, time_limit_min: S.tune.time, params: tuneKeys() };
     const btn = $("#m-train"); btn.disabled = true;
     try {
-      const r = await POST("/api/train", body);
+      const r = await POST(tuning ? "/api/tune" : "/api/train", body);
       S.job = r.job; S.logNext = 0; $("#j-log").textContent = "";
       go("train"); pollJob(); updatePills();
     } catch (e) { toast(e.message, "err", 8000); }
@@ -410,17 +459,27 @@
   function renderJob(j) {
     if (S.step !== "train") return;
     const p = j.params || {};
-    const st = $("#j-status"); st.className = "status " + j.status; st.innerHTML = (j.status === "running" ? '<span class="spinner"></span>' : "") + (STATUS_JA[j.status] || j.status);
+    const isTune = j.kind === "tune";
+    const st = $("#j-status"); st.className = "status " + j.status; st.innerHTML = (j.status === "running" ? '<span class="spinner"></span>' : "") + (isTune && j.status === "running" ? "チューニング中" : (STATUS_JA[j.status] || j.status));
     $("#j-title").textContent = p.name || `${p.family_name || p.family}${p.model ? " · " + shortModel(p.model) : ""}`;
-    $("#j-chips").innerHTML = `<span class="chip">${esc(p.target)}</span><span class="chip">${p.task === "regression" ? "回帰" : "分類"}</span>`;
+    $("#j-chips").innerHTML = `<span class="chip">${esc(p.target)}</span><span class="chip">${p.task === "regression" ? "回帰" : "分類"}</span>` + (isTune ? `<span class="chip" style="border-color:var(--violet)">⚙ 自動チューニング</span>` : "");
     const pr = j.progress || {};
     const eta = pr.eta_sec !== undefined && pr.eta_sec !== null && j.status === "running" ? ` · 残り約 ${fmtDur(pr.eta_sec)}` : "";
     $("#j-time").textContent = `経過 ${fmtDur(j.elapsed)}${eta}`;
     $("#j-prog .fill").style.width = Math.max(0, Math.min(100, pr.pct || 0)) + "%";
     $("#j-prog").classList.toggle("done", j.status !== "running");
-    $("#j-phase").textContent = (pr.phase || "") + (pr.epoch ? `　epoch ${pr.epoch}/${pr.epochs} · step ${pr.step}/${pr.steps}` : "") + (pr.loss !== undefined ? ` · loss ${fmt(pr.loss)}` : "") + (pr.lr ? ` · lr ${pr.lr.toExponential(1)}` : "");
+    $("#j-phase").textContent = (pr.phase || "") + (pr.epoch ? "　" + (/epoch \d/.test(pr.phase || "") ? "" : `epoch ${pr.epoch}/${pr.epochs} · `) + `step ${pr.step}/${pr.steps}` : "") + (pr.loss !== undefined && pr.loss !== null ? ` · loss ${fmt(pr.loss)}` : "") + (pr.lr ? ` · lr ${pr.lr.toExponential(1)}` : "");
     $("#j-pct").textContent = (pr.pct || 0).toFixed(0) + "%";
     $("#j-cancel").classList.toggle("hidden", j.status !== "running" && j.status !== "queued");
+    $("#j-finish").classList.toggle("hidden", !(isTune && j.status === "running"));
+    $("#j-finish").disabled = S.finishing === j.id;
+    const tn = (j.progress || {}).tuning;
+    $("#j-tune").classList.toggle("hidden", !(isTune && tn));
+    if (isTune && tn) {
+      $("#j-tune-chips").innerHTML = tuneChips(tn);
+      tuneChart($("#j-tune-chart"), $("#j-tune-legend"), tn);
+      $("#j-tune-tbl").innerHTML = tuneTable(tn, false);
+    }
     $("#j-eval").classList.toggle("hidden", j.status !== "done");
     $("#j-again").classList.toggle("hidden", j.status === "running" || j.status === "queued");
     $("#j-error").innerHTML = j.error ? `<div class="err-box" style="margin-top:10px">${esc(j.error)}</div>` : "";
@@ -443,15 +502,126 @@
     Charts.line($("#j-metric"), { series: ms, xLabel: "エポック", yLabel: isReg ? "誤差" : "スコア", yMin: isReg ? 0 : 0, yMax: isReg ? undefined : 1, xTicks: curves.map((c) => c.epoch).filter((e, i, a) => a.length <= 12 || i % Math.ceil(a.length / 12) === 0), empty: "エポック終了ごとに検証指標を表示します" });
     $("#j-metric-legend").innerHTML = ms.map((s) => `<span><i style="background:${s.color}"></i>${s.name}</span>`).join("");
   }
+  // ---- 自動チューニングの表示（学習中の進み具合と、評価画面の結果で共用）
+  const TUNE_STATE = { done: "完了", pruned: "打ち切り", failed: "失敗", running: "実行中", cancelled: "中止" };
+  const tuneMetric = (t) => ({ f1_macro: "F1 (macro)", rmse: "RMSE" }[t.metric] || t.metric);
+  function tuneChips(t) {
+    return [`試行 ${t.n_run} / ${t.n_trials}`, `完了 ${t.n_done}`, `打ち切り ${t.n_pruned}`, t.n_failed ? `失敗 ${t.n_failed}` : "",
+      t.time_limit_sec ? `時間の上限 ${fmtDur(t.time_limit_sec)}` : ""].filter(Boolean).map((x) => `<span class="chip">${esc(x)}</span>`).join("") +
+      (t.best ? `<span class="chip" style="border-color:var(--green)">★ 最良: 試行 ${t.best.n} · ${esc(tuneMetric(t))} ${fmt(t.best.value)}</span>` : "");
+  }
+  function tuneChart(canvas, legendEl, t) {
+    const th = Charts.theme();
+    const pts = (state) => t.trials.filter((x) => x.state === state && x.value !== null && x.value !== undefined).map((x) => [x.n, x.value]);
+    let best = null; const trace = [];
+    t.trials.forEach((x) => {
+      if (x.state === "done" && x.value !== null && x.value !== undefined && (best === null || (t.higher_is_better ? x.value > best : x.value < best))) best = x.value;
+      if (best !== null) trace.push([x.n, best]);
+    });
+    const series = [{ name: "最良の推移", points: trace, color: th.series[0], dots: false },
+      { name: "完了", points: pts("done"), color: th.series[2], noLine: true, dots: true },
+      { name: "打ち切り（途中の値）", points: pts("pruned"), color: th.muted, noLine: true, dots: true }].filter((x) => x.points.length);
+    const ns = t.trials.map((x) => x.n);
+    Charts.line(canvas, { series, xLabel: "試行", xFmt: (v) => String(Math.round(v)), yLabel: tuneMetric(t) + (t.higher_is_better ? "（大きいほど良い）" : "（小さいほど良い）"), empty: "最初の試行が終わると、ここに結果が出ます", xTicks: ns.filter((x, i, a) => a.length <= 12 || i % Math.ceil(a.length / 12) === 0) });
+    if (legendEl) legendEl.innerHTML = series.map((x) => `<span><i style="background:${x.color}"></i>${esc(x.name)}</span>`).join("");
+  }
+  function tuneTable(t, sorted) {
+    const keys = t.space.map((x) => x.key);
+    let rows = t.trials.slice();
+    if (sorted) {                                           // 評価画面: 成績の良い順（完了 → 打ち切り → 失敗）
+      const rank = { done: 0, pruned: 1, running: 2, failed: 3 };
+      const none = (x) => x.value === null || x.value === undefined;
+      rows.sort((a, b) => (rank[a.state] ?? 4) - (rank[b.state] ?? 4) || none(a) - none(b) || (none(a) ? a.n - b.n : (t.higher_is_better ? b.value - a.value : a.value - b.value)) || a.n - b.n);
+    } else rows.reverse();                                  // 学習中: 新しい試行を上に
+    const bestN = t.best ? t.best.n : null;
+    return `<thead><tr><th class="num">試行</th><th>状態</th><th class="num">${esc(tuneMetric(t))}</th>${t.space.map((x) => `<th class="num">${esc(x.label)}</th>`).join("")}<th class="num">エポック</th><th class="num">時間</th><th>選び方</th></tr></thead><tbody>` +
+      rows.map((x) => `<tr${x.n === bestN ? ' style="font-weight:700"' : ""}><td class="num">${x.n === bestN ? "★ " : ""}${x.n}</td><td title="${esc(x.reason || "")}"><span class="tag ${x.state === "done" ? "categorical" : x.state === "pruned" || x.state === "cancelled" ? "ignore" : x.state === "failed" ? "target" : "numeric"}">${esc(TUNE_STATE[x.state] || x.state)}</span></td><td class="num">${x.value === null || x.value === undefined ? "–" : fmt(x.value)}</td>${keys.map((k) => `<td class="num">${esc(tuneVal(x.params[k]))}</td>`).join("")}<td class="num"${x.cut ? ` title="${esc(x.reason || "")}"` : ""}>${x.epochs || "–"}${x.best_epoch ? ` <span class="dim">(最良 ${x.best_epoch}${x.cut ? "・切り上げ" : ""})</span>` : ""}</td><td class="num">${x.sec === null || x.sec === undefined ? "–" : fmtDur(x.sec)}</td><td class="small dim">${esc(x.how || "")}</td></tr>`).join("") + "</tbody>";
+  }
+  function tuneResultCard(meta) {
+    const t = meta.tuning, base = t.base, best = t.best, nz = t.noise || {};
+    const has = (v) => v !== null && v !== undefined;
+    const better = (a, b) => (t.higher_is_better ? a - b : b - a);               // a が b よりどれだけ良いか
+    const gain = base && has(base.value) ? better(best.value, base.value) : null;
+    const test = has(best.test) ? best.test : null;
+    const baseNote = !base ? "" : !has(base.value) ? esc(TUNE_STATE[base.state] || "")
+      : best.n === 1 ? "元の設定が最良でした"
+      : base.within_noise ? `差は ${fmt(gain)}。ばらつきの範囲内で、はっきりした改善とは言えません`
+      : `調整で ${fmt(gain)} 改善${has(nz.se) ? `（ばらつきの目安 ±${fmt(nz.se)}）` : ""}`;
+    const testNote = test === null ? "テストデータなし（タスク設定でテストの割合が 0）"
+      : base && has(base.test) && best.n !== 1 ? `元の設定は ${fmt(base.test)}（${better(test, base.test) > 0 ? `${fmt(better(test, base.test))} 改善` : better(test, base.test) < 0 ? `${fmt(-better(test, base.test))} 悪化` : "同じ"}）`
+      : "探索に使っていないデータでの値";
+    const label = (k) => (t.space.find((x) => x.key === k) || {}).label || k;
+    const notes = [];
+    if (nz.small) notes.push(`検証データが ${fmtInt(nz.n_val)} 行と少ないため、検証指標のばらつきが大きめです（目安 ±${fmt(nz.se)}）。`);
+    if (nz.few_class) notes.push(`検証データに、${fmtInt(nz.min_class)} 行しかないクラスがあります。${esc(tuneMetric(t))} はそのクラスの数件で大きく動きます` + (nz.widened ? `。クラスごとの件数の偏りを踏まえて、ばらつきの目安を広めに見積もっています（±${fmt(nz.se)}）。` : `（ばらつきの目安 ±${fmt(nz.se)}）。`));
+    if (nz.empty_class) notes.push(`検証データに 1 行も無いクラスが ${fmtInt(nz.empty_class)} 個あります。そのクラスの F1 は 0 として平均に入るので、${esc(tuneMetric(t))} は低めに出ます。検証の割合を増やすか、件数の少ないクラスをまとめることを検討してください。`);
+    if (best.cut) notes.push(`最良の試行は、「${esc(best.cut)}」のため ${fmtInt((t.trials.find((x) => x.n === best.n) || {}).epochs || 0)} エポックで学習を切り上げたモデルです（上限 ${t.max_epochs}）。最後まで学習すれば、さらに良くなる可能性があります。同じ設定で学習し直すと、結果は変わります。`);
+    if (nz.within) notes.push(`最良との差がばらつきの目安（±${fmt(nz.se)}）に収まる試行が、ほかに ${nz.within} 件あります。これらの設定の優劣は、このデータでは区別できません。`);
+    const sideJa = (k) => ({ low: "（下端）", high: "（上端）" }[(t.edge || {})[k]] || "");
+    if ((t.at_edge || []).length) notes.push(`最良の ${t.at_edge.map((k) => `「${esc(label(k))}」${sideJa(k)}`).join("")} が探索範囲の端にあります。その先にもっと良い値があるかもしれません（フォームに範囲より外の値を入れて再実行すると、その値まで範囲が広がります）。`);
+    if (t.at_cap) notes.push(`最良の試行は、エポック数の上限（${t.max_epochs}）まで学習し、終盤まで検証指標が良くなっていました。エポック数を増やすと、さらに良くなる可能性があります。`);
+    if (test !== null && base && has(base.test) && best.n !== 1 && better(test, base.test) < 0) notes.push("テストデータでは元の設定のほうが良い結果です。検証データに合いすぎた設定を選んだ可能性があります。");
+    return `<div class="card"><div class="card-head"><h2>⚙ 自動チューニングの結果 <span class="muted small">${esc(t.stop_reason || "")} · ${fmtDur(t.elapsed_sec)}</span></h2>
+      <button class="btn sm" id="e-tune-apply" title="この実行のハイパーパラメータを、モデル選択のフォームに入れます（早期終了は、試行で使った ${t.patience} エポック）">この設定をフォームに反映</button></div>
+      <div class="tiles">
+        <div class="tile"><div class="k">試した設定</div><div class="v">${t.n_run}<small>/ ${t.n_trials} 試行</small></div><div class="d">完了 ${t.n_done} · 打ち切り ${t.n_pruned}${t.n_failed ? ` · 失敗 ${t.n_failed}` : ""}</div></div>
+        <div class="tile hero"><div class="k">最良（試行 ${best.n}）の検証 ${esc(tuneMetric(t))}</div><div class="v">${fmt(best.value)}</div><div class="d">${t.space.map((x) => `${esc(x.label)} ${esc(tuneVal(best.params[x.key]))}`).join(" · ")}</div></div>
+        <div class="tile"><div class="k">元の設定（試行 1）の検証 ${esc(tuneMetric(t))}</div><div class="v">${base && has(base.value) ? fmt(base.value) : "–"}</div><div class="d">${baseNote}</div></div>
+        <div class="tile"><div class="k">選んだモデルのテスト ${esc(tuneMetric(t))}</div><div class="v">${test === null ? "–" : fmt(test)}</div><div class="d">${testNote}</div></div>
+      </div>
+      <p class="lead" style="margin-top:12px">設定は検証データの指標で選んでいます。たくさん試した中の最良なので、検証指標は実力より良く出ます。選んだモデルの実力は、探索に使っていない<b>テストデータ</b>の指標で確かめてください。エポック数は上限 ${t.max_epochs}、${t.patience} エポック改善しなければ終了${t.prune ? `、${t.warmup + 1} エポック目以降は、ほかの試行の同じエポックでの中央値をはっきり下回った試行を途中で打ち切り` : ""}。</p>
+      ${notes.length ? `<div class="warn-box" id="e-tune-notes" style="margin-bottom:12px">${notes.map((x) => `<div>• ${x}</div>`).join("")}</div>` : ""}
+      <div class="grid-2">
+        <div><div class="chart-title"><span class="nowrap">試行ごとの検証指標</span> <span class="legend" id="e-tune-legend"></span></div><div class="chart short"><canvas id="e-tune-chart"></canvas></div></div>
+        <div><div class="chart-title"><span>項目の値と検証指標</span><select id="e-tune-key" class="inline">${t.space.map((x) => `<option value="${esc(x.key)}">${esc(x.label)}</option>`).join("")}</select></div><div class="chart short"><canvas id="e-tune-param"></canvas></div><div class="hint" id="e-tune-param-note"></div></div>
+      </div>
+      <div class="tbl-wrap" style="max-height:320px;margin-top:12px"><table class="tbl compact">${tuneTable(t, true)}</table></div></div>`;
+  }
+  function bindTuneCard(meta) {                              // 結果カードのボタンとチャート
+    $("#e-tune-apply").onclick = () => applyTunedHparams(meta);
+    $("#e-tune-key").onchange = (e) => tuneParamChart(meta.tuning, e.target.value);
+    requestAnimationFrame(() => { tuneChart($("#e-tune-chart"), $("#e-tune-legend"), meta.tuning); tuneParamChart(meta.tuning, meta.tuning.space[0].key); });
+  }
+  function tuneParamChart(t, key) {
+    const item = t.space.find((x) => x.key === key); if (!item) return;
+    const th = Charts.theme();
+    const xOf = (v) => item.kind === "choice" ? item.choices.findIndex((c) => c === v) : item.log ? Math.log10(Math.max(v, item.low)) : v;   // 対数の軸: 0 は下端に置く
+    const pts = (state) => t.trials.filter((x) => x.state === state && x.value !== null && x.value !== undefined && x.params[key] !== undefined).map((x) => [xOf(x.params[key]), x.value]).sort((a, b) => a[0] - b[0]);
+    const series = [{ name: "完了", points: pts("done"), color: th.series[2], noLine: true, dots: true }, { name: "打ち切り（途中の値）", points: pts("pruned"), color: th.muted, noLine: true, dots: true }].filter((x) => x.points.length);
+    const opts = { series, xLabel: item.label + (item.log ? "（対数の軸）" : ""), yLabel: tuneMetric(t), empty: "データなし" };
+    if (item.kind === "choice") { opts.xTicks = item.choices.map((_, i) => i); opts.xFmt = (v) => tuneVal(item.choices[Math.round(v)]); }
+    else if (item.kind === "int") { opts.xTicks = Array.from({ length: item.high - item.low + 1 }, (_, i) => item.low + i).filter((x, i, a) => a.length <= 12 || i % Math.ceil(a.length / 12) === 0); opts.xFmt = (v) => String(Math.round(v)); }
+    else opts.xFmt = (v) => tuneVal(item.log ? Math.pow(10, v) : v);
+    if (item.log && t.trials.some((x) => typeof x.params[key] === "number" && x.params[key] < item.low)) {
+      const lowX = Math.log10(item.low);                  // 範囲より小さい値（0 など）は下端に置いている
+      opts.xTip = (v) => (v <= lowX + 1e-9 ? `${tuneVal(item.low)} 以下（0 を含む）` : opts.xFmt(v));
+    }
+    Charts.line($("#e-tune-param"), opts);
+    $("#e-tune-param-note").textContent = `点は試行 1 回ぶん。範囲 ${tuneRange(item)}`;
+  }
+  function applyTunedHparams(meta) {
+    const schema = (S.catalog.hparams[meta.family] || []).map((f) => f.key);
+    const src = meta.tuning.hparams || Object.assign({}, meta.hparams, meta.tuning.best.params);
+    const picked = {}; schema.forEach((k) => { if (src[k] !== undefined) picked[k] = src[k]; });
+    S.family = meta.family; store.set("family", S.family);
+    if (meta.model && famUsesModel(meta.family)) { S.model = meta.model; store.set("model", S.model); }
+    S.hparams[meta.family] = Object.assign({}, S.hparams[meta.family] || {}, picked); store.set("hparams", S.hparams);
+    const es = Number(picked.early_stopping);
+    toast("最良の設定をモデル選択のフォームに反映しました" + (es > 0 ? `（早期終了は、試行で使った ${es} エポック）` : ""), "ok", 4000);
+  }
   async function onJobFinished(j) {
     // 実行の一覧を読み直す前に選択を切り替える（完了直後に「評価へ」を押しても前回の実行を表示しないように）
     if (j.status === "done" && j.result) { S.evalRun = j.result.run_id; S.predRun = j.result.run_id; }
     await loadRuns();
     if (j.status === "done" && j.result) {
       const pm = j.result.primary_metric || {};
-      toast(`学習完了: ${pm.name || ""} ${pm.value !== undefined && pm.value !== null ? fmt(pm.value) : ""}（検証）`, "ok", 6000);
-    } else if (j.status === "failed") toast("学習に失敗しました: " + (j.error || ""), "err", 10000);
-    else if (j.status === "cancelled") toast("学習を中止しました", "", 3000);
+      const tn = j.result.tuning;
+      toast(`${tn ? `自動チューニング完了（${tn.n_run} 試行）` : "学習完了"}: ${pm.name || ""} ${pm.value !== undefined && pm.value !== null ? fmt(pm.value) : ""}（検証）`, "ok", 6000);
+    } else if (j.status === "failed") toast((j.kind === "tune" ? "自動チューニングに失敗しました: " : "学習に失敗しました: ") + (j.error || ""), "err", 10000);
+    else if (j.status === "cancelled" && j.kind === "tune" && j.result && j.result.run_id && S.runs.some((m) => m.id === j.result.run_id)) {
+      S.evalRun = j.result.run_id; S.predRun = j.result.run_id;      // 中止が完了の直後に届いた: モデルは保存済み
+      toast("中止の要求が完了に間に合わず、最良のモデルは保存されています（不要なら学習履歴から削除できます）", "", 8000);
+    } else if (j.status === "cancelled") toast(j.kind === "tune" ? "自動チューニングを中止しました（結果は残していません）" : "学習を中止しました", "", 4000);
     updateStepper(); updatePills();
   }
 
@@ -515,8 +685,10 @@
     const ev = meta.eval && meta.eval[S.evalSplit];
     if (!ev) {
       const alt = meta.eval && meta.eval[other];
-      $("#e-body").innerHTML = `<div class="card empty">この分割（${S.evalSplit === "val" ? "検証" : "テスト"}）は 0 行のため評価がありません。${alt ? `<br><button class="btn sm" id="e-alt">${other === "val" ? "検証" : "テスト"}データを見る</button>` : ""}</div>`;
+      $("#e-body").innerHTML = `<div class="card empty">この分割（${S.evalSplit === "val" ? "検証" : "テスト"}）は 0 行のため評価がありません。${alt ? `<br><button class="btn sm" id="e-alt">${other === "val" ? "検証" : "テスト"}データを見る</button>` : ""}</div>` +
+        (meta.tuning && meta.tuning.best ? tuneResultCard(meta) : "");
       if (alt) $("#e-alt").onclick = () => { S.evalSplit = other; renderEval(meta); };
+      if (meta.tuning && meta.tuning.best) bindTuneCard(meta);
       return;
     }
     const m = ev.metrics;
@@ -550,6 +722,7 @@
         <div class="chart short"><canvas id="e-loops"></canvas></div>
         <div class="hint">指標: ${esc(nm)}${isReg ? "（小さいほど良い）" : "（大きいほど良い）"}。学習時の最大ループ回数より右は外挿（学習で見ていない深さ）。</div></div>`;
     }
+    if (meta.tuning && meta.tuning.best) html += tuneResultCard(meta);
     const ex = ev.examples || [];
     if (ex.length) {
       html += `<div class="card"><div class="card-head"><h2>${isReg ? "誤差が大きい例" : "誤分類の例（確信度の高い順）"} <span class="muted small">上位 ${ex.length} 件 · 行番号は元ファイルの行（ヘッダー = 1）</span></h2></div>
@@ -559,6 +732,7 @@
     }
     $("#e-body").innerHTML = html;
     const th = Charts.theme();
+    if (meta.tuning && meta.tuning.best) bindTuneCard(meta);
     requestAnimationFrame(() => {
       if (isReg) {
         Charts.scatter($("#e-scatter"), { points: ev.plot.points, xLabel: "実測", yLabel: "予測", color: th.series[0] });
@@ -672,7 +846,7 @@
       ${filt.map((m) => { const pk = m.task === "regression" ? "RMSE" : "F1"; const v = primaryOf(m, "val"), t = primaryOf(m, "test"); return `<tr class="${best.has(m.id) ? "best-row" : ""}" data-id="${m.id}">
         <td><input class="name-in" value="${esc(m.name)}" data-rename="${m.id}" title="クリックして名前を編集"></td><td class="dim">${fmtDate(m.created)}</td>
         <td><span class="chip" style="border-color:${FAM_COLOR[m.family]}">${FAM_ICON[m.family] || ""} ${esc(m.family_name || m.family)}</span></td>
-        <td class="mono small" title="${esc(m.model || "")}">${esc(shortModel(m.model))}${m.loops_selected ? ` <span class="dim">🔁${m.loops_selected}</span>` : ""}</td><td>${m.task === "regression" ? "回帰" : "分類"} · ${esc(m.target)}${m.n_synthetic ? ` <span class="dim small">⚗+${fmtInt(m.n_synthetic)}</span>` : ""}</td>
+        <td class="mono small" title="${esc(m.model || "")}">${esc(shortModel(m.model))}${m.loops_selected ? ` <span class="dim">🔁${m.loops_selected}</span>` : ""}${m.tuned ? ` <span class="dim" title="自動チューニング: ${m.tuned.trials} 試行から選んだ設定">⚙${m.tuned.trials}</span>` : ""}</td><td>${m.task === "regression" ? "回帰" : "分類"} · ${esc(m.target)}${m.n_synthetic ? ` <span class="dim small">⚗+${fmtInt(m.n_synthetic)}</span>` : ""}</td>
         <td class="num">${best.has(m.id) ? "🏆 " : ""}${pk} <b>${v === null || v === undefined ? "–" : fmt(v)}</b></td><td class="num">${t === null || t === undefined ? "–" : fmt(t)}</td><td class="num dim">${fmtDur(m.duration_sec)}</td>
         <td><span class="row" style="gap:4px"><button class="btn xs" data-act="eval">評価</button><button class="btn xs" data-act="predict">予測</button><button class="btn xs danger" data-act="del">削除</button></span></td></tr>`; }).join("")}</tbody>`;
     $$("#r-tbl [data-act]").forEach((b) => b.onclick = async () => {
@@ -989,11 +1163,28 @@
       $("#t-val-v").textContent = $("#t-val").value + "%"; $("#t-test-v").textContent = $("#t-test").value + "%"; saveSpec(); scheduleValidate(); };
     ["#t-val", "#t-test", "#t-seed", "#t-strat"].forEach((s) => { $(s).oninput = onSplit; $(s).onchange = onSplit; });
     // モデル
-    $("#m-model").oninput = (e) => { S.model = e.target.value.trim(); store.set("model", S.model); $$("#presets .preset").forEach((b) => b.classList.toggle("on", b.dataset.id === S.model)); const p = S.catalog.presets.find((x) => x.id === S.model); $("#m-model-note").textContent = p ? `${p.name} · ${p.params} · ${p.note}` : S.model ? "カタログ外のモデル ID / パス（AutoModel で読み込みます）" : ""; $("#m-train").disabled = !S.model; };
+    $("#m-model").oninput = (e) => { S.model = e.target.value.trim(); store.set("model", S.model); $$("#presets .preset").forEach((b) => b.classList.toggle("on", b.dataset.id === S.model)); const p = S.catalog.presets.find((x) => x.id === S.model); $("#m-model-note").textContent = p ? `${p.name} · ${p.params} · ${p.note}` : S.model ? "カタログ外のモデル ID / パス（AutoModel で読み込みます）" : ""; renderTune(); };
     $("#hp-reset").onclick = () => { delete S.hparams[S.family]; store.set("hparams", S.hparams); renderHparams(); };
     $("#m-train").onclick = startTraining;
+    $("#tu-on").onchange = (e) => { S.tune.on = e.target.checked; store.set("tune", S.tune); renderTune(); };
+    $("#tu-trials").onchange = (e) => { S.tune.n_trials = parseInt(e.target.value, 10) || 15; store.set("tune", S.tune); renderTune(); };
+    $("#tu-time").onchange = (e) => { S.tune.time = parseInt(e.target.value, 10) || 0; store.set("tune", S.tune); renderTune(); };
+    $("#j-finish").onclick = async (e) => {
+      if (!S.job) return;
+      const btn = e.currentTarget; btn.disabled = true; S.finishing = S.job.id;      // 二度押しさせない
+      try {
+        const r = await POST(`/api/jobs/${S.job.id}/finish`);
+        if (r.finishing) toast("確定を要求しました。残せるモデルができしだい終了します", "", 4000);
+        else toast("確定できませんでした（すでに終了したか、中止を要求済みです）", "err", 5000);
+      } catch (err) { btn.disabled = false; S.finishing = null; toast(err.message, "err"); }
+    };
     // 学習
-    $("#j-cancel").onclick = async () => { if (!S.job) return; try { await POST(`/api/jobs/${S.job.id}/cancel`); toast("中止を要求しました", "", 2000); } catch (e) { toast(e.message, "err"); } };
+    $("#j-cancel").onclick = async () => {
+      if (!S.job) return;
+      const tn = S.job.kind === "tune" ? (S.job.progress || {}).tuning : null;
+      if (tn && tn.best && !confirm("自動チューニングを中止すると、ここまでの結果は残りません。\n最良のモデルを残して終えるには、キャンセルして「ここまでの最良で確定」を押してください。\n\n中止しますか？")) return;
+      try { await POST(`/api/jobs/${S.job.id}/cancel`); toast("中止を要求しました", "", 2000); } catch (e) { toast(e.message, "err"); }
+    };
     $("#j-eval").onclick = () => go("eval");
     $("#j-again").onclick = () => go("model");
     // 評価

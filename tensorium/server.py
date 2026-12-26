@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import mimetypes
 import re
 import sys
@@ -31,9 +32,10 @@ from tcore import (  # noqa: E402
     __version__,
     augment,  # noqa: E402
     dataio,
+    tuning,
 )
 from tcore import runs as runstore  # noqa: E402
-from tcore.catalog import catalog_payload  # noqa: E402
+from tcore.catalog import TUNE, catalog_payload  # noqa: E402
 from tcore.catalog import family as family_info  # noqa: E402
 from tcore.config import apply_env, load_settings, public_settings, save_settings  # noqa: E402
 from tcore.dataio import DataError  # noqa: E402
@@ -176,6 +178,67 @@ def api_train(body: dict) -> dict:
     except JobBusy as e:
         raise ApiError(str(e), 409) from e
     return {"job_id": job.id, "job": job.snapshot()}
+
+
+def api_tune(body: dict) -> dict:
+    """自動チューニング: 設定を変えながら学習を繰り返し、検証指標が最良のモデルを残す。"""
+    table = current_table()
+    fam_id = body.get("family") or ""
+    fam = family_info(fam_id)
+    if fam is None:
+        raise ApiError(f"不明なモデルファミリー: {fam_id}")
+    if not TUNE.get(fam_id):
+        raise ApiError(f"{fam['name']} は自動チューニングに対応していません")
+    spec = build_spec(table, body.get("spec") or {})
+    try:
+        import torch
+    except ImportError as e:
+        raise ApiError("PyTorch が見つかりません。「環境」タブのコマンドでインストールしてください") from e
+    if "transformers" in fam.get("requires", []):
+        try:
+            import transformers  # noqa: F401
+        except ImportError as e:
+            raise ApiError("transformers が見つかりません: pip install transformers") from e
+    apply_env(load_settings())
+    from tcore.engine.pipeline import train_run
+    params = {"family": fam_id, "family_name": fam["name"], "model": body.get("model"),
+              "target": spec["target"], "task": spec["task"], "name": body.get("name")}
+    if body.get("use_synthetic"):
+        table = table_with_synthetic(table, spec)
+        if "synthetic_from" in table:
+            params["n_synthetic"] = len(table["rows"]) - table["synthetic_from"]
+
+    def after_trial():                                       # 試行ごとに、デバイスのメモリを返す
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            torch.mps.empty_cache()
+
+    # 設定の確認はここで済ませる（検証データなし・調整する項目なし などは、ジョブを始める前に返す）
+    study = tuning.Study(table, body, train_run, store=_TuneStore, after_trial=after_trial)
+    params["tune"] = {"n_trials": study.settings["n_trials"], "time_limit_sec": study.settings["time_limit_sec"],
+                      "params": [item["key"] for item in study.space]}
+    try:
+        job = JOBS.start("tune", params, study.run)
+    except JobBusy as e:
+        raise ApiError(str(e), 409) from e
+    with _pred_lock:
+        PREDICTORS.clear()                                   # 読み込み済みのモデルを手放して、試行にメモリを回す
+    return {"job_id": job.id, "job": job.snapshot()}
+
+
+class _TuneStore:
+    """自動チューニングが使う run の置き場。run を消したら、読み込み済みの予測器も捨てる。"""
+
+    load_meta = staticmethod(runstore.load_meta)
+    save_meta = staticmethod(runstore.save_meta)
+
+    @staticmethod
+    def delete_run(run_id: str) -> bool:
+        with _pred_lock:
+            PREDICTORS.pop(run_id, None)
+        return runstore.delete_run(run_id)
 
 
 def table_with_synthetic(table: dict, spec: dict) -> dict:
@@ -413,6 +476,11 @@ def api_run(run_id: str) -> dict:
 
 
 def api_run_delete(run_id: str) -> dict:
+    job = JOBS.current()
+    if job is not None and job.kind == "tune":               # 探索の途中で最良の run を消すと、結果を残せなくなる
+        best = (job.progress.get("tuning") or {}).get("best") or {}
+        if best.get("run_id") == run_id:
+            raise ApiError("自動チューニングの途中の最良モデルは削除できません（終了を待つか、中止してください）", 409)
     try:
         ok = runstore.delete_run(run_id)
     except ValueError as e:
@@ -420,6 +488,17 @@ def api_run_delete(run_id: str) -> dict:
     with _pred_lock:
         PREDICTORS.pop(run_id, None)
     return {"deleted": ok}
+
+
+def _finite(obj):
+    """NaN / Infinity を None に置き換える（学習が発散した実行の指標など）。"""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_finite(v) for v in obj]
+    return obj
 
 
 def api_run_rename(run_id: str, body: dict) -> dict:
@@ -476,7 +555,11 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- helpers
     def _json(self, obj, status: int = 200) -> None:
-        data = json.dumps(obj, ensure_ascii=False, allow_nan=True).encode("utf-8")
+        try:
+            text = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+        except ValueError:                                   # NaN / Infinity は JSON に書けない（ブラウザが読めない）
+            text = json.dumps(_finite(obj), ensure_ascii=False, allow_nan=False)
+        data = text.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -616,6 +699,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(api_spec_validate(body))
             if path == "/api/train":
                 return self._json(api_train(body))
+            if path == "/api/tune":
+                return self._json(api_tune(body))
             if path == "/api/augment/profile":
                 return self._json(api_augment_profile(body))
             if path == "/api/augment/plan":
@@ -632,6 +717,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(api_llm_test())
             if path.startswith("/api/jobs/") and path.endswith("/cancel"):
                 return self._json({"cancelled": JOBS.cancel(path.split("/")[3])})
+            if path.startswith("/api/jobs/") and path.endswith("/finish"):
+                return self._json({"finishing": JOBS.finish(path.split("/")[3])})
             if path == "/api/predict":
                 return self._json(api_predict(body))
             if path.startswith("/api/runs/") and path.endswith("/delete"):

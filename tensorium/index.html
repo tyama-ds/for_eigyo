@@ -152,6 +152,22 @@
         <details class="adv" id="hp-adv-wrap"><summary>詳細設定</summary><div class="hp-grid" id="hp-adv"></div></details>
         <div class="hint" id="hp-est"></div>
       </div>
+      <div class="card" id="tune-card">
+        <div class="card-head"><h2>⚙ 自動チューニング <span class="muted small">設定を変えながら学習を繰り返し、検証指標が最良のモデルを残す</span></h2>
+          <label class="check"><input type="checkbox" id="tu-on"> 自動チューニングで学習する</label></div>
+        <div id="tu-body" class="hidden">
+          <p class="lead">学習率や Dropout を自分で決めなくても、範囲の中から良い組み合わせを探します。最初の試行は上のフォームの設定そのまま、続く数回はランダム、その後はそれまでの結果から見込みの高い値を選びます。エポック数は上限として使い、検証指標が伸びなくなった試行は早期終了で自動的に止まります。成績の悪い試行は途中で打ち切ります。</p>
+          <div class="hp-grid">
+            <div><label class="field">試行回数 <span class="help">設定を何通り試すか</span></label>
+              <select id="tu-trials"><option value="8">8 回（手早く）</option><option value="15">15 回（標準）</option><option value="30">30 回（じっくり）</option><option value="50">50 回</option></select></div>
+            <div><label class="field">時間の上限 <span class="help">過ぎたら、そこまでの最良で確定</span></label>
+              <select id="tu-time"><option value="0">なし</option><option value="10">10 分</option><option value="30">30 分</option><option value="60">1 時間</option><option value="180">3 時間</option></select></div>
+          </div>
+          <label class="field" style="margin-top:12px">調整する項目 <span class="help">チェックした項目を範囲の中で動かす。ほかの項目は上のフォームの値のまま</span></label>
+          <div class="chips" id="tu-params"></div>
+          <div class="hint" id="tu-note"></div>
+        </div>
+      </div>
       <div class="card">
         <div class="row between">
           <div class="grow"><label class="field">実行名（任意）</label><input type="text" id="m-name" placeholder="例: e5-small + MLP / 価格予測 v1"></div>
@@ -179,6 +195,7 @@
           <div class="card-head">
             <div class="row"><span class="status" id="j-status"></span><span id="j-title" style="font-weight:700"></span><span class="chips" id="j-chips"></span></div>
             <div class="row"><span class="muted small num" id="j-time"></span>
+              <button class="btn sm primary hidden" id="j-finish" title="探索を切り上げて、ここまでで最良のモデルを残します">✓ ここまでの最良で確定</button>
               <button class="btn sm danger" id="j-cancel">■ 中止</button>
               <button class="btn sm primary hidden" id="j-eval">評価を見る →</button>
               <button class="btn sm ghost hidden" id="j-again">もう一度学習</button></div>
@@ -186,6 +203,13 @@
           <div class="progress" id="j-prog"><div class="fill" style="width:0%"></div></div>
           <div class="row between" style="margin-top:6px"><span class="small muted" id="j-phase"></span><span class="small muted num" id="j-pct"></span></div>
           <div id="j-error"></div>
+        </div>
+        <div class="card hidden" id="j-tune">
+          <div class="card-head"><h2>⚙ 自動チューニング</h2><span class="chips" id="j-tune-chips"></span></div>
+          <div class="grid-2">
+            <div><div class="chart-title"><span class="nowrap">試行ごとの検証指標</span> <span class="legend" id="j-tune-legend"></span></div><div class="chart short"><canvas id="j-tune-chart"></canvas></div></div>
+            <div><div class="chart-title">試行の一覧</div><div class="tbl-wrap" style="max-height:230px"><table class="tbl compact" id="j-tune-tbl"></table></div></div>
+          </div>
         </div>
         <div class="grid-2">
           <div class="card"><div class="chart-title">損失 <span class="legend" id="j-loss-legend"></span></div><div class="chart"><canvas id="j-loss"></canvas></div></div>

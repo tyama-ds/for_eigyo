@@ -38,6 +38,7 @@ class Job:
         self.result: dict | None = None
         self.error: str | None = None
         self._cancel = threading.Event()
+        self._finish = threading.Event()        # 自動チューニング: ここまでの最良で確定する要求
         self._lock = threading.Lock()
 
     # ---- 学習側から呼ぶ
@@ -66,9 +67,29 @@ class Job:
                 self.step_losses = self.step_losses[::2]
                 self._step_every *= 2
 
+    def reset_curves(self) -> None:
+        """損失と指標の履歴を空にする（自動チューニングで次の試行を始めるとき）。"""
+        with self._lock:
+            self.curves = []
+            self.step_losses = []
+            self._step_seen = 0
+            self._step_every = 1
+
+    def show_run(self, curves: list, step_losses: list) -> None:
+        """損失と指標の履歴を、保存した run のものに差し替える（自動チューニングの終了時: 選んだ試行を見せる）。"""
+        with self._lock:
+            self.curves = list(curves or [])
+            self.step_losses = list(step_losses or [])
+            for key in ("epoch", "epochs", "step", "steps", "loss", "lr", "global_step", "total_steps"):
+                self.progress.pop(key, None)
+
     def check_cancel(self) -> None:
         if self._cancel.is_set():
             raise JobCancelled()
+
+    @property
+    def finish_requested(self) -> bool:
+        return self._finish.is_set()
 
     @property
     def cancelled(self) -> bool:
@@ -149,6 +170,15 @@ class JobManager:
             return False
         job._cancel.set()
         job.log("中止要求を受け付けました（現在のステップ終了後に停止）")
+        return True
+
+    def finish(self, job_id: str) -> bool:
+        """自動チューニングを切り上げて、ここまでの最良を残す。"""
+        job = self._jobs.get(job_id)
+        if not job or job.kind != "tune" or job.status not in ("queued", "running") or job.cancelled:
+            return False
+        job._finish.set()
+        job.log("確定の要求を受け付けました（残せるモデルができしだい終了します）")
         return True
 
     def list(self) -> list[dict]:

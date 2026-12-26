@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import shutil
 import sys
@@ -314,11 +315,196 @@ def run(shots: str | None = None, headed: bool = False, fmt: str = "png") -> int
                 }""")
                 check("Looped×事前学習: ループ回数で予測の確率が変わる", probs[0] == 1 and probs[1] == 4 and probs[2] != probs[3], str(probs))
 
+            # 10. 自動チューニング: 設定を変えながら学習を繰り返し、検証指標が最良のモデルを残す
+            if have_torch:
+                done_js = "['完了','失敗','中止'].some(s => document.querySelector('#j-status').textContent.includes(s))"
+                page.locator(".step[data-step='model']").click()
+                page.wait_for_selector("#panel-model.active")
+                page.locator("#fams .fam[data-fam='baseline']").click()
+                page.wait_for_function("document.querySelector('#fams .fam.on').dataset.fam === 'baseline'")
+                check("自動チューニング: ベースラインにはカードを出さない", page.locator("#tune-card").evaluate("e => e.classList.contains('hidden')"))
+                page.locator("#fams .fam[data-fam='tabular']").click()
+                page.wait_for_function("document.querySelector('#fams .fam.on').dataset.fam === 'tabular'")
+                check("自動チューニング: 既定は OFF（普通の学習）", not page.locator("#tu-on").is_checked()
+                      and "学習を開始" in page.locator("#m-train").inner_text())
+                page.locator("[data-hp='epochs']").fill("4")
+                page.locator("[data-hp='epochs']").dispatch_event("input")
+                page.locator("#tu-on").check()
+                page.wait_for_selector("#tu-body:not(.hidden)")
+                page.locator("#tu-trials").select_option("8")
+                on = page.locator("#tu-params .chip.on").count()
+                check("自動チューニング: 調整する項目が既定で選ばれている", on >= 3 and page.locator("#tu-params .chip").count() > on, str(on))
+                check("自動チューニング: 分類にだけある項目が出る", page.locator("#tu-params [data-tu='class_weight']").count() == 1
+                      and page.locator("#tu-params [data-tu='loss']").count() == 0)
+                page.locator("#tu-params .chip:has([data-tu='weight_decay'])").click()      # 項目を 1 つ外す
+                page.wait_for_function(f"document.querySelectorAll('#tu-params .chip.on').length === {on - 1}")
+                for key in page.evaluate("[...document.querySelectorAll('#tu-params .chip.on [data-tu]')].map(e => e.dataset.tu)"):
+                    page.locator(f"#tu-params .chip:has([data-tu='{key}'])").click()        # すべて外すと開始できない
+                page.wait_for_function("document.querySelectorAll('#tu-params .chip.on').length === 0")
+                check("自動チューニング: 項目なしでは開始できない", page.locator("#m-train").is_disabled()
+                      and "1 つ以上" in page.locator("#tu-note").inner_text())
+                for key in ("lr", "dropout", "layers"):
+                    page.locator(f"#tu-params .chip:has([data-tu='{key}'])").click()
+                page.wait_for_function("document.querySelectorAll('#tu-params .chip.on').length === 3")
+                check("自動チューニング: ボタンが試行回数を示す", "自動チューニングを開始（8 試行）" in page.locator("#m-train").inner_text()
+                      and not page.locator("#m-train").is_disabled(), page.locator("#m-train").inner_text())
+                check("自動チューニング: 上限エポックの説明", "上限 4 エポック" in page.locator("#tu-note").inner_text(), page.locator("#tu-note").inner_text())
+                page.locator("#m-name").fill("")
+                shot(page, "04c-model-tune")
+                page.locator("#m-train").click()
+                page.wait_for_selector("#panel-train.active")
+                page.wait_for_selector("#j-tune:not(.hidden)", timeout=60000)
+                page.wait_for_function(done_js, timeout=240000)
+                status = page.locator("#j-status").inner_text()
+                check("自動チューニング: 完了", "完了" in status, status + " / " + page.locator("#j-log").inner_text()[-300:])
+                chips = page.locator("#j-tune-chips").inner_text()
+                check("自動チューニング: 8 試行を実行", "試行 8 / 8" in chips and "最良" in chips, chips)
+                check("自動チューニング: 試行の一覧", page.locator("#j-tune-tbl tbody tr").count() == 8)
+                check("自動チューニング: 終了後は確定ボタンを隠す", page.locator("#j-finish").evaluate("e => e.classList.contains('hidden')"))
+                check("自動チューニング: 採用した試行を表示", "を採用" in page.locator("#j-phase").inner_text(), page.locator("#j-phase").inner_text())
+                shot(page, "05c-train-tune")
+                page.locator("#j-eval").click()
+                page.wait_for_selector("#panel-eval.active")
+                page.wait_for_selector("#e-tune-chart", timeout=15000)
+                card = page.locator(".card:has(#e-tune-chart)")
+                text = card.inner_text()
+                check("自動チューニング: 結果カード（元の設定との比較・テスト指標）", "元の設定（試行 1）" in text and "選んだモデルのテスト" in text
+                      and "テストデータ" in text, text[:300])
+                check("自動チューニング: 結果の表に全試行", card.locator("table tbody tr").count() == 8)
+                check("自動チューニング: 表の先頭が最良", "★" in card.locator("table tbody tr").first.inner_text())
+                page.locator("#e-tune-key").select_option("dropout")
+                check("自動チューニング: 項目ごとのチャート", "範囲" in page.locator("#e-tune-param-note").inner_text())
+                card.scroll_into_view_if_needed()
+                shot(page, "06c-eval-tune")
+                best = page.evaluate("""async () => {
+                    const runs = (await (await fetch('/api/runs')).json()).runs;
+                    const meta = await (await fetch('/api/runs/' + runs[0].id)).json();
+                    return {tuned: runs[0].tuned, lr: meta.tuning.best.params.lr, saved: meta.hparams.lr, name: meta.name,
+                            n: runs.length, val: meta.metrics.val.f1_macro, best: meta.tuning.best.value, id: runs[0].id,
+                            test: meta.tuning.best.test, n_best: meta.tuning.best.n, base: meta.tuning.base,
+                            real_test: meta.metrics.test.f1_macro};
+                }""")
+                check("自動チューニング: 保存したモデルが最良の試行", best["lr"] == best["saved"] and best["val"] == best["best"], str(best))
+                check("自動チューニング: 実行名に目印", "自動調整" in best["name"], best["name"])
+                # 結果カードの数値と文言が、記録のとおりか（ラベルが出ているだけで通さない）
+                tiles = card.locator(".tile .v").all_inner_texts()
+                notes = card.locator(".tile .d").all_inner_texts()
+
+                def num(text):
+                    try:
+                        return float(text.split()[0].replace(",", ""))
+                    except (ValueError, IndexError):
+                        return None
+                near = lambda a, b: a is not None and b is not None and abs(a - b) <= 6e-4   # noqa: E731 — 表示は小数 3 桁
+                check("自動チューニング: 最良と元の設定の検証指標を表示", near(num(tiles[1]), best["best"])
+                      and near(num(tiles[2]), best["base"]["value"]), f"{tiles} / {best}")
+                check("自動チューニング: テスト指標は選んだモデルのテストデータでの値", near(num(tiles[3]), best["test"])
+                      and best["test"] == best["real_test"], f"{tiles} / {best}")
+                want = ("元の設定が最良でした" if best["n_best"] == 1 else "言えません" if best["base"]["within_noise"] else "改善")
+                check("自動チューニング: 元の設定との比較の文言", want in notes[2], f"{notes[2]} / {best['base']}")
+                check("自動チューニング: テスト指標の比較の文言", ("元の設定は" if best["n_best"] != 1 else "探索に使っていない") in notes[3], notes[3])
+                # 注意書き: 記録を書き換えて、出るべき文がすべて出るかを確かめる（あとで元に戻す）
+                shows_cut = "(document.querySelector('#e-tune-notes') || {textContent: ''}).textContent.includes('時間の上限')"
+                meta_path = tmp / "data" / "runs" / best["id"] / "meta.json"
+                original = meta_path.read_text(encoding="utf-8")
+                crafted = json.loads(original)
+                tn = crafted["tuning"]
+                tn["noise"].update(small=True, few_class=True, min_class=4, widened=True, empty_class=2, within=3)
+                tn.update(at_edge=["lr"], edge={"lr": "high"}, at_cap=True)
+                tn["best"].update(n=2, cut="時間の上限", test=0.5)
+                tn["base"].update(test=0.9, value=tn["best"]["value"] - 0.001, within_noise=True, state="done")
+                meta_path.write_text(json.dumps(crafted, ensure_ascii=False), encoding="utf-8")
+                try:
+                    page.locator(".side-link[data-step='runs']").click()
+                    page.wait_for_selector("#panel-runs.active")
+                    page.locator(".step[data-step='eval']").click()
+                    # 注意書きの枠は書き換え前から出ている。書き換えた記録で描き直されるまで待つ
+                    page.wait_for_function(shows_cut + " === true", timeout=15000)
+                    warn = page.locator("#e-tune-notes").inner_text()
+                    for label, text in (("検証データが少ない", "行と少ないため"), ("件数の少ないクラス", "4 行しかないクラス"),
+                                        ("目安を広げた", "広めに見積もっています"), ("行の無いクラス", "1 行も無いクラスが 2 個"),
+                                        ("区別できない試行", "ほかに 3 件"), ("途中で切り上げたモデル", "「時間の上限」のため"),
+                                        ("探索範囲の端", "「学習率」（上端）"), ("範囲の広げ方", "範囲より外の値"),
+                                        ("エポック数の上限", "エポック数の上限（4）"), ("テストでは元の設定が良い", "元の設定のほうが良い")):
+                        check(f"自動チューニング: 注意書き（{label}）", text in warn, warn)
+                    base_note = page.locator(".card:has(#e-tune-chart) .tile .d").all_inner_texts()
+                    check("自動チューニング: ばらつきの範囲内の差は改善と言わない", "言えません" in base_note[2], base_note[2])
+                    check("自動チューニング: テストで悪化したら悪化と書く", "悪化" in base_note[3], base_note[3])
+                finally:
+                    meta_path.write_text(original, encoding="utf-8")
+                page.locator(".side-link[data-step='runs']").click()
+                page.wait_for_selector("#panel-runs.active")
+                page.locator(".step[data-step='eval']").click()
+                # 元の記録で描き直されるまで待つ（書き換えた記録のカードのまま先へ進まない）
+                page.wait_for_function("document.querySelector('#e-tune-chart') && " + shows_cut + " === false", timeout=15000)
+                page.locator("#e-tune-apply").click()                # 最良の設定をフォームへ
+                page.locator(".step[data-step='model']").click()
+                page.wait_for_selector("#panel-model.active")
+                check("自動チューニング: 最良の設定をフォームに反映", float(page.locator("[data-hp='lr']").input_value()) == best["lr"],
+                      page.locator("[data-hp='lr']").input_value())
+                page.locator("[data-hp='epochs']").fill("6")         # フォームを変えると、説明もすぐ変わる
+                page.locator("[data-hp='epochs']").dispatch_event("input")
+                check("自動チューニング: エポック数の変更が説明に出る", "上限 6 エポック" in page.locator("#tu-note").inner_text(),
+                      page.locator("#tu-note").inner_text())
+                page.locator("[data-hp='epochs']").fill("")          # 打ち直す途中の空欄で「NaN」を出さない
+                page.locator("[data-hp='epochs']").dispatch_event("input")
+                check("自動チューニング: エポック数が空欄のときの説明", "上限 – エポック" in page.locator("#tu-note").inner_text()
+                      and "NaN" not in page.locator("#tu-note").inner_text(), page.locator("#tu-note").inner_text())
+                page.locator("[data-hp='epochs']").fill("4")
+                page.locator("[data-hp='epochs']").dispatch_event("input")
+                # チャートのホバー: 利用者が入力した文字列（選択肢の値）を HTML として解釈しない。別の表示（xTip）があれば使う
+                tip = page.evaluate("""() => {
+                    const cv = document.createElement('canvas');
+                    cv.style.cssText = 'position:fixed;left:0;top:0;width:400px;height:240px;z-index:9999';
+                    document.body.appendChild(cv);
+                    const hover = (opts) => {
+                        Charts.line(cv, Object.assign({ series: [{ name: '<i id="xss-name">n</i>', points: [[0, 1], [1, 2]] }] }, opts));
+                        const r = cv.getBoundingClientRect();
+                        cv.dispatchEvent(new MouseEvent('mousemove', { clientX: r.left + 60, clientY: r.top + 100, bubbles: true }));
+                        const t = document.getElementById('tip');
+                        return { text: t.textContent, hidden: t.classList.contains('hidden'), nodes: t.querySelectorAll('#xss, #xss-name').length };
+                    };
+                    const out = { fmt: hover({ xLabel: 'x', xFmt: () => '<b id="xss">256,64</b>' }),
+                                  tip: hover({ xLabel: 'x', xFmt: () => 'tick', xTip: () => '1e-5 以下' }) };
+                    Charts.unbind(cv); cv.remove(); Charts.hideTip();
+                    return out;
+                }""")
+                check("チャートのホバー: 値を文字として表示", (tip["fmt"]["hidden"], tip["fmt"]["nodes"]) == (False, 0)
+                      and '<b id="xss">256,64</b>' in tip["fmt"]["text"] and '<i id="xss-name">n</i>' in tip["fmt"]["text"], str(tip["fmt"]))
+                check("チャートのホバー: ホバー用の表示を優先", "1e-5 以下" in tip["tip"]["text"] and "tick" not in tip["tip"]["text"], str(tip["tip"]))
+                # 途中で切り上げる: 「中止」は確認を出し（やめると続行）、「ここまでの最良で確定」は最良を残して終わる
+                page.locator("#tu-trials").select_option("50")
+                page.locator("#m-train").click()
+                page.wait_for_selector("#panel-train.active")
+                page.wait_for_function("document.querySelectorAll('#j-tune-tbl tbody tr').length >= 3 && "
+                                       "document.querySelector('#j-tune-chips').textContent.includes('最良')", timeout=120000)
+                asked = []
+                page.once("dialog", lambda d: (asked.append(d.message), d.dismiss()))
+                page.locator("#j-cancel").click()
+                page.wait_for_timeout(1200)
+                check("自動チューニング: 中止の前に確認する", len(asked) == 1 and "結果は残りません" in asked[0], str(asked))
+                still = page.locator("#j-status").inner_text()
+                check("自動チューニング: 確認でやめると続行", "中止" not in still and "失敗" not in still, still)
+                if "完了" not in still:
+                    page.locator("#j-finish").click()
+                page.wait_for_function(done_js, timeout=240000)
+                chips = page.locator("#j-tune-chips").inner_text()
+                n_run = int(chips.split("試行")[1].split("/")[0])
+                check("自動チューニング: 確定で切り上げ", "完了" in page.locator("#j-status").inner_text() and n_run < 50, chips)
+                n_after = page.evaluate("fetch('/api/runs').then(r => r.json()).then(d => d.runs.length)")
+                check("自動チューニング: 残る実行は 1 回につき 1 つ", n_after == best["n"] + 1, f"{best['n']} → {n_after}")
+                page.locator(".step[data-step='model']").click()
+                page.wait_for_selector("#panel-model.active")
+                page.locator("#tu-on").uncheck()                     # 後続の手順のために OFF に戻す
+                check("自動チューニング: OFF で普通の学習に戻る", "学習を開始" in page.locator("#m-train").inner_text())
+
             # 8. 履歴 / 環境
             page.locator(".side-link[data-step='runs']").click()
             page.wait_for_selector("#panel-runs.active")
             page.wait_for_selector("#r-tbl tbody tr[data-id]")
             check("履歴に実行がある", page.locator("#r-tbl tbody tr[data-id]").count() >= 1)
+            if have_torch:
+                check("履歴に自動チューニングの目印", "⚙" in page.locator("#r-tbl tbody").inner_text())
             shot(page, "08-runs")
             page.locator(".side-link[data-step='env']").click()
             page.wait_for_selector("#env-tiles .tile")
