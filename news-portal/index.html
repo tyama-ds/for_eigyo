@@ -4973,6 +4973,14 @@ function reportEl(rep){
   if(st.truncated) meta.push("⚠ 文脈長の都合でメモを一部省略");
   if(st.fallback) meta.push("⚠ 最終段の文章化に失敗（抽出した要点を掲載。同じ条件で再実行すると最終段だけやり直します）");
   else if(st.sections_failed && st.sections_failed.length) meta.push("⚠ 生成できなかった見出し "+st.sections_failed.length+"件");
+  if(st.sections_cut && st.sections_cut.length) meta.push("⚠ 上限まで書いても書き切れなかった見出し "+st.sections_cut.length+"件（"+st.sections_cut.join("・")+"。その見出しの「書き直す」→「短く」か、記事を減らして作り直してください）");
+  if(st.sections_retried && st.sections_retried.length) meta.push("メモを減らして書き直した見出し "+st.sections_retried.length+"件");
+  if(st.ctx_server && st.ctx_setting && st.ctx_server<st.ctx_setting){
+    const guess=/見積もり|推定/.test(st.ctx_source||"");   // 接続先から読めた値・エラーに書かれた値ではなく、止まり方からの推定
+    meta.push("⚠ 接続先の文脈長は"+(guess?"約 ":" ")+st.ctx_server+(guess?" とみられます":"")+"（設定は "+st.ctx_setting+"）。"+st.ctx_server+" に合わせて作りました。"
+      +(guess?"設定の「接続先を診断」で確かめてください":"設定の文脈長を "+st.ctx_server+" にするか、接続先でモデルを文脈長 "+st.ctx_setting+" で読み込み直してください"));
+  }
+  if(st.tok_scale>1.05) meta.push("トークン数を実測に合わせて補正（見積もりの "+st.tok_scale+" 倍）");
   if(st.sectioned) meta.push("見出しごとに分けて生成"+(st.final_reason?"（"+st.final_reason+"）":""));
   if(st.continued) meta.push("続きを書かせた回数 "+st.continued);
   if(st.cached_steps) meta.push("再利用 "+st.cached_steps+"段");

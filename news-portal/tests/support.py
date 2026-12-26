@@ -26,6 +26,7 @@ APP_FILES = ("server.py", "docgen.py", "index.html", "feeds.json")
 
 _LINE_RE = re.compile(r"^\[(\d+)\] (?:〔.〕)?(\S+) ([^｜]*)｜(.*)$")
 _CITE_RE = re.compile(r"\[(\d{1,4})\]")
+_CJK_RE = re.compile(r"[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]")
 
 
 def art_id(key: str) -> str:
@@ -73,6 +74,20 @@ class MockLLM:
         self.system_log: list[str] = []
         self.mode = ""
         self.delay = 0.0
+        # 実際の接続先に近い動き（既定はどれも無効）
+        self.n_ctx = 0                 # 実際の文脈長（トークン）。入力がこれを超えたら overflow の動き、出力は残りまでで「長さ切れ」
+        self.overflow = "error"        # "error": llama.cpp のように 400 で断る ／ "truncate": 黙って続ける
+        self.tok_ratio = 1.0           # 実際のトークン数 ÷ アプリの見積もり（1 より大きいと、見積もりより多く使うモデル）
+        self.usage = True              # usage（実際のトークン数）を返すか
+        self.reject_stream_options = False   # stream_options を知らない接続先（400）
+        self.lmstudio_ctx = 0          # /api/v0/models で返す「読み込み中の文脈長」（LM Studio）
+        self.props_ctx = 0             # /props で返す n_ctx（llama.cpp）
+        self.long_items = 0            # 見出し1つを、この数の箇条書きで書く（長い出力。続きを書かせる動きの確認）
+        self.think_tokens = 0          # 回答の前に、この量の思考（reasoning_content）を書くモデル（思考を抑える指定が効かない）
+        self.think_final = 0           # 文章にする段（最終段・見出しごと）だけ、この量の思考を書く（抽出より長く考えるモデル）
+        self.rich_notes = 0            # 部分要約で、記事1件につきこの数の長い項目を書く（メモが多い状況。実際の生成AIに近い）
+        self.overflows = 0             # 入力が文脈長を超えて断った回数
+        self.max_prompt_tokens = 0     # 受け取った入力の最大（トークン）
         mock = self
 
         class H(BaseHTTPRequestHandler):
@@ -80,13 +95,32 @@ class MockLLM:
                 pass
 
             def do_GET(self):
-                self._send(200, {"data": [{"id": "mock-model"}]})
+                path = self.path.split("?")[0]
+                if path == "/api/v0/models" and mock.lmstudio_ctx:   # LM Studio: 読み込み中のモデルの文脈長
+                    self._send(200, {"data": [{"id": "mock-model", "loaded_context_length": mock.lmstudio_ctx,
+                                               "max_context_length": 32768}]})
+                elif path == "/props" and mock.props_ctx:            # llama.cpp
+                    self._send(200, {"default_generation_settings": {"n_ctx": mock.props_ctx}})
+                elif path == "/v1/models":
+                    self._send(200, {"data": [{"id": "mock-model"}]})
+                else:
+                    self._send(404, {"error": "not found"})
 
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
                 msgs = body.get("messages") or []
                 user = next((m.get("content") or "" for m in reversed(msgs) if m.get("role") == "user"), "")
+                if mock.reject_stream_options and "stream_options" in body:
+                    self._send(400, {"error": {"message": "Unrecognized request argument supplied: stream_options"}})
+                    return
+                pt = mock.tokens("".join(str(m.get("content") or "") for m in msgs)) + 8
+                mock.max_prompt_tokens = max(mock.max_prompt_tokens, pt)
+                if mock.n_ctx and pt > mock.n_ctx and mock.overflow == "error":
+                    mock.overflows += 1
+                    self._send(400, {"error": {"code": 400, "type": "exceed_context_size_error", "n_prompt_tokens": pt, "n_ctx": mock.n_ctx,
+                                               "message": f"the request exceeds the available context size ({mock.n_ctx} tokens), try increasing it"}})
+                    return
                 mock.log.append(user)
                 mock.system_log.append(next((m.get("content") or "" for m in msgs if m.get("role") == "system"), ""))
                 if mock.delay:
@@ -95,16 +129,40 @@ class MockLLM:
                     self._send(500, {"error": {"message": "mock failure"}})
                     return
                 text = mock.answer(user)
-                if body.get("stream"):
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.end_headers()
-                    for i in range(0, len(text), 40):
-                        chunk = {"choices": [{"delta": {"content": text[i:i + 40]}, "finish_reason": None}]}
-                        self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode("utf-8"))
-                    self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
-                else:
-                    self._send(200, {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]})
+                finish = "stop"
+                final = "Markdown で" in user   # 文章にする段（最終段・見出しごと・書き直し）
+                think = "考" * (mock.think_final if (final and mock.think_final) else mock.think_tokens)
+                if mock.n_ctx:   # 思考＋出力は文脈長の残りまで（超えたら「長さ切れ」）
+                    room = max(1, mock.n_ctx - pt)
+                    if len(think) >= room:
+                        think, text, finish = think[:room], "", "length"
+                    elif mock.tokens(text) > room - len(think):
+                        k = len(text)
+                        while k > 0 and mock.tokens(text[:k]) > room - len(think):
+                            k = int(k * 0.9)
+                        text, finish = text[:k], "length"
+                ct = len(think) + mock.tokens(text)
+                usage = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+                try:
+                    if body.get("stream"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.end_headers()
+                        for i in range(0, len(think), 200):
+                            chunk = {"choices": [{"delta": {"reasoning_content": think[i:i + 200]}, "finish_reason": None}]}
+                            self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                        for i in range(0, len(text), 40):
+                            chunk = {"choices": [{"delta": {"content": text[i:i + 40]}, "finish_reason": None}]}
+                            self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                        self.wfile.write(("data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": finish}]}) + "\n\n").encode())
+                        if mock.usage and (body.get("stream_options") or {}).get("include_usage"):
+                            self.wfile.write(("data: " + json.dumps({"choices": [], "usage": usage}) + "\n\n").encode())
+                        self.wfile.write(b"data: [DONE]\n\n")
+                    else:
+                        self._send(200, {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": finish}],
+                                         **({"usage": usage} if mock.usage else {})})
+                except (BrokenPipeError, ConnectionError):
+                    pass   # アプリが上限で読むのをやめた
 
             def _send(self, code, obj):
                 data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -123,6 +181,23 @@ class MockLLM:
     def close(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+
+    def tokens(self, text: str) -> int:
+        """この模擬の接続先が数えるトークン数（アプリの見積もりと同じ数え方 × tok_ratio）。"""
+        cjk = len(_CJK_RE.findall(text))
+        return int((cjk + (len(text) - cjk) // 3 + 1) * self.tok_ratio)
+
+    def _long(self, p: str) -> str:
+        """長い出力: 見出し1つを long_items 個の箇条書きで書く。続きを頼まれたら、書いた項目の次から書く。"""
+        cites = [int(n) for n in _CITE_RE.findall(self._block(p, "部分メモ"))] or [1]
+        start = 0
+        if "上の本文の続きだけを書いて" in p:
+            tail = p.split("【ここまでに書いた本文の末尾】")[-1]
+            done = [int(x) for x in re.findall(r"項目(\d{3})", tail)]
+            start = max(done) if done else 0
+        rows = [f"- 項目{i + 1:03d}: この技術の方式と各社の取り組みを、記事にある範囲で具体的に説明する文です。 [{cites[i % len(cites)]}]"
+                for i in range(start, self.long_items)]
+        return "\n".join(rows) or "（以上）"
 
     # ---- 回答の組み立て
     @staticmethod
@@ -148,12 +223,20 @@ class MockLLM:
                 "投資の狙いの違い（3項目以内）", "商談で使える論点（3項目）"]}, ensure_ascii=False)
         if "箇条書きで抽出してください" in p:   # 部分要約（map）
             arts = self._article_lines(p)
+            if self.rich_notes:
+                return "\n".join(f"- {d} {src}: {title}。要旨{k + 1}: 炉内の温度分布と還元率の関係、従来法との比較、実用化に向けた課題を具体的に述べている [{n}]"
+                                 for n, d, src, title in arts for k in range(self.rich_notes))
             return "\n".join(f"- {d} {src}: {title} [{n}]" for n, d, src, title in arts[:12]) or "- 該当なし"
         if "部分メモの重複を統合し" in p:   # 多段統合
-            return "\n".join(self._block(p, "部分メモ").split("\n")[:20])
+            lines = self._block(p, "部分メモ").split("\n")
+            return "\n".join(lines if self.rich_notes else lines[:20])   # rich_notes: 統合しても減らない（メモが上限まで残る）
         notes = [ln for ln in self._block(p, "部分メモ").split("\n") if _CITE_RE.search(ln)]
+        if self.long_items and "の部分だけを Markdown で書いてください" in p:   # 見出しごとの長い出力（続きも）
+            return self._long(p)
         if "部分メモを統合し、Markdown で" in p:   # 最終段（1回で全体）
             heads = re.findall(r"^\d+\. ## (.+)$", p, re.M)
+            if self.long_items:
+                return "\n\n".join("## " + h + "\n" + self._long(p) for h in heads)
             out = []
             for i, h in enumerate(heads):
                 part = notes[i::max(1, len(heads))][:3] or notes[:1]
